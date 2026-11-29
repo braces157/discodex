@@ -369,6 +369,17 @@
       "ink": 0.842,
       "correction": 1.0,
       "bytes": 10058
+    },
+    {
+      "slug": "zcode",
+      "provider": "ZCode",
+      "file": "assets/logos/zcode.png",
+      "source": "https://zcode.z.ai/favicon.ico",
+      "source_sha256": "edd87a182097389b0f59c07f8de283dbe433c9d37cd6e9a2a372611516ab81eb",
+      "mode": "tile",
+      "ink": 0.842,
+      "correction": 1.0,
+      "bytes": 70872
     }
   ]
 }

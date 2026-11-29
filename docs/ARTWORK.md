@@ -58,6 +58,7 @@ Every mark is therefore rebuilt to one geometry:
 | Kilo Code | `assets/logos/kilo-code.png` | tile |
 | Amp | `assets/logos/amp.png` | tile |
 | T3 Code | `assets/logos/t3-code.png` | tile |
+| ZCode | `assets/logos/zcode.png` | tile |
 
 ## Rebuilding
 

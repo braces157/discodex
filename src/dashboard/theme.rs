@@ -57,20 +57,58 @@ pub struct Assets {
 impl Assets {
     /// Loads embedded brand and provider PNG marks for the dashboard.
     pub fn load() -> Self {
-        let icons: [(&'static str, &[u8]); 16] = [
+        let icons: [(&'static str, &[u8]); 32] = [
             ("codex", include_bytes!("../../assets/logos/codex.png")),
             (
                 "claude-code",
                 include_bytes!("../../assets/logos/claude-code.png"),
             ),
             (
-                "antigravity",
-                include_bytes!("../../assets/logos/antigravity.png"),
-            ),
-            (
                 "deepseek-harness",
                 include_bytes!("../../assets/logos/deepseek-harness.png"),
             ),
+            ("chatgpt", include_bytes!("../../assets/logos/chatgpt.png")),
+            ("claude", include_bytes!("../../assets/logos/claude.png")),
+            ("gemini", include_bytes!("../../assets/logos/gemini.png")),
+            ("cursor", include_bytes!("../../assets/logos/cursor.png")),
+            (
+                "windsurf",
+                include_bytes!("../../assets/logos/windsurf.png"),
+            ),
+            (
+                "antigravity",
+                include_bytes!("../../assets/logos/antigravity.png"),
+            ),
+            ("trae", include_bytes!("../../assets/logos/trae.png")),
+            ("kiro", include_bytes!("../../assets/logos/kiro.png")),
+            ("zed", include_bytes!("../../assets/logos/zed.png")),
+            (
+                "opencode",
+                include_bytes!("../../assets/logos/opencode.png"),
+            ),
+            ("aider", include_bytes!("../../assets/logos/aider.png")),
+            (
+                "github-copilot",
+                include_bytes!("../../assets/logos/github-copilot.png"),
+            ),
+            ("cline", include_bytes!("../../assets/logos/cline.png")),
+            (
+                "roo-code",
+                include_bytes!("../../assets/logos/roo-code.png"),
+            ),
+            (
+                "continue",
+                include_bytes!("../../assets/logos/continue.png"),
+            ),
+            (
+                "perplexity",
+                include_bytes!("../../assets/logos/perplexity.png"),
+            ),
+            (
+                "microsoft-copilot",
+                include_bytes!("../../assets/logos/microsoft-copilot.png"),
+            ),
+            ("poe", include_bytes!("../../assets/logos/poe.png")),
             (
                 "gemini-cli",
                 include_bytes!("../../assets/logos/gemini-cli.png"),
@@ -80,30 +118,23 @@ impl Assets {
                 include_bytes!("../../assets/logos/qwen-code.png"),
             ),
             (
-                "opencode",
-                include_bytes!("../../assets/logos/opencode.png"),
-            ),
-            (
-                "kilo-code",
-                include_bytes!("../../assets/logos/kilo-code.png"),
+                "copilot-cli",
+                include_bytes!("../../assets/logos/copilot-cli.png"),
             ),
             (
                 "factory-droid",
                 include_bytes!("../../assets/logos/factory-droid.png"),
             ),
+            ("goose", include_bytes!("../../assets/logos/goose.png")),
+            ("crush", include_bytes!("../../assets/logos/crush.png")),
             (
-                "copilot-cli",
-                include_bytes!("../../assets/logos/copilot-cli.png"),
+                "kilo-code",
+                include_bytes!("../../assets/logos/kilo-code.png"),
             ),
             ("junie", include_bytes!("../../assets/logos/junie.png")),
-            ("cline", include_bytes!("../../assets/logos/cline.png")),
-            (
-                "roo-code",
-                include_bytes!("../../assets/logos/roo-code.png"),
-            ),
-            ("zed", include_bytes!("../../assets/logos/zed.png")),
-            ("crush", include_bytes!("../../assets/logos/crush.png")),
-            ("aider", include_bytes!("../../assets/logos/aider.png")),
+            ("amp", include_bytes!("../../assets/logos/amp.png")),
+            ("t3-code", include_bytes!("../../assets/logos/t3-code.png")),
+            ("zcode", include_bytes!("../../assets/logos/zcode.png")),
         ];
         let mut providers = BTreeMap::new();
         for (slug, bytes) in icons {
@@ -150,6 +181,7 @@ pub fn provider_display(provider: &str) -> String {
         "zed" => "Zed".into(),
         "crush" => "Crush".into(),
         "aider" => "Aider".into(),
+        "zcode" => "ZCode".into(),
         "" => "Unknown".into(),
         _ => provider.into(),
     }
@@ -173,6 +205,7 @@ pub fn provider_color(provider: &str) -> u32 {
         "zed" => 0xBAE6FD,
         "crush" => 0xFCA5A5,
         "aider" => 0xD4D4D8,
+        "zcode" => 0xE2E8F0,
         _ => ACCENT_CALLS,
     }
 }
@@ -195,6 +228,7 @@ pub fn provider_short(provider: &str) -> String {
         "zed" => "ZD".into(),
         "crush" => "CR".into(),
         "aider" => "AD".into(),
+        "zcode" => "ZC".into(),
         other => other
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())

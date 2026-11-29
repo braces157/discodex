@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use super::{
-    Action, Dashboard,
+    Action, Dashboard, DashboardTab,
     chart_math::compute_nice_scale,
     charts::{ChartParams, render_chart_card},
     controls::{
@@ -17,6 +17,7 @@ use super::{
     format::{ChartStyle, LayoutMode, compute_provider_shares},
     heatmap::render_activity_heatmap,
     models::{ModelsSectionParams, render_models_section},
+    presence::render_presence_panel,
     providers::render_provider_share,
     series::{Heatmap84, build_chart_series, build_heatmap_84},
     summary::{render_hero_bento, render_telemetry_strip, render_token_mix},
@@ -73,7 +74,10 @@ impl Dashboard {
     }
 
     pub fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (dot_color, subtitle) = if self.error.is_some() {
+        let on_presence = self.tab == DashboardTab::Presence;
+        let (dot_color, subtitle) = if on_presence {
+            (ACCENT_LIME, "Presence Priority")
+        } else if self.error.is_some() {
             (ACCENT_ERR, "Scan issue")
         } else if self.refreshing && self.current_snapshot().is_none() {
             (ACCENT_AMBER, "Scanning logs...")
@@ -83,9 +87,10 @@ impl Dashboard {
             (ACCENT_LIME, "Usage")
         };
         let is_wide = self.layout == LayoutMode::Wide;
-        let period_el = self.period_selector(cx).into_any_element();
-        let period_inline = is_wide.then_some(period_el);
-        let period_below = (!is_wide).then(|| self.period_selector(cx).into_any_element());
+        let period_inline =
+            (!on_presence && is_wide).then(|| self.period_selector(cx).into_any_element());
+        let period_below =
+            (!on_presence && !is_wide).then(|| self.period_selector(cx).into_any_element());
 
         div()
             .flex_none()
@@ -151,6 +156,14 @@ impl Dashboard {
                             .items_center()
                             .gap(px(3.))
                             .child(icon_label_button(
+                                "presence-tab",
+                                "\u{E9E9}",
+                                if on_presence { "Usage" } else { "Presence" },
+                                on_presence,
+                                Action::TogglePresenceTab,
+                                cx,
+                            ))
+                            .child(icon_label_button(
                                 "layout-toggle",
                                 if is_wide { "\u{E73F}" } else { "\u{E740}" },
                                 if is_wide { "Compact" } else { "Wide" },
@@ -185,6 +198,26 @@ impl Dashboard {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
+        if self.tab == DashboardTab::Presence {
+            let is_wide = self.layout == LayoutMode::Wide;
+            let body = div()
+                .id("presence-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(16.))
+                .py(px(13.))
+                .child(render_presence_panel(
+                    &self.presence,
+                    &self.assets,
+                    is_wide,
+                    cx,
+                ))
+                .into_any_element();
+            let footer = render_footer("Live config", 0, false, cx).into_any_element();
+            return (body, footer);
+        }
+
         let snapshot = self.current_snapshot();
         let all_rows: Vec<UsageRow> = snapshot.map(|s| s.rows.clone()).unwrap_or_default();
         let provider_shares = compute_provider_shares(&all_rows);

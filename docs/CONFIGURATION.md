@@ -12,9 +12,12 @@ The file is created automatically on first launch and reloaded when it changes.
 
 ```toml
 discord_application_id = ""
+secondary_discord_application_id = ""
 enabled = true
 start_with_windows = false
 foreground_detection = true
+dual_presence = true
+provider_priority = []
 
 [privacy]
 share_reasoning = false
@@ -26,12 +29,37 @@ show_file_names = true
 
 ### `discord_application_id`
 
-Optional runtime override for the Discord Developer application ID used by Rich Presence.
+Optional runtime override for the primary Discord Developer application ID used by Rich Presence (Slot #1).
 
 - Empty: use the ID embedded in the executable at build time.
 - Numeric value: override the embedded ID for this machine.
 
 Discord application IDs are public identifiers. Do not put bot tokens or OAuth client secrets in this field.
+
+### `secondary_discord_application_id`
+
+Optional runtime override for the second Discord Developer application ID used by Slot #2 when `dual_presence = true`.
+
+- Empty: use the secondary ID embedded in the executable at build time.
+- Numeric value: override the embedded secondary ID for this machine (must differ from `discord_application_id`, because Discord merges simultaneous Rich Presences that share one Application ID). Slot #2 publishes as Discord's *Watching* activity type alongside Slot #1 (*Playing*) so Discord Desktop renders both cards simultaneously.
+
+### `dual_presence`
+
+Controls whether Discodex publishes up to 2 simultaneous Rich Presences when 2 distinct AI apps are active.
+
+- `true` (default): use up to 2 IPC connections when a distinct `secondary_discord_application_id` is configured; falls back cleanly to 1 slot otherwise.
+- `false`: always publish at most 1 Rich Presence.
+
+Can also be toggled from the tray menu (**Show 2 Presences**) or the **Presence** tab in the GPUI popup.
+
+### `provider_priority`
+
+Optional ordered list of provider slugs (e.g. `["t3-code", "codex", "claude-code", "cursor"]`) or display names controlling which active apps fill Slot #1 (Primary) and Slot #2 (Secondary).
+
+- Empty (default): automatic ordering (T3 Code orchestration, then running tools, then most recent activity; rich sessions before focused-app fallback).
+- Non-empty: listed providers always rank ahead of unlisted providers in the given order. Unlisted providers follow automatically.
+
+Can be edited visually in the GPUI popup via tray **Presence Priority...** (or `discodex --presence`).
 
 ### `enabled`
 
@@ -79,7 +107,8 @@ During reload, omitted fields retain their current values. An empty or partially
 Release builders can provide an application ID through:
 
 ```powershell
-$env:DISCODEX_DISCORD_APPLICATION_ID = "YOUR_APPLICATION_ID"
+$env:DISCODEX_DISCORD_APPLICATION_ID = "YOUR_PRIMARY_APPLICATION_ID"
+$env:DISCODEX_SECONDARY_DISCORD_APPLICATION_ID = "YOUR_SECONDARY_APPLICATION_ID"
 cargo build --release
 ```
 

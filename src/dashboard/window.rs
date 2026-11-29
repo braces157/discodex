@@ -31,6 +31,14 @@ use windows::{
 };
 
 pub fn show() -> io::Result<()> {
+    show_with_args(&["--usage"])
+}
+
+pub fn show_presence() -> io::Result<()> {
+    show_with_args(&["--usage", "--presence"])
+}
+
+fn show_with_args(args: &[&str]) -> io::Result<()> {
     crate::usage_cache::nudge_local_preloader();
     static CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
     let mut child = CHILD
@@ -47,7 +55,7 @@ pub fn show() -> io::Result<()> {
     }
     *child = Some(
         ProcessCommand::new(std::env::current_exe()?)
-            .arg("--usage")
+            .args(args)
             .creation_flags(0x08000000)
             .spawn()?,
     );
