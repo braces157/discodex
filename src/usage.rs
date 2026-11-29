@@ -5884,10 +5884,11 @@ mod tests {
         )
         .unwrap();
         let ts = 1_795_920_000_000_i64;
-        // 1,000,000 inclusive input (900,000 cached + 100,000 uncached) + 100,000 output on GLM-5.3-Flash:
-        // Cost = 0.1 * 0.15 + 0.9 * 0.03 + 0.1 * 0.50 = 0.015 + 0.027 + 0.050 = $0.092
+        // 1,000,000 inclusive input (800,000 cached + 100,000 cache-write + 100,000 uncached)
+        // + 100,000 output on GLM-5.3-Flash:
+        // Cost = 0.1 * 0.15 + 0.1 * 0.15 + 0.8 * 0.03 + 0.1 * 0.50 = 0.015 + 0.015 + 0.024 + 0.050 = $0.104
         conn.execute(
-            "INSERT INTO model_usage VALUES ('req-1', 's1', 'GLM-5.3-Flash', 'max', 'completed', ?1, ?2, 1000000, 100000, 0, 0, 900000)",
+            "INSERT INTO model_usage VALUES ('req-1', 's1', 'GLM-5.3-Flash', 'max', 'completed', ?1, ?2, 1000000, 100000, 0, 100000, 800000)",
             [ts, ts + 10_000],
         )
         .unwrap();
@@ -5914,12 +5915,13 @@ mod tests {
         assert_eq!(row.effort, "max");
         assert_eq!(row.requests, 1);
         assert_eq!(row.input_tokens, Some(1_000_000));
-        assert_eq!(row.cached_input_tokens, Some(900_000));
+        assert_eq!(row.cached_input_tokens, Some(800_000));
+        assert_eq!(row.cache_write_tokens, Some(100_000));
         assert_eq!(row.output_tokens, Some(100_000));
         assert_eq!(row.task_time_ms, Some(15_000));
         let cost = row.estimated_cost_usd.expect("official GLM-5.3-Flash rate");
-        assert!((cost - 0.092).abs() < 1e-6, "unexpected cost {cost}");
-        assert!(row.cache_savings_usd.is_some_and(|s| s > 0.10));
+        assert!((cost - 0.104).abs() < 1e-6, "unexpected cost {cost}");
+        assert!(row.cache_savings_usd.is_some_and(|s| s > 0.09));
     }
 
     #[test]

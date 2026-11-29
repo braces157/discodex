@@ -178,6 +178,12 @@ impl DiscordPublisher {
         self.slots.iter().any(PresenceSlot::is_connected)
     }
 
+    pub fn slot_connected(&self, index: usize) -> bool {
+        self.slots
+            .get(index)
+            .is_some_and(PresenceSlot::is_connected)
+    }
+
     pub fn all_needed_connected(&self, needed: usize) -> bool {
         let active = needed.min(self.slots.len());
         active > 0

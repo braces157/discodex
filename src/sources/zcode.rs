@@ -42,19 +42,57 @@ pub fn poll(db: &Path, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
     poll_at(db, seen, crate::now_ms())
 }
 
+#[derive(Default)]
+struct SessionTurnStatus {
+    has_running: bool,
+    latest_terminal_ms: i64,
+}
+
 fn poll_at(db: &Path, seen: &mut HashSet<String>, now_ms: i64) -> Vec<StoreEvent> {
     let Ok(connection) = open_database(db) else {
         return Vec::new();
     };
-    let initial_poll = seen.insert(BOOTSTRAP_MARKER.to_string());
+    let initial_poll = !seen.contains(BOOTSTRAP_MARKER);
     let sessions = load_session_dirs(&connection);
-    let mut out = Vec::new();
+    let mut start_events = Vec::new();
+    let mut completion_events = Vec::new();
+    let mut turn_statuses = HashMap::<String, SessionTurnStatus>::new();
 
-    poll_turns(&connection, &sessions, seen, initial_poll, now_ms, &mut out);
-    poll_models(&connection, &sessions, seen, initial_poll, now_ms, &mut out);
-    poll_tool_parts(&connection, &sessions, seen, initial_poll, now_ms, &mut out);
+    let turns_ok = poll_turns(
+        &connection,
+        &sessions,
+        seen,
+        initial_poll,
+        now_ms,
+        &mut turn_statuses,
+        &mut start_events,
+        &mut completion_events,
+    );
+    let models_ok = poll_models(
+        &connection,
+        &sessions,
+        &turn_statuses,
+        seen,
+        initial_poll,
+        now_ms,
+        &mut start_events,
+    );
+    let parts_ok = poll_tool_parts(
+        &connection,
+        &sessions,
+        &turn_statuses,
+        seen,
+        initial_poll,
+        now_ms,
+        &mut start_events,
+    );
 
-    out
+    if initial_poll && turns_ok && models_ok && parts_ok {
+        seen.insert(BOOTSTRAP_MARKER.to_string());
+    }
+
+    start_events.extend(completion_events);
+    start_events
 }
 
 fn load_session_dirs(connection: &Connection) -> HashMap<String, String> {
@@ -110,52 +148,83 @@ fn is_fresh_for_bootstrap(ts_ms: i64, now_ms: i64) -> bool {
     ts_ms > 0 && now_ms.saturating_sub(ts_ms) <= STALE_BOOTSTRAP_MS
 }
 
+fn session_turn_is_closed(
+    turn_statuses: &HashMap<String, SessionTurnStatus>,
+    session_id: &str,
+    event_ms: i64,
+) -> bool {
+    turn_statuses.get(session_id).is_some_and(|status| {
+        !status.has_running
+            && status.latest_terminal_ms > 0
+            && event_ms <= status.latest_terminal_ms
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn poll_turns(
     connection: &Connection,
     sessions: &HashMap<String, String>,
     seen: &mut HashSet<String>,
     initial_poll: bool,
     now_ms: i64,
-    out: &mut Vec<StoreEvent>,
-) {
+    turn_statuses: &mut HashMap<String, SessionTurnStatus>,
+    start_out: &mut Vec<StoreEvent>,
+    completed_out: &mut Vec<StoreEvent>,
+) -> bool {
     let Ok(mut stmt) = connection.prepare(
         "SELECT session_id, turn_id, status, started_at, completed_at \
          FROM turn_usage ORDER BY started_at DESC LIMIT ?1",
     ) else {
-        return;
+        return false;
     };
     let Ok(mut rows) = stmt.query([ROW_LIMIT]) else {
-        return;
+        return false;
     };
     let mut records = Vec::new();
-    while let Ok(Some(row)) = rows.next() {
-        let Some(session_id) = column_text_opt(row, "session_id").filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let Some(turn_id) = column_text_opt(row, "turn_id").filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let Some(status) = column_text_opt(row, "status") else {
-            continue;
-        };
-        let started_at = column_text_opt(row, "started_at")
-            .and_then(|s| parse_ms(&s))
-            .unwrap_or(0);
-        let completed_at = column_text_opt(row, "completed_at").and_then(|s| parse_ms(&s));
-        records.push((session_id, turn_id, status, started_at, completed_at));
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                let Some(session_id) = column_text_opt(row, "session_id").filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let Some(turn_id) = column_text_opt(row, "turn_id").filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let Some(status) = column_text_opt(row, "status") else {
+                    continue;
+                };
+                let started_at = column_text_opt(row, "started_at")
+                    .and_then(|s| parse_ms(&s))
+                    .unwrap_or(0);
+                let completed_at = column_text_opt(row, "completed_at").and_then(|s| parse_ms(&s));
+                records.push((session_id, turn_id, status, started_at, completed_at));
+            }
+            Ok(None) => break,
+            Err(_) => return false,
+        }
     }
     records.reverse();
 
     for (session_id, turn_id, status, started_at, completed_at) in records {
         let status_lower = status.trim().to_ascii_lowercase();
+        let entry = turn_statuses.entry(session_id.clone()).or_default();
+        if status_lower == "running" {
+            entry.has_running = true;
+        } else if matches!(status_lower.as_str(), "completed" | "error" | "cancelled") {
+            let terminal_ms = completed_at.unwrap_or(started_at);
+            entry.latest_terminal_ms = entry.latest_terminal_ms.max(terminal_ms);
+        }
+
         let key = format!("turn:{session_id}:{turn_id}:{status_lower}");
         if !seen.insert(key) {
             continue;
         }
         if initial_poll {
             if status_lower == "running" && is_fresh_for_bootstrap(started_at, now_ms) {
-                emit_session_metadata(&session_id, sessions, seen, out);
-                out.push(StoreEvent {
+                emit_session_metadata(&session_id, sessions, seen, start_out);
+                start_out.push(StoreEvent {
                     session: session_id,
                     event: ParsedEvent::TaskStarted {
                         started_at_ms: started_at,
@@ -166,8 +235,8 @@ fn poll_turns(
         }
         match status_lower.as_str() {
             "running" => {
-                emit_session_metadata(&session_id, sessions, seen, out);
-                out.push(StoreEvent {
+                emit_session_metadata(&session_id, sessions, seen, start_out);
+                start_out.push(StoreEvent {
                     session: session_id,
                     event: ParsedEvent::TaskStarted {
                         started_at_ms: if started_at > 0 { started_at } else { now_ms },
@@ -175,8 +244,7 @@ fn poll_turns(
                 });
             }
             "completed" | "error" | "cancelled" => {
-                let _ = completed_at;
-                out.push(StoreEvent {
+                completed_out.push(StoreEvent {
                     session: session_id,
                     event: ParsedEvent::Completed,
                 });
@@ -184,40 +252,49 @@ fn poll_turns(
             _ => {}
         }
     }
+    true
 }
 
 fn poll_models(
     connection: &Connection,
     sessions: &HashMap<String, String>,
+    turn_statuses: &HashMap<String, SessionTurnStatus>,
     seen: &mut HashSet<String>,
     initial_poll: bool,
     now_ms: i64,
     out: &mut Vec<StoreEvent>,
-) {
+) -> bool {
     let Ok(mut stmt) = connection.prepare(
         "SELECT id, session_id, model_id, variant, status, started_at \
          FROM model_usage ORDER BY started_at DESC LIMIT ?1",
     ) else {
-        return;
+        return false;
     };
     let Ok(mut rows) = stmt.query([ROW_LIMIT]) else {
-        return;
+        return false;
     };
     let mut records = Vec::new();
-    while let Ok(Some(row)) = rows.next() {
-        let Some(id) = column_text_opt(row, "id").filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let Some(session_id) = column_text_opt(row, "session_id").filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let model_id = column_text_opt(row, "model_id").unwrap_or_default();
-        let variant = column_text_opt(row, "variant").unwrap_or_default();
-        let status = column_text_opt(row, "status").unwrap_or_default();
-        let started_at = column_text_opt(row, "started_at")
-            .and_then(|s| parse_ms(&s))
-            .unwrap_or(0);
-        records.push((id, session_id, model_id, variant, status, started_at));
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                let Some(id) = column_text_opt(row, "id").filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(session_id) = column_text_opt(row, "session_id").filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let model_id = column_text_opt(row, "model_id").unwrap_or_default();
+                let variant = column_text_opt(row, "variant").unwrap_or_default();
+                let status = column_text_opt(row, "status").unwrap_or_default();
+                let started_at = column_text_opt(row, "started_at")
+                    .and_then(|s| parse_ms(&s))
+                    .unwrap_or(0);
+                records.push((id, session_id, model_id, variant, status, started_at));
+            }
+            Ok(None) => break,
+            Err(_) => return false,
+        }
     }
     records.reverse();
 
@@ -229,7 +306,10 @@ fn poll_models(
         }
         let agent = format_model_label(&model_id, &variant);
         if initial_poll {
-            if status_lower == "running" && is_fresh_for_bootstrap(started_at, now_ms) {
+            if status_lower == "running"
+                && is_fresh_for_bootstrap(started_at, now_ms)
+                && !session_turn_is_closed(turn_statuses, &session_id, started_at)
+            {
                 emit_session_metadata(&session_id, sessions, seen, out);
                 if let Some(agent) = agent {
                     emit_agent(&session_id, agent, seen, out);
@@ -247,7 +327,9 @@ fn poll_models(
         if let Some(agent) = agent {
             emit_agent(&session_id, agent, seen, out);
         }
-        if status_lower == "running" {
+        if status_lower == "running"
+            && !session_turn_is_closed(turn_statuses, &session_id, started_at)
+        {
             emit_session_metadata(&session_id, sessions, seen, out);
             out.push(StoreEvent {
                 session: session_id,
@@ -255,6 +337,7 @@ fn poll_models(
             });
         }
     }
+    true
 }
 
 fn emit_agent(
@@ -263,8 +346,11 @@ fn emit_agent(
     seen: &mut HashSet<String>,
     out: &mut Vec<StoreEvent>,
 ) {
-    let key = format!("agent:{session_id}:{agent}");
-    if seen.insert(key) {
+    let prefix = format!("agent:{session_id}:");
+    let key = format!("{prefix}{agent}");
+    if !seen.contains(&key) {
+        seen.retain(|existing| !existing.starts_with(&prefix));
+        seen.insert(key);
         out.push(StoreEvent {
             session: session_id.to_string(),
             event: ParsedEvent::AgentDetected { agent },
@@ -298,35 +384,43 @@ fn sanitize_short_label(raw: &str) -> Option<String> {
 fn poll_tool_parts(
     connection: &Connection,
     sessions: &HashMap<String, String>,
+    turn_statuses: &HashMap<String, SessionTurnStatus>,
     seen: &mut HashSet<String>,
     initial_poll: bool,
     now_ms: i64,
     out: &mut Vec<StoreEvent>,
-) {
+) -> bool {
     let Ok(mut stmt) = connection.prepare(
         "SELECT id, session_id, time_updated, data \
          FROM part ORDER BY time_updated DESC LIMIT ?1",
     ) else {
-        return;
+        return false;
     };
     let Ok(mut rows) = stmt.query([ROW_LIMIT]) else {
-        return;
+        return false;
     };
     let mut records = Vec::new();
-    while let Ok(Some(row)) = rows.next() {
-        let Some(id) = column_text_opt(row, "id").filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let Some(session_id) = column_text_opt(row, "session_id").filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let updated_ms = column_text_opt(row, "time_updated")
-            .and_then(|s| parse_ms(&s))
-            .unwrap_or(0);
-        let Some(data) = column_json(row, 3) else {
-            continue;
-        };
-        records.push((id, session_id, updated_ms, data));
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                let Some(id) = column_text_opt(row, "id").filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(session_id) = column_text_opt(row, "session_id").filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let updated_ms = column_text_opt(row, "time_updated")
+                    .and_then(|s| parse_ms(&s))
+                    .unwrap_or(0);
+                let Some(data) = column_json(row, 3) else {
+                    continue;
+                };
+                records.push((id, session_id, updated_ms, data));
+            }
+            Ok(None) => break,
+            Err(_) => return false,
+        }
     }
     records.reverse();
 
@@ -362,6 +456,9 @@ fn poll_tool_parts(
                     .to_string();
                 match status.as_str() {
                     "running" | "pending" => {
+                        if session_turn_is_closed(turn_statuses, &session_id, updated_ms) {
+                            continue;
+                        }
                         emit_session_metadata(&session_id, sessions, seen, out);
                         let input = state.and_then(|s| s.get("input"));
                         let file = input.and_then(extract_file_basename);
@@ -396,6 +493,9 @@ fn poll_tool_parts(
                 if !seen.insert(key) || initial_poll {
                     continue;
                 }
+                if session_turn_is_closed(turn_statuses, &session_id, updated_ms) {
+                    continue;
+                }
                 emit_session_metadata(&session_id, sessions, seen, out);
                 out.push(StoreEvent {
                     session: session_id,
@@ -405,6 +505,7 @@ fn poll_tool_parts(
             _ => {}
         }
     }
+    true
 }
 
 fn parse_ms(raw: &str) -> Option<i64> {
@@ -603,6 +704,110 @@ mod tests {
             );
         }
         assert!(state.selected_presence().is_none());
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completed_turn_step_start_failed_bootstrap_and_model_switchback_behave_cleanly() {
+        let dir = std::env::temp_dir().join(format!("discodex-zcode-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("db.sqlite");
+
+        // 1. Failed bootstrap when `part` table is missing must NOT set BOOTSTRAP_MARKER.
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL, path TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+             CREATE TABLE turn_usage (session_id TEXT NOT NULL, turn_id TEXT NOT NULL, status TEXT NOT NULL, started_at INTEGER NOT NULL, completed_at INTEGER, PRIMARY KEY (session_id, turn_id));
+             CREATE TABLE model_usage (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, model_id TEXT NOT NULL, variant TEXT, status TEXT NOT NULL, started_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        let mut seen = HashSet::new();
+        let base_now = 1_795_920_000_000_i64;
+        let _ = poll_at(&db, &mut seen, base_now);
+        assert!(!seen.contains(BOOTSTRAP_MARKER));
+
+        // Now add `part` with historical step-start; bootstrap still suppresses it.
+        conn.execute_batch(
+            "CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p-hist', 'm0', 's1', ?1, ?1, '{\"type\":\"step-start\"}')",
+            [base_now - 60_000],
+        )
+        .unwrap();
+        let mut state = ActivityState::default();
+        for ev in poll_at(&db, &mut seen, base_now) {
+            state.apply(&db.join(ev.session), Provider::ZCode, ev.event, base_now);
+        }
+        assert!(seen.contains(BOOTSTRAP_MARKER));
+        assert!(state.selected_presence().is_none());
+
+        // 2. Turn starts, emits step-start, and completes in the same poll -> stays idle.
+        conn.execute(
+            "INSERT INTO session VALUES ('s1', ?1, NULL, ?2, ?2)",
+            rusqlite::params![env!("CARGO_MANIFEST_DIR"), base_now + 1_000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO turn_usage VALUES ('s1', 't-fast', 'completed', ?1, ?2)",
+            [base_now + 1_000, base_now + 1_500],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p-fast', 'm1', 's1', ?1, ?1, '{\"type\":\"step-start\"}')",
+            [base_now + 1_200],
+        )
+        .unwrap();
+        for ev in poll_at(&db, &mut seen, base_now + 2_000) {
+            state.apply(
+                &db.join(ev.session),
+                Provider::ZCode,
+                ev.event,
+                base_now + 2_000,
+            );
+        }
+        assert!(state.selected_presence().is_none());
+
+        // 3. Model switch-back A -> A -> B -> A emits [A, B, A].
+        conn.execute(
+            "INSERT INTO model_usage VALUES ('mu-1', 's1', 'GLM-5.3-Flash', 'max', 'completed', ?1)",
+            [base_now + 2_100],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO model_usage VALUES ('mu-2', 's1', 'GLM-5.3-Flash', 'max', 'completed', ?1)",
+            [base_now + 2_200],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO model_usage VALUES ('mu-3', 's1', 'GLM-5.3', 'max', 'completed', ?1)",
+            [base_now + 2_300],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO model_usage VALUES ('mu-4', 's1', 'GLM-5.3-Flash', 'max', 'completed', ?1)",
+            [base_now + 2_400],
+        )
+        .unwrap();
+        let agents: Vec<String> = poll_at(&db, &mut seen, base_now + 3_000)
+            .into_iter()
+            .filter_map(|ev| match ev.event {
+                ParsedEvent::AgentDetected { agent } => Some(agent),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            agents,
+            vec![
+                "GLM-5.3-Flash (max)".to_string(),
+                "GLM-5.3 (max)".to_string(),
+                "GLM-5.3-Flash (max)".to_string(),
+            ]
+        );
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);

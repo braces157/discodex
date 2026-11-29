@@ -694,7 +694,13 @@ fn update_status(
         let formatted = if publisher.all_needed_connected(desired.len()) {
             summary
         } else if publisher.is_connected() {
-            format!("Slot 2 unavailable — {summary}")
+            let missing_slot = (!publisher.slot_connected(0))
+                .then_some(1)
+                .or_else(|| (!publisher.slot_connected(1)).then_some(2));
+            match missing_slot {
+                Some(slot) => format!("Slot {slot} unavailable — {summary}"),
+                None => format!("Discord partially unavailable — {summary}"),
+            }
         } else {
             format!("Discord unavailable — {summary}")
         };

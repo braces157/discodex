@@ -156,6 +156,7 @@ impl AppConfig {
         ordered
     }
 
+    #[cfg(test)]
     pub fn set_priority_providers(&mut self, providers: &[Provider]) {
         let mut seen = HashSet::new();
         self.provider_priority = providers

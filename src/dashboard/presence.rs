@@ -94,12 +94,15 @@ impl PresenceSettingsState {
         if self.config.dual_presence == enabled {
             return;
         }
-        self.config.dual_presence = enabled;
-        self.persist(if enabled {
-            "Dual presence enabled."
-        } else {
-            "Switched to single presence."
-        });
+        self.patch_and_persist(
+            "dual_presence",
+            toml::Value::Boolean(enabled),
+            if enabled {
+                "Dual presence enabled."
+            } else {
+                "Switched to single presence."
+            },
+        );
     }
 
     pub fn add_priority(&mut self, provider: Provider) {
@@ -108,11 +111,12 @@ impl PresenceSettingsState {
             return;
         }
         order.push(provider);
-        self.config.set_priority_providers(&order);
-        self.persist(&format!(
-            "Added {} to priority list.",
-            provider.display_name()
-        ));
+        let slugs = Self::slug_array(&order);
+        self.patch_and_persist(
+            "provider_priority",
+            slugs,
+            &format!("Added {} to priority list.", provider.display_name()),
+        );
     }
 
     pub fn remove_priority(&mut self, provider: Provider) {
@@ -122,11 +126,12 @@ impl PresenceSettingsState {
         if order.len() == before {
             return;
         }
-        self.config.set_priority_providers(&order);
-        self.persist(&format!(
-            "Removed {} from priority list.",
-            provider.display_name()
-        ));
+        let slugs = Self::slug_array(&order);
+        self.patch_and_persist(
+            "provider_priority",
+            slugs,
+            &format!("Removed {} from priority list.", provider.display_name()),
+        );
     }
 
     pub fn move_priority(&mut self, provider: Provider, delta: isize) {
@@ -139,20 +144,23 @@ impl PresenceSettingsState {
             return;
         }
         order.swap(idx, target as usize);
-        self.config.set_priority_providers(&order);
-        self.persist(&format!(
-            "Moved {} to #{}.",
-            provider.display_name(),
-            target + 1
-        ));
+        let slugs = Self::slug_array(&order);
+        self.patch_and_persist(
+            "provider_priority",
+            slugs,
+            &format!("Moved {} to #{}.", provider.display_name(), target + 1),
+        );
     }
 
     pub fn clear_priority(&mut self) {
         if self.config.provider_priority.is_empty() {
             return;
         }
-        self.config.provider_priority.clear();
-        self.persist("Reset priority to automatic order.");
+        self.patch_and_persist(
+            "provider_priority",
+            toml::Value::Array(Vec::new()),
+            "Reset priority to automatic order.",
+        );
     }
 
     pub fn open_config(&mut self) {
@@ -180,21 +188,73 @@ impl PresenceSettingsState {
         }
     }
 
-    fn persist(&mut self, message: &str) {
+    fn slug_array(order: &[Provider]) -> toml::Value {
+        toml::Value::Array(
+            order
+                .iter()
+                .map(|provider| toml::Value::String(provider.logo_slug().to_string()))
+                .collect(),
+        )
+    }
+
+    /// Reads the latest `config.toml` table from disk, updates only the single
+    /// requested key without synthesizing omitted privacy keys, writes it back,
+    /// and updates `self.config` only after persistence succeeds.
+    fn patch_and_persist(&mut self, key: &str, value: toml::Value, message: &str) {
         let Some(path) = &self.config_path else {
             self.error = Some("Cannot save: config.toml path unavailable.".into());
             return;
         };
-        match self.config.save(path) {
-            Ok(()) => {
-                self.config_mtime = file_mtime(path);
-                self.error = None;
-                self.notice = Some(message.to_string());
+        let mut table = if path.exists() {
+            let raw = match fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(err) => {
+                    self.error = Some(format!("Could not read config.toml: {err}"));
+                    return;
+                }
+            };
+            match toml::from_str::<toml::Table>(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.error = Some(format!(
+                        "Could not parse config.toml; fix syntax before editing Presence settings: {err}"
+                    ));
+                    return;
+                }
             }
+        } else {
+            toml::Table::new()
+        };
+
+        table.insert(key.to_string(), value);
+        let serialized = match toml::to_string_pretty(&table) {
+            Ok(text) => text,
             Err(err) => {
-                self.error = Some(format!("Could not save config.toml: {err}"));
+                self.error = Some(format!("Could not serialize config.toml: {err}"));
+                return;
             }
+        };
+        let candidate: AppConfig = match toml::from_str(&serialized) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.error = Some(format!("Invalid config.toml after update: {err}"));
+                return;
+            }
+        };
+        if let Some(parent) = path.parent()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            self.error = Some(format!("Could not create config directory: {err}"));
+            return;
         }
+        if let Err(err) = fs::write(path, serialized) {
+            self.error = Some(format!("Could not save config.toml: {err}"));
+            return;
+        }
+        self.config = candidate;
+        self.config_mtime = file_mtime(path);
+        self.error = None;
+        self.notice = Some(message.to_string());
     }
 }
 
@@ -868,6 +928,48 @@ mod tests {
 
         state.clear_priority();
         assert!(state.config.priority_providers().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn presence_writes_preserve_omitted_privacy_keys_external_edits_and_reject_corrupt_toml() {
+        let (mut state, dir) = temp_state("privacy-preserve");
+        let path = state.config_path.clone().unwrap();
+
+        // Partial config omits privacy keys; Presence edits must not synthesize them.
+        fs::write(&path, "enabled = true\n").unwrap();
+        state.add_priority(Provider::ZCode);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("show_project_names"), "{text}");
+        assert!(!text.contains("show_file_names"), "{text}");
+        assert!(!text.contains("share_reasoning"), "{text}");
+
+        // External edit disables project names while in-memory state still has true.
+        fs::write(
+            &path,
+            "enabled = true\n[privacy]\nshow_project_names = false\n",
+        )
+        .unwrap();
+        assert!(state.config.privacy.show_project_names);
+        state.set_dual_presence(false);
+        let reloaded = AppConfig::load(&path).unwrap();
+        assert!(!reloaded.privacy.show_project_names);
+        assert!(!reloaded.dual_presence);
+        assert!(!state.config.privacy.show_project_names);
+
+        // Invalid TOML on disk must neither be overwritten nor mutate in-memory state.
+        fs::write(&path, "[privacy\nbroken =").unwrap();
+        state.set_dual_presence(true);
+        assert!(state.error.is_some());
+        assert!(!state.config.dual_presence);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[privacy\nbroken =");
+
+        // Missing config_path failure leaves selection unchanged so retry stays possible.
+        state.config_path = None;
+        state.set_dual_presence(true);
+        assert!(!state.config.dual_presence);
+        assert!(state.error.is_some());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
