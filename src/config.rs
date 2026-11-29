@@ -1,4 +1,11 @@
-use std::{collections::HashSet, fs, io, path::PathBuf};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 use winreg::{
@@ -104,13 +111,118 @@ impl AppConfig {
         Ok(merged.try_into()?)
     }
 
-    pub fn save(&self, path: &std::path::Path) -> io::Result<()> {
+    pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(self)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         fs::write(path, text)
+    }
+
+    /// Exclusively opens `path` across the full read-modify-write cycle,
+    /// parses the current TOML table without synthesizing omitted keys,
+    /// runs `mutate` against the freshly loaded config, and writes back only
+    /// when `mutate` returns `Some(value)`. When `path` does not exist and
+    /// `mutate` is a no-op, no file is created or removed.
+    pub fn patch_file<T>(
+        path: &Path,
+        fallback: &Self,
+        mut mutate: impl FnMut(&mut toml::Table, &Self) -> Option<T>,
+    ) -> Result<PatchOutcome<T>, String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("Could not create config directory: {err}"))?;
+        }
+
+        for _ in 0..2 {
+            match open_exclusive(path, false) {
+                Ok(mut file) => {
+                    let mut raw = String::new();
+                    file.read_to_string(&mut raw)
+                        .map_err(|err| format!("Could not read config.toml: {err}"))?;
+                    let (mut table, current) = if raw.trim().is_empty() {
+                        (toml::Table::new(), fallback.clone())
+                    } else {
+                        let table = toml::from_str::<toml::Table>(&raw).map_err(|err| {
+                            format!(
+                                "Could not parse config.toml; fix syntax before editing settings: {err}"
+                            )
+                        })?;
+                        let current = fallback.with_updates(&raw).map_err(|err| {
+                            format!(
+                                "Could not load config.toml; fix invalid values before editing settings: {err}"
+                            )
+                        })?;
+                        (table, current)
+                    };
+
+                    let Some(value) = mutate(&mut table, &current) else {
+                        return Ok(PatchOutcome::Unchanged(current));
+                    };
+
+                    let serialized = toml::to_string_pretty(&table)
+                        .map_err(|err| format!("Could not serialize config.toml: {err}"))?;
+                    let candidate = fallback
+                        .with_updates(&serialized)
+                        .map_err(|err| format!("Invalid config.toml after update: {err}"))?;
+                    file.seek(SeekFrom::Start(0))
+                        .and_then(|_| file.write_all(serialized.as_bytes()))
+                        .and_then(|_| file.set_len(serialized.len() as u64))
+                        .and_then(|_| file.flush())
+                        .map_err(|err| format!("Could not save config.toml: {err}"))?;
+                    return Ok(PatchOutcome::Updated {
+                        config: candidate,
+                        value,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    let mut table = toml::Table::new();
+                    let Some(value) = mutate(&mut table, fallback) else {
+                        return Ok(PatchOutcome::Unchanged(fallback.clone()));
+                    };
+
+                    let serialized = toml::to_string_pretty(&table)
+                        .map_err(|err| format!("Could not serialize config.toml: {err}"))?;
+                    let candidate = fallback
+                        .with_updates(&serialized)
+                        .map_err(|err| format!("Invalid config.toml after update: {err}"))?;
+
+                    match open_exclusive(path, true) {
+                        Ok(mut file) => {
+                            file.write_all(serialized.as_bytes())
+                                .and_then(|_| file.flush())
+                                .map_err(|err| format!("Could not save config.toml: {err}"))?;
+                            return Ok(PatchOutcome::Updated {
+                                config: candidate,
+                                value,
+                            });
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => {
+                            return Err(format!("Could not create config.toml exclusively: {err}"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    return Err(format!("Could not open config.toml exclusively: {err}"));
+                }
+            }
+        }
+
+        Err("Could not open config.toml exclusively after concurrent creation.".into())
+    }
+
+    /// Toggles `dual_presence` against the current on-disk `config.toml` while
+    /// preserving external edits, omitted `[privacy]` keys, and retained opt-outs.
+    pub fn toggle_dual_presence_file(&self, path: &Path) -> Result<Self, String> {
+        match Self::patch_file(path, self, |table, current| {
+            let next = !current.dual_presence;
+            table.insert("dual_presence".into(), toml::Value::Boolean(next));
+            Some(())
+        })? {
+            PatchOutcome::Updated { config, .. } | PatchOutcome::Unchanged(config) => Ok(config),
+        }
     }
 
     pub fn effective_discord_application_id(&self) -> String {
@@ -166,6 +278,26 @@ impl AppConfig {
             .map(|provider| provider.logo_slug().to_string())
             .collect();
     }
+}
+
+pub enum PatchOutcome<T> {
+    Updated { config: AppConfig, value: T },
+    Unchanged(AppConfig),
+}
+
+fn open_exclusive(path: &Path, create_new: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    if create_new {
+        opts.create_new(true);
+    }
+    #[cfg(windows)]
+    opts.share_mode(0);
+
+    let file = opts.open(path)?;
+    #[cfg(not(windows))]
+    file.lock()?;
+    Ok(file)
 }
 
 fn effective_application_id(configured: &str, embedded: &str) -> String {
@@ -330,5 +462,55 @@ mod tests {
         );
         config.set_priority_providers(&[Provider::T3Code, Provider::Codex, Provider::T3Code]);
         assert_eq!(config.provider_priority, vec!["t3-code", "codex"]);
+    }
+
+    #[test]
+    fn patch_file_noop_does_not_create_file_and_tray_dual_toggle_preserves_external_privacy_edits()
+    {
+        let dir =
+            std::env::temp_dir().join(format!("discodex-config-patch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        // Missing-file no-op must never create a temporary file on disk.
+        let outcome = AppConfig::patch_file::<()>(&path, &AppConfig::default(), |_, _| None)
+            .expect("no-op patch succeeds");
+        assert!(matches!(outcome, PatchOutcome::Unchanged(_)));
+        assert!(!path.exists());
+
+        // Tray dual-presence toggle against an externally updated privacy config
+        // preserves the external privacy opt-out and toggles against disk state.
+        fs::write(
+            &path,
+            "dual_presence = true\n[privacy]\nshow_project_names = false\n",
+        )
+        .unwrap();
+        let stale_worker_config = AppConfig {
+            dual_presence: true,
+            privacy: PrivacySettings {
+                share_reasoning: false,
+                show_project_names: true,
+                show_file_names: true,
+            },
+            ..AppConfig::default()
+        };
+        let updated = stale_worker_config
+            .toggle_dual_presence_file(&path)
+            .expect("toggle succeeds");
+        assert!(!updated.dual_presence);
+        assert!(!updated.privacy.show_project_names);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("show_file_names"), "{raw}");
+        let reloaded = AppConfig::load(&path).unwrap();
+        assert!(!reloaded.dual_presence);
+        assert!(!reloaded.privacy.show_project_names);
+
+        // Corrupt TOML on disk is rejected without overwriting.
+        fs::write(&path, "[privacy\nbroken =").unwrap();
+        assert!(updated.toggle_dual_presence_file(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[privacy\nbroken =");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

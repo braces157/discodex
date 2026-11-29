@@ -545,13 +545,14 @@ fn worker_loop(
                 let _ = config.save(&config_path);
             }
             WorkerEvent::ToggleDualPresence => {
-                config.dual_presence = !config.dual_presence;
-                let _ = config.save(&config_path);
-                let updated_ids = config.effective_discord_application_ids();
-                if updated_ids != effective_application_ids {
-                    publisher.clear_all(&config.privacy);
-                    effective_application_ids = updated_ids;
-                    publisher = DiscordPublisher::new(effective_application_ids.clone());
+                if let Ok(updated) = config.toggle_dual_presence_file(&config_path) {
+                    config = updated;
+                    let updated_ids = config.effective_discord_application_ids();
+                    if updated_ids != effective_application_ids {
+                        publisher.clear_all(&config.privacy);
+                        effective_application_ids = updated_ids;
+                        publisher = DiscordPublisher::new(effective_application_ids.clone());
+                    }
                 }
             }
             WorkerEvent::ToggleForegroundDetection => {

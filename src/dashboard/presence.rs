@@ -1,8 +1,8 @@
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    fs::{self, OpenOptions},
+    io::{self, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -20,7 +20,10 @@ use super::{
         TEXT_PRIMARY, TEXT_SECONDARY, with_alpha,
     },
 };
-use crate::{config::AppConfig, provider::Provider};
+use crate::{
+    config::{AppConfig, PatchOutcome},
+    provider::Provider,
+};
 
 #[derive(Debug, Clone)]
 pub struct PresenceSettingsState {
@@ -202,155 +205,37 @@ impl PresenceSettingsState {
         )
     }
 
-    /// Exclusively opens `config.toml` across the full read-modify-write cycle,
-    /// applies `mutate` against the freshly parsed table and `AppConfig`
-    /// without synthesizing omitted privacy keys, persists in place while
-    /// holding exclusive access, and updates `self.config` only after success.
+    /// Exclusively patches `config.toml` against fresh on-disk state without
+    /// synthesizing omitted privacy keys, and updates `self.config` only after
+    /// persistence succeeds.
     fn patch_and_persist(
         &mut self,
-        mutate: impl FnOnce(&mut toml::Table, &AppConfig) -> Option<String>,
+        mutate: impl FnMut(&mut toml::Table, &AppConfig) -> Option<String>,
     ) {
         let Some(path) = self.config_path.clone() else {
             self.error = Some("Cannot save: config.toml path unavailable.".into());
             return;
         };
-        if let Some(parent) = path.parent()
-            && let Err(err) = fs::create_dir_all(parent)
-        {
-            self.error = Some(format!("Could not create config directory: {err}"));
-            return;
-        }
-
-        let (mut file, created) = match open_exclusive(&path, false) {
-            Ok(file) => (file, false),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                match open_exclusive(&path, true) {
-                    Ok(file) => (file, true),
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                        match open_exclusive(&path, false) {
-                            Ok(file) => (file, false),
-                            Err(err) => {
-                                self.error =
-                                    Some(format!("Could not open config.toml exclusively: {err}"));
-                                return;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        self.error =
-                            Some(format!("Could not create config.toml exclusively: {err}"));
-                        return;
-                    }
-                }
+        match AppConfig::patch_file(&path, &AppConfig::default(), mutate) {
+            Ok(PatchOutcome::Updated {
+                config,
+                value: message,
+            }) => {
+                self.config = config;
+                self.config_mtime = file_mtime(&path);
+                self.error = None;
+                self.notice = Some(message);
+            }
+            Ok(PatchOutcome::Unchanged(config)) => {
+                self.config = config;
+                self.config_mtime = file_mtime(&path);
+                self.error = None;
             }
             Err(err) => {
-                self.error = Some(format!("Could not open config.toml exclusively: {err}"));
-                return;
+                self.error = Some(err);
             }
-        };
-
-        let mut raw = String::new();
-        if let Err(err) = file.read_to_string(&mut raw) {
-            drop(file);
-            if created {
-                let _ = fs::remove_file(&path);
-            }
-            self.error = Some(format!("Could not read config.toml: {err}"));
-            return;
         }
-
-        let (mut table, current) = if raw.trim().is_empty() {
-            (toml::Table::new(), AppConfig::default())
-        } else {
-            let table = match toml::from_str::<toml::Table>(&raw) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    self.error = Some(format!(
-                        "Could not parse config.toml; fix syntax before editing Presence settings: {err}"
-                    ));
-                    return;
-                }
-            };
-            let current = match toml::from_str::<AppConfig>(&raw) {
-                Ok(cfg) => cfg,
-                Err(err) => {
-                    self.error = Some(format!(
-                        "Could not load config.toml; fix invalid values before editing Presence settings: {err}"
-                    ));
-                    return;
-                }
-            };
-            (table, current)
-        };
-
-        let Some(message) = mutate(&mut table, &current) else {
-            drop(file);
-            if created {
-                let _ = fs::remove_file(&path);
-            }
-            self.config = current;
-            self.config_mtime = file_mtime(&path);
-            self.error = None;
-            return;
-        };
-
-        let serialized = match toml::to_string_pretty(&table) {
-            Ok(text) => text,
-            Err(err) => {
-                drop(file);
-                if created {
-                    let _ = fs::remove_file(&path);
-                }
-                self.error = Some(format!("Could not serialize config.toml: {err}"));
-                return;
-            }
-        };
-        let candidate: AppConfig = match toml::from_str(&serialized) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                drop(file);
-                if created {
-                    let _ = fs::remove_file(&path);
-                }
-                self.error = Some(format!("Invalid config.toml after update: {err}"));
-                return;
-            }
-        };
-        if let Err(err) = file
-            .seek(SeekFrom::Start(0))
-            .and_then(|_| file.write_all(serialized.as_bytes()))
-            .and_then(|_| file.set_len(serialized.len() as u64))
-            .and_then(|_| file.flush())
-        {
-            drop(file);
-            if created {
-                let _ = fs::remove_file(&path);
-            }
-            self.error = Some(format!("Could not save config.toml: {err}"));
-            return;
-        }
-        drop(file);
-
-        self.config = candidate;
-        self.config_mtime = file_mtime(&path);
-        self.error = None;
-        self.notice = Some(message);
     }
-}
-
-fn open_exclusive(path: &Path, create_new: bool) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true);
-    if create_new {
-        opts.create_new(true);
-    }
-    #[cfg(windows)]
-    opts.share_mode(0);
-
-    let file = opts.open(path)?;
-    #[cfg(not(windows))]
-    file.lock()?;
-    Ok(file)
 }
 
 fn ensure_config_file_without_privacy_defaults(path: &Path) -> io::Result<()> {
