@@ -721,6 +721,7 @@ fn supported(provider: Provider) -> Option<&'static str> {
         Provider::Zed => Some("zed"),
         Provider::Crush => Some("crush"),
         Provider::Aider => Some("aider"),
+        Provider::ZCode => Some("zcode"),
         _ => None,
     }
 }
@@ -744,6 +745,7 @@ fn is_supported_provider_slug(slug: &str) -> bool {
             | "zed"
             | "crush"
             | "aider"
+            | "zcode"
     )
 }
 
@@ -1188,6 +1190,7 @@ fn parse_source(
             "opencode" | "kilo-code" => parse_opencode_db(path, provider),
             "zed" => parse_zed_db(path),
             "crush" => parse_crush_db(path),
+            "zcode" => parse_zcode_db(path),
             _ => Ok(ParsedFile::default()),
         };
     }
@@ -2992,6 +2995,187 @@ fn parse_crush_db(path: &Path) -> io::Result<ParsedFile> {
     Ok(parsed)
 }
 
+fn parse_zcode_db(path: &Path) -> io::Result<ParsedFile> {
+    let conn = crate::sources::open_database(path)
+        .map_err(|_| io::Error::other("sqlite database open failed"))?;
+    let mut parsed = ParsedFile::default();
+    let mut sequence = 0usize;
+    let mut session_context = HashMap::<String, Context>::new();
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, session_id, model_id, variant, started_at, completed_at, \
+                input_tokens, output_tokens, reasoning_tokens, \
+                cache_creation_input_tokens, cache_read_input_tokens \
+         FROM model_usage \
+         ORDER BY started_at ASC, rowid ASC",
+    ) && let Ok(mut rows) = stmt.query([])
+    {
+        while let Some(row) = rows
+            .next()
+            .map_err(|_| io::Error::other("sqlite row read failed"))?
+        {
+            let Some(req_id) = crate::sources::column_text_opt(row, "id")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+            else {
+                continue;
+            };
+            let Some(session) = crate::sources::column_text_opt(row, "session_id")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+            else {
+                continue;
+            };
+            let input_raw = parse_col_u64(row, "input_tokens");
+            let output_raw = parse_col_u64(row, "output_tokens");
+            let reasoning_raw = parse_col_u64(row, "reasoning_tokens");
+            let cache_write_raw = parse_col_u64(row, "cache_creation_input_tokens");
+            let cache_read_raw = parse_col_u64(row, "cache_read_input_tokens");
+            if input_raw == 0
+                && output_raw == 0
+                && reasoning_raw == 0
+                && cache_write_raw == 0
+                && cache_read_raw == 0
+            {
+                continue;
+            }
+            let raw_model = crate::sources::column_text_opt(row, "model_id")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let model = label(&Value::String(raw_model), 128);
+            let raw_variant = crate::sources::column_text_opt(row, "variant")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let effort = label(&Value::String(raw_variant), 64);
+            let context = Context { model, effort };
+            session_context.insert(session.clone(), context.clone());
+
+            let started = crate::sources::column_text_opt(row, "started_at")
+                .and_then(|s| parse_flexible_timestamp(&s))
+                .unwrap_or(0);
+            let completed = crate::sources::column_text_opt(row, "completed_at")
+                .and_then(|s| parse_flexible_timestamp(&s))
+                .unwrap_or(0);
+            let time = if completed > 0 { completed } else { started };
+
+            // ZCode `model_usage.input_tokens` is inclusive of cached input; guard
+            // against any future row where cache_write is reported separately.
+            let min_input = cache_read_raw.saturating_add(cache_write_raw);
+            let input_tokens = if input_raw < min_input {
+                input_raw.saturating_add(cache_write_raw).max(min_input)
+            } else {
+                input_raw
+            };
+            let output_tokens = output_raw.max(reasoning_raw);
+
+            sequence += 1;
+            if !push_record(
+                &mut parsed,
+                "zcode",
+                Record {
+                    session,
+                    context,
+                    time,
+                    sequence,
+                    forked: false,
+                    kind: RecordKind::MessageUsage {
+                        id: req_id,
+                        usage: TokenUsage {
+                            input_tokens: Some(input_tokens),
+                            cached_input_tokens: Some(cache_read_raw),
+                            cache_write_tokens: Some(cache_write_raw),
+                            output_tokens: Some(output_tokens),
+                            reasoning_tokens: Some(reasoning_raw),
+                        },
+                        write_1h: None,
+                    },
+                },
+            ) {
+                return Ok(parsed);
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT session_id, turn_id, started_at, completed_at \
+         FROM turn_usage \
+         WHERE completed_at IS NOT NULL AND started_at > 0 AND completed_at >= started_at \
+         ORDER BY started_at ASC",
+    ) && let Ok(mut rows) = stmt.query([])
+    {
+        while let Some(row) = rows
+            .next()
+            .map_err(|_| io::Error::other("sqlite row read failed"))?
+        {
+            let Some(session) = crate::sources::column_text_opt(row, "session_id")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+            else {
+                continue;
+            };
+            let Some(turn_id) = crate::sources::column_text_opt(row, "turn_id")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+            else {
+                continue;
+            };
+            let Some(started) = crate::sources::column_text_opt(row, "started_at")
+                .and_then(|s| parse_flexible_timestamp(&s))
+                .filter(|&t| t > 0)
+            else {
+                continue;
+            };
+            let Some(completed) = crate::sources::column_text_opt(row, "completed_at")
+                .and_then(|s| parse_flexible_timestamp(&s))
+                .filter(|&t| t >= started)
+            else {
+                continue;
+            };
+            let context = session_context.get(&session).cloned().unwrap_or_default();
+            sequence += 1;
+            if !push_record(
+                &mut parsed,
+                "zcode",
+                Record {
+                    session: session.clone(),
+                    context: context.clone(),
+                    time: started,
+                    sequence,
+                    forked: false,
+                    kind: RecordKind::Start {
+                        id: turn_id.clone(),
+                    },
+                },
+            ) {
+                break;
+            }
+            sequence += 1;
+            if !push_record(
+                &mut parsed,
+                "zcode",
+                Record {
+                    session,
+                    context,
+                    time: completed,
+                    sequence,
+                    forked: false,
+                    kind: RecordKind::Complete { id: turn_id },
+                },
+            ) {
+                break;
+            }
+        }
+    }
+
+    Ok(parsed)
+}
+
+fn parse_col_u64(row: &rusqlite::Row<'_>, name: &str) -> u64 {
+    crate::sources::column_text_opt(row, name)
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
 fn feed_fnv1a(hash: &mut u64, bytes: &[u8]) {
     for &byte in bytes {
         *hash ^= u64::from(byte);
@@ -3619,7 +3803,7 @@ pub fn ensure_rates_file(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
         Err(error) => return Err(error),
     };
-    file.write_all(b"# Optional overrides for bundled standard API base rates, USD per million tokens.\n# Built-in official prices were checked 2026-11-19. Unknown exact model IDs stay unpriced.\n# Sources: https://developers.openai.com/api/docs/pricing\n# https://platform.claude.com/docs/en/about-claude/pricing\n# https://ai.google.dev/gemini-api/docs/pricing\n# https://api-docs.deepseek.com/quick_start/pricing\n# Estimates are not subscription bills. Context, speed, time-of-day, region and unrecorded write premiums are excluded.\n# Supported providers: codex, claude-code, antigravity, deepseek-harness, gemini-cli,\n# qwen-code, opencode, kilo-code, factory-droid, copilot-cli, junie, cline, roo-code, zed, crush, aider.\n# Model must match the displayed ID.\n# Cached input and cache writes are subsets of inclusive input.\n# A custom cache-write rate is an effective price and overrides automatic TTL pricing.\n# Uncomment and replace each placeholder with a finite nonnegative number.\n# [[rates]]\n# provider = \"codex\"\n# model = \"exact-model-id\"\n# input_per_million = YOUR_RATE\n# cached_input_per_million = YOUR_RATE\n# output_per_million = YOUR_RATE\n# cache_write_per_million = YOUR_RATE # required for nonzero writes\n")
+    file.write_all(b"# Optional overrides for bundled standard API base rates, USD per million tokens.\n# Built-in official prices were checked 2026-11-19. Unknown exact model IDs stay unpriced.\n# Sources: https://developers.openai.com/api/docs/pricing\n# https://platform.claude.com/docs/en/about-claude/pricing\n# https://ai.google.dev/gemini-api/docs/pricing\n# https://api-docs.deepseek.com/quick_start/pricing\n# https://docs.z.ai/guides/overview/pricing\n# Estimates are not subscription bills. Context, speed, time-of-day, region and unrecorded write premiums are excluded.\n# Supported providers: codex, claude-code, antigravity, deepseek-harness, gemini-cli,\n# qwen-code, opencode, kilo-code, factory-droid, copilot-cli, junie, cline, roo-code, zed, crush, aider, zcode.\n# Model must match the displayed ID.\n# Cached input and cache writes are subsets of inclusive input.\n# A custom cache-write rate is an effective price and overrides automatic TTL pricing.\n# Uncomment and replace each placeholder with a finite nonnegative number.\n# [[rates]]\n# provider = \"codex\"\n# model = \"exact-model-id\"\n# input_per_million = YOUR_RATE\n# cached_input_per_million = YOUR_RATE\n# output_per_million = YOUR_RATE\n# cache_write_per_million = YOUR_RATE # required for nonzero writes\n")
 }
 
 fn load_rates(path: &Path, warnings: &mut BTreeSet<String>) -> (String, RateIndex) {
@@ -5665,6 +5849,77 @@ mod tests {
         assert_eq!(snap.weekday_hour[dow1][9], 1_200);
         assert_eq!(snap.weekday_hour[dow2][14], 2_000);
         assert_eq!(snap.weekday_hour_by_provider["codex"], snap.weekday_hour);
+    }
+
+    #[test]
+    fn zcode_sqlite_parses_tokens_cache_savings_task_time_and_official_glm_pricing() {
+        let f = Fixture::new();
+        let db_path = f.0.join("db.sqlite");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE model_usage (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                variant TEXT,
+                status TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                completed_at INTEGER,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_input_tokens INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE turn_usage (
+                session_id TEXT NOT NULL,
+                turn_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                completed_at INTEGER,
+                PRIMARY KEY (session_id, turn_id)
+            );
+            "#,
+        )
+        .unwrap();
+        let ts = 1_795_920_000_000_i64;
+        // 1,000,000 inclusive input (900,000 cached + 100,000 uncached) + 100,000 output on GLM-5.3-Flash:
+        // Cost = 0.1 * 0.15 + 0.9 * 0.03 + 0.1 * 0.50 = 0.015 + 0.027 + 0.050 = $0.092
+        conn.execute(
+            "INSERT INTO model_usage VALUES ('req-1', 's1', 'GLM-5.3-Flash', 'max', 'completed', ?1, ?2, 1000000, 100000, 0, 0, 900000)",
+            [ts, ts + 10_000],
+        )
+        .unwrap();
+        // Zero-token cancelled row must be ignored.
+        conn.execute(
+            "INSERT INTO model_usage VALUES ('req-2', 's1', 'GLM-5.3-Flash', 'max', 'cancelled', ?1, ?2, 0, 0, 0, 0, 0)",
+            [ts + 11_000, ts + 12_000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO turn_usage VALUES ('s1', 'turn-1', 'completed', ?1, ?2)",
+            [ts, ts + 15_000],
+        )
+        .unwrap();
+        drop(conn);
+
+        let snap = f
+            .scanner_store(Provider::ZCode, SessionStore::Sqlite)
+            .scan();
+        assert_eq!(snap.rows.len(), 1);
+        let row = &snap.rows[0];
+        assert_eq!(row.provider, "zcode");
+        assert_eq!(row.model, "glm-5.3-flash");
+        assert_eq!(row.effort, "max");
+        assert_eq!(row.requests, 1);
+        assert_eq!(row.input_tokens, Some(1_000_000));
+        assert_eq!(row.cached_input_tokens, Some(900_000));
+        assert_eq!(row.output_tokens, Some(100_000));
+        assert_eq!(row.task_time_ms, Some(15_000));
+        let cost = row.estimated_cost_usd.expect("official GLM-5.3-Flash rate");
+        assert!((cost - 0.092).abs() < 1e-6, "unexpected cost {cost}");
+        assert!(row.cache_savings_usd.is_some_and(|s| s > 0.10));
     }
 
     #[test]

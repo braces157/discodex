@@ -61,6 +61,8 @@ const ID_FILE_NAMES: usize = 1010;
 const ID_DIAGNOSTICS: usize = 1011;
 const ID_USAGE: usize = 1012;
 const ID_RESTART: usize = 1013;
+const ID_DUAL_PRESENCE: usize = 1014;
+const ID_PRESENCE_PRIORITY: usize = 1015;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayExitAction {
@@ -72,6 +74,7 @@ pub enum TrayExitAction {
 pub struct TrayStatus {
     pub enabled: bool,
     pub foreground_detection: bool,
+    pub dual_presence: bool,
     pub start_with_windows: bool,
     pub text: String,
     pub privacy: PrivacySettings,
@@ -457,6 +460,16 @@ unsafe extern "system" fn window_proc(
                             crate::log_line(&format!("Could not open usage dashboard: {error}"));
                         }
                     }
+                    ID_PRESENCE_PRIORITY => {
+                        if let Err(error) = crate::dashboard::show_presence() {
+                            crate::log_line(&format!(
+                                "Could not open presence priority settings: {error}"
+                            ));
+                        }
+                    }
+                    ID_DUAL_PRESENCE => {
+                        let _ = globals.tx.send(WorkerEvent::ToggleDualPresence);
+                    }
                     ID_TOGGLE_ENABLED => {
                         let _ = globals.tx.send(WorkerEvent::ToggleEnabled);
                     }
@@ -551,6 +564,7 @@ unsafe fn show_menu(hwnd: HWND) {
         .unwrap_or(TrayStatus {
             enabled: false,
             foreground_detection: false,
+            dual_presence: false,
             start_with_windows: false,
             text: "Unavailable".to_string(),
             privacy: PrivacySettings::default(),
@@ -579,7 +593,21 @@ unsafe fn show_menu(hwnd: HWND) {
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         append_item(menu, ID_USAGE, "Usage Dashboard", false, false);
+        append_item(
+            menu,
+            ID_PRESENCE_PRIORITY,
+            "Presence Priority...",
+            false,
+            false,
+        );
         append_item(menu, ID_TEST, "Test Presence", false, false);
+        append_item(
+            menu,
+            ID_DUAL_PRESENCE,
+            "Show 2 Presences",
+            status.dual_presence,
+            false,
+        );
         append_item(
             menu,
             ID_FOREGROUND,

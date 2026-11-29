@@ -20,9 +20,24 @@ pub struct DiagnosticSnapshot<'a> {
 
 impl DiagnosticSnapshot<'_> {
     pub fn render(&self) -> String {
+        let app_ids = self.config.effective_discord_application_ids();
+        let priority_list = self.config.priority_providers();
+        let priority_summary = if priority_list.is_empty() {
+            "Automatic (default)".to_string()
+        } else {
+            priority_list
+                .iter()
+                .map(|provider| provider.display_name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let mut report = format!(
-            "Discodex diagnostics\n\nPresence enabled: {}\nDiscord: {}\nFocused-app detection enabled: {}\nFocused provider: {}\nReasoning opt-in: {}\nProject names: {}\nFile names: {}\n\n",
+            "Discodex diagnostics\n\nPresence enabled: {}\nDual presence enabled: {} ({} Discord slot{})\nProvider priority: {}\nDiscord: {}\nFocused-app detection enabled: {}\nFocused provider: {}\nReasoning opt-in: {}\nProject names: {}\nFile names: {}\n\n",
             self.config.enabled,
+            self.config.dual_presence,
+            app_ids.len(),
+            if app_ids.len() == 1 { "" } else { "s" },
+            priority_summary,
             self.discord,
             self.config.foreground_detection,
             self.focused.map_or("None detected", Provider::display_name),
@@ -300,5 +315,27 @@ mod tests {
             "{report}"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn report_includes_dual_presence_slots_and_provider_priority() {
+        let config = AppConfig {
+            discord_application_id: "111".to_string(),
+            secondary_discord_application_id: "222".to_string(),
+            dual_presence: true,
+            provider_priority: vec!["t3-code".to_string(), "claude-code".to_string()],
+            ..AppConfig::default()
+        };
+        let report = DiagnosticSnapshot {
+            ingestion: &Ingestion::new(Vec::new()),
+            activity: &ActivityState::default(),
+            config: &config,
+            focused: None,
+            discord: "Slot 1: Connected | Slot 2: Connected",
+            watches: &HashMap::new(),
+        }
+        .render();
+        assert!(report.contains("Dual presence enabled: true (2 Discord slots)"));
+        assert!(report.contains("Provider priority: T3 Code, Claude Code"));
     }
 }

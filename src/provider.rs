@@ -64,6 +64,8 @@ const LOGO_AMP: &str =
     "https://raw.githubusercontent.com/braces157/discodex/main/assets/logos/amp.png";
 const LOGO_T3_CODE: &str =
     "https://raw.githubusercontent.com/braces157/discodex/main/assets/logos/t3-code.png";
+const LOGO_ZCODE: &str =
+    "https://raw.githubusercontent.com/braces157/discodex/main/assets/logos/zcode.png";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Provider {
@@ -98,10 +100,11 @@ pub enum Provider {
     JetBrains,
     Amp,
     T3Code,
+    ZCode,
 }
 
 impl Provider {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::Codex,
         Self::ClaudeCode,
         Self::DeepSeekHarness,
@@ -133,6 +136,7 @@ impl Provider {
         Self::JetBrains,
         Self::Amp,
         Self::T3Code,
+        Self::ZCode,
     ];
 
     // Every provider ships one mark from this repository, not a hotlink to a
@@ -142,7 +146,6 @@ impl Provider {
     //
     // The slug is the stable key of the asset file and of the manifest that the
     // build writes. Tests assert it stays unique and kebab-case.
-    #[allow(dead_code)]
     pub const fn logo_slug(self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -176,6 +179,7 @@ impl Provider {
             Self::JetBrains => "junie",
             Self::Amp => "amp",
             Self::T3Code => "t3-code",
+            Self::ZCode => "zcode",
         }
     }
 
@@ -212,12 +216,27 @@ impl Provider {
             Self::JetBrains => LOGO_JUNIE,
             Self::Amp => LOGO_AMP,
             Self::T3Code => LOGO_T3_CODE,
+            Self::ZCode => LOGO_ZCODE,
         }
     }
 
     #[allow(dead_code)]
     pub const fn image_url(self) -> &'static str {
         self.logo_url()
+    }
+
+    pub fn from_config_key(key: &str) -> Option<Self> {
+        let normalized = key.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return None;
+        }
+        if normalized == "jetbrains" {
+            return Some(Self::JetBrains);
+        }
+        Self::ALL.into_iter().find(|provider| {
+            provider.logo_slug() == normalized
+                || provider.display_name().eq_ignore_ascii_case(&normalized)
+        })
     }
 
     pub fn display_name(self) -> &'static str {
@@ -253,6 +272,7 @@ impl Provider {
             Self::JetBrains => "Junie",
             Self::Amp => "Amp",
             Self::T3Code => "T3 Code",
+            Self::ZCode => "ZCode",
         }
     }
 
@@ -298,7 +318,8 @@ impl Provider {
             | Self::JetBrains
             | Self::OpenCode
             | Self::Aider
-            | Self::T3Code => "Working with coding agent",
+            | Self::T3Code
+            | Self::ZCode => "Working with coding agent",
             Self::Cursor
             | Self::Windsurf
             | Self::Trae
@@ -348,6 +369,7 @@ impl Provider {
             "amp" => Some(Self::Amp),
             "t3 code" | "t3-code" | "t3code" => Some(Self::T3Code),
             _ if name.starts_with("t3 code (") && name.ends_with(')') => Some(Self::T3Code),
+            "zcode" | "zcode-cli" | "zcode-runtime-host" => Some(Self::ZCode),
             _ => None,
         }
     }
@@ -373,6 +395,9 @@ impl Provider {
             || title_ends_or_is(&title, "t3 code (beta)")
         {
             return Some(Self::T3Code);
+        }
+        if title_starts_or_is(&title, "zcode") || title_ends_or_is(&title, "zcode") {
+            return Some(Self::ZCode);
         }
         if title.contains("claude code") || title_starts_or_is(&title, "claude-code") {
             return Some(Self::ClaudeCode);
@@ -652,6 +677,11 @@ pub fn session_sources() -> Vec<SessionSource> {
         SessionSource {
             provider: Provider::T3Code,
             root: home.join(".t3").join("userdata"),
+            store: SessionStore::Sqlite,
+        },
+        SessionSource {
+            provider: Provider::ZCode,
+            root: home.join(".zcode").join("cli").join("db"),
             store: SessionStore::Sqlite,
         },
     ];
@@ -1159,9 +1189,10 @@ mod tests {
                 Provider::JetBrains => {}
                 Provider::Amp => {}
                 Provider::T3Code => {}
+                Provider::ZCode => {}
             }
         }
-        assert_eq!(set.len(), 31);
+        assert_eq!(set.len(), 32);
     }
 
     #[test]
@@ -1194,5 +1225,45 @@ mod tests {
             assert_eq!(Provider::from_window("chrome.exe", title), None);
         }
         assert!(!Provider::T3Code.has_session_tracking());
+    }
+
+    #[test]
+    fn config_key_round_trips_every_provider_slug_and_display_name() {
+        for provider in Provider::ALL {
+            assert_eq!(
+                Provider::from_config_key(provider.logo_slug()),
+                Some(provider)
+            );
+            assert_eq!(
+                Provider::from_config_key(&provider.display_name().to_uppercase()),
+                Some(provider)
+            );
+        }
+        assert_eq!(
+            Provider::from_config_key("jetbrains"),
+            Some(Provider::JetBrains)
+        );
+        assert_eq!(Provider::from_config_key("  "), None);
+        assert_eq!(Provider::from_config_key("unknown-provider"), None);
+    }
+
+    #[test]
+    fn recognizes_zcode_executables_and_window_titles_without_false_positives() {
+        for exe in ["ZCode.exe", "zcode-cli.exe", "zcode-runtime-host.EXE"] {
+            assert_eq!(Provider::from_executable(exe), Some(Provider::ZCode));
+        }
+        for title in ["ZCode", "Discodex - ZCode", "ZCode — Discodex"] {
+            assert_eq!(
+                Provider::from_window("Electron.exe", title),
+                Some(Provider::ZCode)
+            );
+        }
+        for title in [
+            "ZCode review - Google Chrome",
+            "zcode.rs - Visual Studio Code",
+        ] {
+            assert_eq!(Provider::from_window("chrome.exe", title), None);
+        }
+        assert!(!Provider::ZCode.has_session_tracking());
     }
 }

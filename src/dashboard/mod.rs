@@ -8,6 +8,7 @@ mod donut;
 mod format;
 mod heatmap;
 mod models;
+mod presence;
 mod providers;
 mod series;
 mod sparkline;
@@ -50,7 +51,7 @@ use crate::{
     usage_cache::{self, CacheStamp, CachedUsage, FRESH_CACHE_MAX_AGE_MS},
 };
 
-pub use window::show;
+pub use window::{show, show_presence};
 
 pub fn run_standalone() -> Result<(), Box<dyn std::error::Error>> {
     let Some(_guard) = acquire_usage_mutex()? else {
@@ -114,6 +115,12 @@ pub fn run_standalone() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DashboardTab {
+    Usage,
+    Presence,
+}
+
 #[derive(Clone)]
 pub enum Action {
     Period(UsagePeriod),
@@ -127,6 +134,14 @@ pub enum Action {
     ModelSort(ModelSort),
     ProviderFilter(Option<String>),
     ToggleModel((String, String, String)),
+    TogglePresenceTab,
+    SetDualPresence(bool),
+    AddPriorityProvider(provider::Provider),
+    RemovePriorityProvider(provider::Provider),
+    MovePriorityProvider(provider::Provider, isize),
+    ClearPriorityProviders,
+    OpenPresenceConfig,
+    ReloadPresenceConfig,
     ToggleLayout,
     Refresh,
     Close,
@@ -142,6 +157,8 @@ pub struct Dashboard {
     _activation: Subscription,
     pub assets: Assets,
     worker: Option<Worker>,
+    pub tab: DashboardTab,
+    pub presence: presence::PresenceSettingsState,
     pub layout: LayoutMode,
     pub period: UsagePeriod,
     pub metric: Metric,
@@ -226,11 +243,18 @@ impl Dashboard {
                     Some(format!("Cannot locate rate settings. {error}")),
                 ),
             };
+        let initial_tab = if std::env::args().any(|argument| argument == "--presence") {
+            DashboardTab::Presence
+        } else {
+            DashboardTab::Usage
+        };
         let mut dashboard = Self {
             focus,
             _activation: activation,
             assets: Assets::load(),
             worker,
+            tab: initial_tab,
+            presence: presence::PresenceSettingsState::load(),
             layout,
             period: UsagePeriod::Week,
             metric: Metric::Tokens,
@@ -423,6 +447,9 @@ impl Dashboard {
 
     fn poll(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
+        if self.tab == DashboardTab::Presence && self.presence.poll_disk_changes() {
+            changed = true;
+        }
         if let Some(cache_path) = &self.cache_path {
             let stamp = usage_cache::cache_file_stamp(cache_path);
             if stamp.is_some()
@@ -631,6 +658,40 @@ impl Dashboard {
                     self.expanded_models.insert(key);
                 }
             }
+            Action::TogglePresenceTab => {
+                self.tab = match self.tab {
+                    DashboardTab::Usage => {
+                        self.presence.reload_from_disk();
+                        DashboardTab::Presence
+                    }
+                    DashboardTab::Presence => DashboardTab::Usage,
+                };
+            }
+            Action::SetDualPresence(enabled) => {
+                self.presence.set_dual_presence(enabled);
+            }
+            Action::AddPriorityProvider(provider) => {
+                self.presence.add_priority(provider);
+            }
+            Action::RemovePriorityProvider(provider) => {
+                self.presence.remove_priority(provider);
+            }
+            Action::MovePriorityProvider(provider, delta) => {
+                self.presence.move_priority(provider, delta);
+            }
+            Action::ClearPriorityProviders => {
+                self.presence.clear_priority();
+            }
+            Action::OpenPresenceConfig => {
+                self.pinned = true;
+                self.presence.open_config();
+            }
+            Action::ReloadPresenceConfig => {
+                self.presence.reload_from_disk();
+                if self.presence.error.is_none() {
+                    self.presence.notice = Some("Reloaded config.toml.".into());
+                }
+            }
             Action::ToggleLayout => {
                 self.layout = match self.layout {
                     LayoutMode::Compact => LayoutMode::Wide,
@@ -696,7 +757,11 @@ impl Render for Dashboard {
                 }
                 match event.keystroke.key.as_str() {
                     "escape" => {
-                        if this.selected_range.is_some() || this.pinned_baseline_idx.is_some() {
+                        if this.tab == DashboardTab::Presence {
+                            this.act(Action::TogglePresenceTab, cx);
+                        } else if this.selected_range.is_some()
+                            || this.pinned_baseline_idx.is_some()
+                        {
                             this.act(Action::ClearChartSelection, cx);
                         } else {
                             cx.quit();

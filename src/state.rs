@@ -311,32 +311,101 @@ impl ActivityState {
             .min()
     }
 
+    #[cfg(test)]
     pub fn selected_presence(&self) -> Option<PresenceSnapshot> {
-        self.sessions
-            .values()
-            .filter(|session| session.active)
-            .max_by_key(|session| {
-                // T3 Code orchestrates underlying CLIs (Codex, Claude Code, etc.);
-                // prefer its active thread over simultaneously emitting child logs.
+        self.selected_presences(1, &[], None).into_iter().next()
+    }
+
+    pub fn selected_presences(
+        &self,
+        max_slots: usize,
+        priority: &[Provider],
+        foreground: Option<PresenceSnapshot>,
+    ) -> Vec<PresenceSnapshot> {
+        if max_slots == 0 {
+            return Vec::new();
+        }
+
+        let mut best_by_provider: HashMap<Provider, &SessionState> = HashMap::new();
+        for session in self.sessions.values().filter(|session| session.active) {
+            let replace = best_by_provider.get(&session.provider).is_none_or(|cur| {
                 (
-                    session.provider == Provider::T3Code,
                     session.phase == Phase::RunningTools,
+                    session.last_activity_ms,
+                ) > (cur.phase == Phase::RunningTools, cur.last_activity_ms)
+            });
+            if replace {
+                best_by_provider.insert(session.provider, session);
+            }
+        }
+
+        let mut candidates: Vec<(PresenceSnapshot, bool, i64)> = best_by_provider
+            .values()
+            .map(|session| {
+                (
+                    PresenceSnapshot {
+                        provider: session.provider,
+                        project: session.project.clone(),
+                        project_stack: session.project_stack.clone(),
+                        current_file: session.current_file.clone(),
+                        current_language: session.current_language.clone(),
+                        activity: session.activity.clone(),
+                        phase: session.phase,
+                        started_at_ms: session.started_at_ms,
+                        agent: session.agent.clone(),
+                        reasoning: session.reasoning.clone(),
+                    },
+                    true,
                     session.last_activity_ms,
                 )
             })
-            .map(|session| PresenceSnapshot {
-                provider: session.provider,
-                project: session.project.clone(),
-                project_stack: session.project_stack.clone(),
-                current_file: session.current_file.clone(),
-                current_language: session.current_language.clone(),
-                activity: session.activity.clone(),
-                phase: session.phase,
-                started_at_ms: session.started_at_ms,
-                agent: session.agent.clone(),
-                reasoning: session.reasoning.clone(),
-            })
+            .collect();
+
+        if let Some(fg) = foreground
+            && !best_by_provider.contains_key(&fg.provider)
+        {
+            let ts = fg.started_at_ms;
+            candidates.push((fg, false, ts));
+        }
+
+        candidates.sort_by(|a, b| compare_candidates(a, b, priority));
+        candidates
+            .into_iter()
+            .take(max_slots)
+            .map(|(snapshot, _, _)| snapshot)
+            .collect()
     }
+}
+
+fn compare_candidates(
+    a: &(PresenceSnapshot, bool, i64),
+    b: &(PresenceSnapshot, bool, i64),
+    priority: &[Provider],
+) -> std::cmp::Ordering {
+    let rank_a = priority.iter().position(|&p| p == a.0.provider);
+    let rank_b = priority.iter().position(|&p| p == b.0.provider);
+    match (rank_a, rank_b) {
+        (Some(ra), Some(rb)) => return ra.cmp(&rb),
+        (Some(_), None) => return std::cmp::Ordering::Less,
+        (None, Some(_)) => return std::cmp::Ordering::Greater,
+        (None, None) => {}
+    }
+
+    // T3 Code orchestrates underlying CLIs (Codex, Claude Code, etc.);
+    // prefer its active thread over simultaneously emitting child logs
+    // unless the user's explicit priority list specifies another order.
+    b.1.cmp(&a.1)
+        .then_with(|| (b.0.provider == Provider::T3Code).cmp(&(a.0.provider == Provider::T3Code)))
+        .then_with(|| (b.0.phase == Phase::RunningTools).cmp(&(a.0.phase == Phase::RunningTools)))
+        .then_with(|| b.2.cmp(&a.2))
+        .then_with(|| provider_order(a.0.provider).cmp(&provider_order(b.0.provider)))
+}
+
+fn provider_order(provider: Provider) -> usize {
+    Provider::ALL
+        .iter()
+        .position(|&p| p == provider)
+        .unwrap_or(usize::MAX)
 }
 
 fn detect_project_stack(cwd: &Path) -> Option<String> {
@@ -823,5 +892,113 @@ mod tests {
         state.apply(t3_path, Provider::T3Code, ParsedEvent::Completed, 2_500);
         let after_done = state.selected_presence().unwrap();
         assert_eq!(after_done.provider, Provider::Codex);
+    }
+
+    #[test]
+    fn selected_presences_returns_two_distinct_providers_and_honors_user_priority() {
+        let mut state = ActivityState::default();
+        let codex_path = Path::new("codex-a");
+        let codex_second = Path::new("codex-b");
+        let claude_path = Path::new("claude-a");
+        let anti_path = Path::new("anti-a");
+
+        state.apply(
+            codex_path,
+            Provider::Codex,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 1_000,
+            },
+            1_000,
+        );
+        state.apply(
+            codex_path,
+            Provider::Codex,
+            ParsedEvent::ToolStarted {
+                activity: crate::events::ToolActivity {
+                    label: "Editing files".to_string(),
+                    file: None,
+                    language: None,
+                },
+            },
+            1_500,
+        );
+        state.apply(
+            codex_second,
+            Provider::Codex,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 1_200,
+            },
+            1_200,
+        );
+        state.apply(
+            claude_path,
+            Provider::ClaudeCode,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 2_000,
+            },
+            2_000,
+        );
+        state.apply(
+            anti_path,
+            Provider::Antigravity,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 3_000,
+            },
+            3_000,
+        );
+
+        let auto = state.selected_presences(2, &[], None);
+        assert_eq!(
+            auto.iter().map(|p| p.provider).collect::<Vec<_>>(),
+            vec![Provider::Codex, Provider::Antigravity]
+        );
+
+        let custom = state.selected_presences(
+            2,
+            &[Provider::ClaudeCode, Provider::Antigravity, Provider::Codex],
+            None,
+        );
+        assert_eq!(
+            custom.iter().map(|p| p.provider).collect::<Vec<_>>(),
+            vec![Provider::ClaudeCode, Provider::Antigravity]
+        );
+
+        let foreground = PresenceSnapshot {
+            provider: Provider::ChatGpt,
+            project: "ChatGPT".to_string(),
+            project_stack: None,
+            current_file: None,
+            current_language: None,
+            activity: "Using AI assistant".to_string(),
+            phase: Phase::Thinking,
+            started_at_ms: 4_000,
+            agent: None,
+            reasoning: None,
+        };
+        let fg_prioritized =
+            state.selected_presences(2, &[Provider::ChatGpt], Some(foreground.clone()));
+        assert_eq!(
+            fg_prioritized
+                .iter()
+                .map(|p| p.provider)
+                .collect::<Vec<_>>(),
+            vec![Provider::ChatGpt, Provider::Codex]
+        );
+
+        // Single rich session + distinct focused app fills both slots automatically.
+        let mut single = ActivityState::default();
+        single.apply(
+            codex_path,
+            Provider::Codex,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 1_000,
+            },
+            1_000,
+        );
+        let combined = single.selected_presences(2, &[], Some(foreground));
+        assert_eq!(
+            combined.iter().map(|p| p.provider).collect::<Vec<_>>(),
+            vec![Provider::Codex, Provider::ChatGpt]
+        );
     }
 }

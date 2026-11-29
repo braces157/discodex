@@ -56,12 +56,12 @@ See [docs/USAGE.md](docs/USAGE.md) for full details on storage schemas, pricing 
 
 Discodex pairs **rich local session adapters** (reading structured local logs and SQLite stores) with **focused-app detection** for broad compatibility across editors, terminals, and web apps.
 
-- **22 Rich session adapters:** OpenAI Codex, Claude Code, Google Antigravity, DeepSeek Harness, Gemini CLI, Qwen Code, GitHub Copilot CLI, Factory Droid, Kiro, Cursor, Windsurf / Cascade, Junie (JetBrains), Aider, Cline, Roo Code, Continue, Block Goose, Charm Crush, OpenCode, Zed, Kilo Code, T3 Code.
-- **18 Focused-app targets:** ChatGPT, Claude, Google Gemini, Cursor, Windsurf, Trae, Kiro, Zed AI, OpenCode, Aider, GitHub Copilot, Cline, Roo Code, Continue, Perplexity, Microsoft Copilot, Poe, T3 Code.
+- **23 Rich session adapters:** OpenAI Codex, Claude Code, Google Antigravity, DeepSeek Harness, Gemini CLI, Qwen Code, GitHub Copilot CLI, Factory Droid, Kiro, Cursor, Windsurf / Cascade, Junie (JetBrains), Aider, Cline, Roo Code, Continue, Block Goose, Charm Crush, OpenCode, Zed, Kilo Code, T3 Code, ZCode.
+- **19 Focused-app targets:** ChatGPT, Claude, Google Gemini, Cursor, Windsurf, Trae, Kiro, Zed AI, OpenCode, Aider, GitHub Copilot, Cline, Roo Code, Continue, Perplexity, Microsoft Copilot, Poe, T3 Code, ZCode.
 - **1 Activity-only adapter:** Sourcegraph Amp.
 
 <details>
-<summary><strong>View full 41-target provider matrix</strong></summary>
+<summary><strong>View full 43-target provider matrix</strong></summary>
 
 | Provider | Detection source | Detail level |
 | --- | --- | --- |
@@ -87,6 +87,7 @@ Discodex pairs **rich local session adapters** (reading structured local logs an
 | Zed | Local SQLite thread database | Rich |
 | Kilo Code | Local SQLite session database | Rich |
 | T3 Code | Local SQLite orchestration database | Rich |
+| ZCode | Local SQLite session & usage database | Rich |
 | Sourcegraph Amp | Local JSONL thread log | Activity only |
 | ChatGPT | Focused app / window | Standard |
 | Claude | Focused app / window | Standard |
@@ -106,6 +107,7 @@ Discodex pairs **rich local session adapters** (reading structured local logs an
 | Microsoft Copilot | Focused app / window | Standard |
 | Poe | Focused app / window | Standard |
 | T3 Code | Focused app / window | Standard |
+| ZCode | Focused app / window | Standard |
 
 </details>
 

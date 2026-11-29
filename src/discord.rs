@@ -38,28 +38,30 @@ impl PresenceSnapshot {
     }
 }
 
-pub struct DiscordPublisher {
+struct PresenceSlot {
     application_id: String,
+    secondary: bool,
     client: Option<DiscordIpcClient>,
     last_sent: Option<PresenceSnapshot>,
     last_error: Option<String>,
 }
 
-impl DiscordPublisher {
-    pub fn new(application_id: String) -> Self {
+impl PresenceSlot {
+    fn new(application_id: String, secondary: bool) -> Self {
         Self {
             application_id,
+            secondary,
             client: None,
             last_sent: None,
             last_error: None,
         }
     }
 
-    pub fn is_connected(&self) -> bool {
+    fn is_connected(&self) -> bool {
         self.client.is_some()
     }
 
-    pub fn diagnostic_status(&self) -> String {
+    fn diagnostic_status(&self) -> String {
         if self.application_id.trim().is_empty() {
             "Application ID missing".to_string()
         } else if self.is_connected() {
@@ -71,10 +73,11 @@ impl DiscordPublisher {
         }
     }
 
-    pub fn sync(
+    fn sync(
         &mut self,
         desired: Option<&PresenceSnapshot>,
         force_refresh: bool,
+        allow_reconnect: bool,
         privacy: &PrivacySettings,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let redacted = desired.map(|snapshot| snapshot.redacted(privacy));
@@ -88,6 +91,9 @@ impl DiscordPublisher {
             return Ok(());
         }
         if desired.is_some() && self.client.is_none() {
+            if !allow_reconnect {
+                return Ok(());
+            }
             let mut client = DiscordIpcClient::new(&self.application_id);
             if let Err(error) = client.connect() {
                 self.client = None;
@@ -100,7 +106,11 @@ impl DiscordPublisher {
 
         match desired {
             Some(snapshot) if force_refresh || self.last_sent.as_ref() != Some(snapshot) => {
-                let activity = build_activity(snapshot, privacy);
+                // Discord Desktop only displays one `Playing` (type 0) RPC card at a time;
+                // pairing Slot 1 (`Playing`) with Slot 2 (`Watching`, type 3) on a distinct
+                // Application ID lets Discord render both cards simultaneously from one process.
+                let activity_type = self.secondary.then_some(activity::ActivityType::Watching);
+                let activity = build_activity_with_type(snapshot, privacy, activity_type);
                 if let Err(error) = self.client.as_mut().unwrap().set_activity(activity) {
                     self.last_error = Some(error.to_string());
                     self.disconnect();
@@ -130,15 +140,115 @@ impl DiscordPublisher {
     }
 }
 
-impl Drop for DiscordPublisher {
+impl Drop for PresenceSlot {
     fn drop(&mut self) {
         self.disconnect();
     }
 }
 
+pub struct DiscordPublisher {
+    slots: Vec<PresenceSlot>,
+}
+
+impl DiscordPublisher {
+    pub fn new(application_ids: Vec<String>) -> Self {
+        let mut slots = Vec::new();
+        for id in application_ids {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if slots
+                .iter()
+                .any(|slot: &PresenceSlot| slot.application_id == trimmed)
+            {
+                continue;
+            }
+            let secondary = !slots.is_empty();
+            slots.push(PresenceSlot::new(trimmed.to_string(), secondary));
+        }
+        Self { slots }
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.slots.iter().any(PresenceSlot::is_connected)
+    }
+
+    pub fn all_needed_connected(&self, needed: usize) -> bool {
+        let active = needed.min(self.slots.len());
+        active > 0
+            && self
+                .slots
+                .iter()
+                .take(active)
+                .all(PresenceSlot::is_connected)
+    }
+
+    pub fn diagnostic_status(&self, dual_enabled: bool) -> String {
+        match self.slots.as_slice() {
+            [] => "Application ID missing".to_string(),
+            [single] => {
+                let status = single.diagnostic_status();
+                if dual_enabled {
+                    format!(
+                        "{status} (1 slot active; set secondary_discord_application_id in config.toml for 2 simultaneous presences)"
+                    )
+                } else {
+                    status
+                }
+            }
+            slots => slots
+                .iter()
+                .enumerate()
+                .map(|(index, slot)| format!("Slot {}: {}", index + 1, slot.diagnostic_status()))
+                .collect::<Vec<_>>()
+                .join(" | "),
+        }
+    }
+
+    pub fn sync_many(
+        &mut self,
+        desired: &[PresenceSnapshot],
+        force_refresh: bool,
+        allow_reconnect: bool,
+        privacy: &PrivacySettings,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut first_error: Option<Box<dyn std::error::Error>> = None;
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if let Err(error) =
+                slot.sync(desired.get(index), force_refresh, allow_reconnect, privacy)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    pub fn clear_all(&mut self, privacy: &PrivacySettings) {
+        let _ = self.sync_many(&[], false, false, privacy);
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn build_activity(
     snapshot: &PresenceSnapshot,
     privacy: &PrivacySettings,
+) -> activity::Activity<'static> {
+    build_activity_with_type(snapshot, privacy, None)
+}
+
+pub(crate) fn build_activity_with_type(
+    snapshot: &PresenceSnapshot,
+    privacy: &PrivacySettings,
+    activity_type: Option<activity::ActivityType>,
 ) -> activity::Activity<'static> {
     let snapshot = snapshot.redacted(privacy);
     let context = snapshot
@@ -191,6 +301,9 @@ pub(crate) fn build_activity(
         .details(details)
         .state(state)
         .timestamps(activity::Timestamps::new().start(snapshot.started_at_ms));
+    if let Some(kind) = activity_type {
+        activity = activity.activity_type(kind);
+    }
 
     let mut large_text = match &snapshot.agent {
         Some(agent) => format!("{provider} • {agent}"),
@@ -457,5 +570,66 @@ mod tests {
             tool_value["assets"]["large_text"],
             "Google Antigravity • DeepCoder"
         );
+    }
+
+    #[test]
+    fn publisher_deduplicates_application_ids_and_reports_slot_diagnostics() {
+        let empty = DiscordPublisher::new(vec!["  ".to_string()]);
+        assert_eq!(empty.slot_count(), 0);
+        assert_eq!(empty.diagnostic_status(true), "Application ID missing");
+
+        let dedup =
+            DiscordPublisher::new(vec!["111".to_string(), " 111 ".to_string(), "".to_string()]);
+        assert_eq!(dedup.slot_count(), 1);
+        assert!(
+            dedup
+                .diagnostic_status(true)
+                .contains("secondary_discord_application_id")
+        );
+        assert!(
+            !dedup
+                .diagnostic_status(false)
+                .contains("secondary_discord_application_id")
+        );
+
+        let dual = DiscordPublisher::new(vec!["111".to_string(), "222".to_string()]);
+        assert_eq!(dual.slot_count(), 2);
+        let status = dual.diagnostic_status(true);
+        assert!(status.contains("Slot 1:"));
+        assert!(status.contains("Slot 2:"));
+        assert!(!dual.all_needed_connected(1));
+        assert!(!dual.all_needed_connected(2));
+    }
+
+    #[test]
+    fn secondary_slot_uses_watching_activity_type_so_discord_renders_both_cards() {
+        let snapshot = PresenceSnapshot {
+            provider: Provider::ClaudeCode,
+            project: "Discodex".to_string(),
+            project_stack: Some("Rust".to_string()),
+            current_file: None,
+            current_language: None,
+            activity: "Editing files".to_string(),
+            phase: Phase::RunningTools,
+            started_at_ms: 1_789_187_508_000,
+            agent: None,
+            reasoning: None,
+        };
+        let primary = serde_json::to_value(build_activity_with_type(
+            &snapshot,
+            &PrivacySettings::default(),
+            None,
+        ))
+        .unwrap();
+        assert!(primary.get("type").is_none());
+
+        let secondary = serde_json::to_value(build_activity_with_type(
+            &snapshot,
+            &PrivacySettings::default(),
+            Some(activity::ActivityType::Watching),
+        ))
+        .unwrap();
+        assert_eq!(secondary["type"], 3);
+        assert_eq!(secondary["name"], "Claude Code");
     }
 }

@@ -1,4 +1,4 @@
-use std::{fs, io, path::PathBuf};
+use std::{collections::HashSet, fs, io, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use winreg::{
@@ -6,15 +6,22 @@ use winreg::{
     enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
 };
 
+use crate::provider::Provider;
+
 const EMBEDDED_DISCORD_APPLICATION_ID: &str = env!("DISCODEX_EMBEDDED_APPLICATION_ID");
+const EMBEDDED_SECONDARY_DISCORD_APPLICATION_ID: &str =
+    env!("DISCODEX_EMBEDDED_SECONDARY_APPLICATION_ID");
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppConfig {
     pub discord_application_id: String,
+    pub secondary_discord_application_id: String,
     pub enabled: bool,
     pub start_with_windows: bool,
     pub foreground_detection: bool,
+    pub dual_presence: bool,
+    pub provider_priority: Vec<String>,
     pub privacy: PrivacySettings,
 }
 
@@ -40,9 +47,12 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             discord_application_id: String::new(),
+            secondary_discord_application_id: String::new(),
             enabled: true,
             start_with_windows: false,
             foreground_detection: true,
+            dual_presence: true,
+            provider_priority: Vec::new(),
             privacy: PrivacySettings::default(),
         }
     }
@@ -109,6 +119,52 @@ impl AppConfig {
             EMBEDDED_DISCORD_APPLICATION_ID,
         )
     }
+
+    pub fn effective_secondary_discord_application_id(&self) -> Option<String> {
+        let primary = self.effective_discord_application_id();
+        effective_secondary_application_id(
+            &self.secondary_discord_application_id,
+            EMBEDDED_SECONDARY_DISCORD_APPLICATION_ID,
+            &primary,
+        )
+    }
+
+    pub fn effective_discord_application_ids(&self) -> Vec<String> {
+        let primary = self.effective_discord_application_id();
+        if primary.is_empty() {
+            return Vec::new();
+        }
+        let mut ids = vec![primary];
+        if self.dual_presence
+            && let Some(secondary) = self.effective_secondary_discord_application_id()
+        {
+            ids.push(secondary);
+        }
+        ids
+    }
+
+    pub fn priority_providers(&self) -> Vec<Provider> {
+        let mut seen = HashSet::new();
+        let mut ordered = Vec::new();
+        for key in &self.provider_priority {
+            if let Some(provider) = Provider::from_config_key(key)
+                && seen.insert(provider)
+            {
+                ordered.push(provider);
+            }
+        }
+        ordered
+    }
+
+    pub fn set_priority_providers(&mut self, providers: &[Provider]) {
+        let mut seen = HashSet::new();
+        self.provider_priority = providers
+            .iter()
+            .copied()
+            .filter(|provider| seen.insert(*provider))
+            .map(|provider| provider.logo_slug().to_string())
+            .collect();
+    }
 }
 
 fn effective_application_id(configured: &str, embedded: &str) -> String {
@@ -118,6 +174,15 @@ fn effective_application_id(configured: &str, embedded: &str) -> String {
     } else {
         embedded.trim().to_string()
     }
+}
+
+fn effective_secondary_application_id(
+    configured: &str,
+    embedded: &str,
+    primary: &str,
+) -> Option<String> {
+    let candidate = effective_application_id(configured, embedded);
+    (!candidate.is_empty() && candidate != primary.trim()).then_some(candidate)
 }
 
 pub fn set_start_with_windows(enabled: bool) -> io::Result<()> {
@@ -215,5 +280,54 @@ mod tests {
         assert_eq!(effective_application_id("222", "111"), "222");
         assert_eq!(effective_application_id("", "111"), "111");
         assert_eq!(effective_application_id("   ", "111"), "111");
+    }
+
+    #[test]
+    fn secondary_id_requires_distinct_non_empty_value_and_respects_dual_toggle() {
+        assert_eq!(
+            effective_secondary_application_id("222", "", "111"),
+            Some("222".to_string())
+        );
+        assert_eq!(effective_secondary_application_id("111", "", "111"), None);
+        assert_eq!(effective_secondary_application_id("", "111", "111"), None);
+        assert_eq!(
+            effective_secondary_application_id("", "333", "111"),
+            Some("333".to_string())
+        );
+
+        let mut config = AppConfig {
+            discord_application_id: "111".to_string(),
+            secondary_discord_application_id: "222".to_string(),
+            dual_presence: true,
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            config.effective_discord_application_ids(),
+            vec!["111", "222"]
+        );
+
+        config.dual_presence = false;
+        assert_eq!(config.effective_discord_application_ids(), vec!["111"]);
+
+        config.dual_presence = true;
+        config.secondary_discord_application_id = "111".to_string();
+        assert_eq!(config.effective_discord_application_ids(), vec!["111"]);
+    }
+
+    #[test]
+    fn provider_priority_deduplicates_accepts_names_and_round_trips() {
+        let mut config: AppConfig = toml::from_str(
+            r#"
+            dual_presence = true
+            provider_priority = ["Claude Code", "codex", "claude-code", "invalid", "t3-code"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.priority_providers(),
+            vec![Provider::ClaudeCode, Provider::Codex, Provider::T3Code]
+        );
+        config.set_priority_providers(&[Provider::T3Code, Provider::Codex, Provider::T3Code]);
+        assert_eq!(config.provider_priority, vec!["t3-code", "codex"]);
     }
 }

@@ -41,6 +41,7 @@ use tray::TrayStatus;
 enum WorkerEvent {
     Paths(Vec<PathBuf>),
     ToggleEnabled,
+    ToggleDualPresence,
     ToggleForegroundDetection,
     ToggleStartup,
     ToggleReasoning,
@@ -128,7 +129,7 @@ where
     let mut quit = false;
     for arg in args {
         match arg.as_ref() {
-            "--usage" => return CliAction::Usage,
+            "--usage" | "--presence" => return CliAction::Usage,
             "--diagnostics" => return CliAction::Diagnostics,
             "--quit" | "--stop" => quit = true,
             "--replace" | "--restart" => replace = true,
@@ -260,6 +261,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let status = Arc::new(Mutex::new(TrayStatus {
         enabled: config.enabled,
         foreground_detection: config.foreground_detection,
+        dual_presence: config.dual_presence,
         start_with_windows: config.start_with_windows,
         privacy: config.privacy.clone(),
         text: "Starting...".to_string(),
@@ -328,8 +330,8 @@ fn worker_loop(
     let mut activity = ActivityState::default();
     let mut schedule = Schedule::new(&session_sources);
     let mut ingestion = Ingestion::new(session_sources);
-    let mut effective_application_id = config.effective_discord_application_id();
-    let mut publisher = DiscordPublisher::new(effective_application_id.clone());
+    let mut effective_application_ids = config.effective_discord_application_ids();
+    let mut publisher = DiscordPublisher::new(effective_application_ids.clone());
     ingestion.bootstrap(&mut activity);
     let startup_now = now_ms();
     activity.expire_terminal_candidates(startup_now);
@@ -337,8 +339,14 @@ fn worker_loop(
     log_line(&format!(
         "read historical logs. Initial presence: {:?}",
         activity
-            .selected_presence()
+            .selected_presences(
+                publisher.slot_count().max(1),
+                &config.priority_providers(),
+                None,
+            )
+            .into_iter()
             .map(|snapshot| snapshot.redacted(&config.privacy))
+            .collect::<Vec<_>>()
     ));
 
     let watch_tx = tx.clone();
@@ -395,7 +403,7 @@ fn worker_loop(
             );
         }
     }
-    let mut last_desired: Option<PresenceSnapshot> = None;
+    let mut last_desired: Vec<PresenceSnapshot> = Vec::new();
 
     loop {
         let now = now_ms();
@@ -434,56 +442,58 @@ fn worker_loop(
         activity.expire_terminal_candidates(now);
         activity.discard_stale_active(now, SESSION_ACTIVE_TIMEOUT_MS);
 
-        let desired = if !config.enabled {
-            None
+        let max_slots = publisher.slot_count().max(1);
+        let priority = config.priority_providers();
+        let desired: Vec<PresenceSnapshot> = if !config.enabled {
+            Vec::new()
         } else if let Some(started_at_ms) = schedule.test_started_at_ms() {
-            Some(PresenceSnapshot {
-                provider: Provider::Codex,
-                project: "Discodex Test".to_string(),
-                project_stack: Some("Rust".to_string()),
-                current_file: None,
-                current_language: None,
-                activity: "Testing rich presence".to_string(),
-                phase: state::Phase::Thinking,
-                started_at_ms,
-                agent: Some("DeepCoder".to_string()),
-                reasoning: Some("Evaluating test presence".to_string()),
-            })
+            build_test_presences(started_at_ms, max_slots, &priority)
         } else {
-            activity
-                .selected_presence()
-                .or_else(|| schedule.foreground_presence())
-        };
+            activity.selected_presences(max_slots, &priority, schedule.foreground_presence())
+        }
+        .into_iter()
+        .map(|snapshot| snapshot.redacted(&config.privacy))
+        .collect();
 
-        let desired = desired.map(|snapshot| snapshot.redacted(&config.privacy));
-
-        if desired != last_desired {
+        let desired_changed = desired != last_desired;
+        if desired_changed {
             log_line(&format!("desired presence changed: {:?}", desired));
             last_desired = desired.clone();
         }
 
-        let can_attempt = schedule.can_publish(now, desired.is_some(), publisher.is_connected());
-        if can_attempt {
-            let force_refresh =
-                schedule.force_refresh(now, desired.is_some(), publisher.is_connected());
-            let sync_res = publisher.sync(desired.as_ref(), force_refresh, &config.privacy);
+        let has_presence = !desired.is_empty();
+        let needed_connected = publisher.all_needed_connected(desired.len());
+        let allow_reconnect = schedule.can_publish(now, has_presence, needed_connected);
+        let force_refresh = schedule.force_refresh(now, has_presence, needed_connected);
+        if allow_reconnect || force_refresh || (desired_changed && publisher.is_connected()) {
+            let sync_res =
+                publisher.sync_many(&desired, force_refresh, allow_reconnect, &config.privacy);
             if let Err(error) = sync_res {
                 log_line(&format!("publisher.sync error: {error}"));
                 schedule.publish_failed(now);
             } else {
-                schedule.published(now, publisher.is_connected(), force_refresh);
+                schedule.published(
+                    now,
+                    publisher.all_needed_connected(desired.len()),
+                    force_refresh,
+                );
             }
         }
 
         update_status(
             &status,
             &config,
-            &effective_application_id,
+            &effective_application_ids,
             &publisher,
-            desired.as_ref(),
+            &desired,
         );
 
-        let timeout = schedule.timeout(now, &activity, desired.is_some(), publisher.is_connected());
+        let timeout = schedule.timeout(
+            now,
+            &activity,
+            has_presence,
+            publisher.all_needed_connected(desired.len()),
+        );
 
         let event = match timeout {
             Some(duration) => match rx.recv_timeout(duration) {
@@ -519,12 +529,13 @@ fn worker_loop(
                     ingestion.handle_path(&mut activity, &path);
                 }
                 if reload_config && let Ok(reloaded) = config.reload(&config_path) {
-                    let reloaded_application_id = reloaded.effective_discord_application_id();
-                    let app_id_changed = reloaded_application_id != effective_application_id;
+                    let reloaded_application_ids = reloaded.effective_discord_application_ids();
+                    let app_ids_changed = reloaded_application_ids != effective_application_ids;
                     config = reloaded;
-                    if app_id_changed {
-                        effective_application_id = reloaded_application_id;
-                        publisher = DiscordPublisher::new(effective_application_id.clone());
+                    if app_ids_changed {
+                        publisher.clear_all(&config.privacy);
+                        effective_application_ids = reloaded_application_ids;
+                        publisher = DiscordPublisher::new(effective_application_ids.clone());
                     }
                     sync_start_with_windows(config.start_with_windows);
                 }
@@ -532,6 +543,16 @@ fn worker_loop(
             WorkerEvent::ToggleEnabled => {
                 config.enabled = !config.enabled;
                 let _ = config.save(&config_path);
+            }
+            WorkerEvent::ToggleDualPresence => {
+                config.dual_presence = !config.dual_presence;
+                let _ = config.save(&config_path);
+                let updated_ids = config.effective_discord_application_ids();
+                if updated_ids != effective_application_ids {
+                    publisher.clear_all(&config.privacy);
+                    effective_application_ids = updated_ids;
+                    publisher = DiscordPublisher::new(effective_application_ids.clone());
+                }
             }
             WorkerEvent::ToggleForegroundDetection => {
                 config.foreground_detection = !config.foreground_detection;
@@ -572,7 +593,7 @@ fn worker_loop(
                 }
             }
             WorkerEvent::OpenDiagnostics => {
-                let discord = publisher.diagnostic_status();
+                let discord = publisher.diagnostic_status(config.dual_presence);
                 let report = diagnostics::DiagnosticSnapshot {
                     ingestion: &ingestion,
                     activity: &activity,
@@ -599,21 +620,86 @@ fn worker_loop(
         }
     }
 
-    let _ = publisher.sync(None, false, &config.privacy);
+    publisher.clear_all(&config.privacy);
+}
+
+fn build_test_presences(
+    started_at_ms: i64,
+    max_slots: usize,
+    priority: &[Provider],
+) -> Vec<PresenceSnapshot> {
+    let first = priority.first().copied().unwrap_or(Provider::Codex);
+    let mut snapshots = vec![PresenceSnapshot {
+        provider: first,
+        project: "Discodex Test".to_string(),
+        project_stack: Some("Rust".to_string()),
+        current_file: None,
+        current_language: None,
+        activity: "Testing rich presence".to_string(),
+        phase: state::Phase::Thinking,
+        started_at_ms,
+        agent: Some("DeepCoder".to_string()),
+        reasoning: Some("Evaluating test presence".to_string()),
+    }];
+    if max_slots >= 2 {
+        let second = priority
+            .iter()
+            .copied()
+            .find(|&provider| provider != first)
+            .unwrap_or(if first == Provider::ClaudeCode {
+                Provider::Codex
+            } else {
+                Provider::ClaudeCode
+            });
+        snapshots.push(PresenceSnapshot {
+            provider: second,
+            project: "Discodex Dual Test".to_string(),
+            project_stack: Some("Rust".to_string()),
+            current_file: None,
+            current_language: None,
+            activity: "Testing second rich presence".to_string(),
+            phase: state::Phase::RunningTools,
+            started_at_ms,
+            agent: None,
+            reasoning: None,
+        });
+    }
+    snapshots
 }
 
 fn update_status(
     shared: &Arc<Mutex<TrayStatus>>,
     config: &AppConfig,
-    effective_application_id: &str,
+    effective_application_ids: &[String],
     publisher: &DiscordPublisher,
-    desired: Option<&PresenceSnapshot>,
+    desired: &[PresenceSnapshot],
 ) {
     let text = if !config.enabled {
         "Presence disabled".to_string()
-    } else if effective_application_id.trim().is_empty() {
+    } else if effective_application_ids.is_empty() {
         "Discord Application ID missing from this build".to_string()
-    } else if let Some(presence) = desired {
+    } else if desired.len() >= 2 {
+        let summary = desired
+            .iter()
+            .take(2)
+            .map(|presence| {
+                format!(
+                    "{} ({})",
+                    presence.provider.display_name(),
+                    presence.project
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let formatted = if publisher.all_needed_connected(desired.len()) {
+            summary
+        } else if publisher.is_connected() {
+            format!("Slot 2 unavailable — {summary}")
+        } else {
+            format!("Discord unavailable — {summary}")
+        };
+        truncate_status(formatted)
+    } else if let Some(presence) = desired.first() {
         let phase = presence.phase.label();
         let agent_part = presence
             .agent
@@ -638,15 +724,7 @@ fn update_status(
                 presence.project
             )
         };
-        if formatted.len() > 127 {
-            let mut end = 127;
-            while end > 0 && !formatted.is_char_boundary(end) {
-                end -= 1;
-            }
-            formatted[..end].to_string()
-        } else {
-            formatted
-        }
+        truncate_status(formatted)
     } else {
         "Idle".to_string()
     };
@@ -654,9 +732,22 @@ fn update_status(
     if let Ok(mut status) = shared.lock() {
         status.enabled = config.enabled;
         status.foreground_detection = config.foreground_detection;
+        status.dual_presence = config.dual_presence;
         status.start_with_windows = config.start_with_windows;
         status.privacy = config.privacy.clone();
         status.text = text;
+    }
+}
+
+fn truncate_status(formatted: String) -> String {
+    if formatted.len() > 127 {
+        let mut end = 127;
+        while end > 0 && !formatted.is_char_boundary(end) {
+            end -= 1;
+        }
+        formatted[..end].to_string()
+    } else {
+        formatted
     }
 }
 
@@ -777,6 +868,16 @@ mod tests {
             CliAction::Run { replace: true }
         );
         assert_eq!(parse_cli_action(["--usage"]), CliAction::Usage);
+        assert_eq!(parse_cli_action(["--presence"]), CliAction::Usage);
         assert_eq!(parse_cli_action(["--diagnostics"]), CliAction::Diagnostics);
+
+        let dual_test = build_test_presences(1_000, 2, &[Provider::T3Code, Provider::Cursor]);
+        assert_eq!(dual_test.len(), 2);
+        assert_eq!(dual_test[0].provider, Provider::T3Code);
+        assert_eq!(dual_test[1].provider, Provider::Cursor);
+
+        let single_test = build_test_presences(1_000, 1, &[]);
+        assert_eq!(single_test.len(), 1);
+        assert_eq!(single_test[0].provider, Provider::Codex);
     }
 }
