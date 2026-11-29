@@ -175,9 +175,7 @@ impl PresenceSettingsState {
             self.error = Some("Cannot locate %APPDATA%\\Discodex\\config.toml.".into());
             return;
         };
-        if !path.exists()
-            && let Err(err) = self.config.save(path)
-        {
+        if let Err(err) = ensure_config_file_without_privacy_defaults(path) {
             self.error = Some(format!("Could not create config.toml: {err}"));
             return;
         }
@@ -353,6 +351,27 @@ fn open_exclusive(path: &Path, create_new: bool) -> io::Result<File> {
     #[cfg(not(windows))]
     file.lock()?;
     Ok(file)
+}
+
+fn ensure_config_file_without_privacy_defaults(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(windows)]
+    opts.share_mode(0);
+
+    match opts.open(path) {
+        Ok(mut file) => {
+            file.write_all(
+                b"# Discodex configuration\n# Add optional overrides such as secondary_discord_application_id below.\n",
+            )?;
+            file.flush()
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 fn file_mtime(path: &PathBuf) -> Option<SystemTime> {
@@ -1095,6 +1114,30 @@ mod tests {
         state.set_dual_presence(true);
         assert!(!state.config.dual_presence);
         assert!(state.error.is_some());
+
+        // Creating a missing config file for the editor must not write defaulted privacy keys.
+        let missing_path = dir.join("fresh-config.toml");
+        ensure_config_file_without_privacy_defaults(&missing_path).unwrap();
+        let starter_text = fs::read_to_string(&missing_path).unwrap();
+        assert!(
+            !starter_text.contains("show_project_names"),
+            "{starter_text}"
+        );
+        assert!(!starter_text.contains("show_file_names"), "{starter_text}");
+        let mut retained = AppConfig::default();
+        retained.privacy.show_project_names = false;
+        retained.privacy.show_file_names = false;
+        let reloaded_retained = retained.reload(&missing_path).unwrap();
+        assert!(!reloaded_retained.privacy.show_project_names);
+        assert!(!reloaded_retained.privacy.show_file_names);
+
+        // Existing config files must not be overwritten when opening in the editor.
+        fs::write(&missing_path, "[privacy]\nshow_project_names = false\n").unwrap();
+        ensure_config_file_without_privacy_defaults(&missing_path).unwrap();
+        assert_eq!(
+            fs::read_to_string(&missing_path).unwrap(),
+            "[privacy]\nshow_project_names = false\n"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

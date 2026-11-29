@@ -207,16 +207,19 @@ fn poll_turns(
     }
     records.reverse();
 
-    for (session_id, turn_id, status, started_at, completed_at) in records {
+    for (session_id, _, status, started_at, completed_at) in &records {
         let status_lower = status.trim().to_ascii_lowercase();
         let entry = turn_statuses.entry(session_id.clone()).or_default();
         if status_lower == "running" {
             entry.has_running = true;
         } else if matches!(status_lower.as_str(), "completed" | "error" | "cancelled") {
-            let terminal_ms = completed_at.unwrap_or(started_at);
+            let terminal_ms = completed_at.unwrap_or(*started_at);
             entry.latest_terminal_ms = entry.latest_terminal_ms.max(terminal_ms);
         }
+    }
 
+    for (session_id, turn_id, status, started_at, _) in records {
+        let status_lower = status.trim().to_ascii_lowercase();
         let key = format!("turn:{session_id}:{turn_id}:{status_lower}");
         if !seen.insert(key) {
             continue;
@@ -243,7 +246,11 @@ fn poll_turns(
                     },
                 });
             }
-            "completed" | "error" | "cancelled" => {
+            "completed" | "error" | "cancelled"
+                if !turn_statuses
+                    .get(&session_id)
+                    .is_some_and(|session| session.has_running) =>
+            {
                 completed_out.push(StoreEvent {
                     session: session_id,
                     event: ParsedEvent::Completed,
@@ -808,6 +815,32 @@ mod tests {
                 "GLM-5.3-Flash (max)".to_string(),
             ]
         );
+
+        // 4. Older turn completes and newer turn starts in the same poll -> stays active.
+        conn.execute(
+            "INSERT INTO turn_usage VALUES ('s1', 't-prev', 'completed', ?1, ?2)",
+            [base_now + 3_100, base_now + 3_200],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO turn_usage VALUES ('s1', 't-next', 'running', ?1, NULL)",
+            [base_now + 3_300],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p-next', 'm2', 's1', ?1, ?1, '{\"type\":\"step-start\"}')",
+            [base_now + 3_350],
+        )
+        .unwrap();
+        for ev in poll_at(&db, &mut seen, base_now + 4_000) {
+            state.apply(
+                &db.join(ev.session),
+                Provider::ZCode,
+                ev.event,
+                base_now + 4_000,
+            );
+        }
+        assert!(state.selected_presence().is_some());
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
