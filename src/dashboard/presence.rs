@@ -1,4 +1,11 @@
-use std::{fs, path::PathBuf, time::SystemTime};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use gpui::{Context, FontWeight, IntoElement, ObjectFit, div, img, prelude::*, px, rgb, rgba};
 
@@ -91,76 +98,76 @@ impl PresenceSettingsState {
     }
 
     pub fn set_dual_presence(&mut self, enabled: bool) {
-        if self.config.dual_presence == enabled {
-            return;
-        }
-        self.patch_and_persist(
-            "dual_presence",
-            toml::Value::Boolean(enabled),
-            if enabled {
-                "Dual presence enabled."
+        self.patch_and_persist(|table, current| {
+            if current.dual_presence == enabled {
+                return None;
+            }
+            table.insert("dual_presence".into(), toml::Value::Boolean(enabled));
+            Some(if enabled {
+                "Dual presence enabled.".into()
             } else {
-                "Switched to single presence."
-            },
-        );
+                "Switched to single presence.".into()
+            })
+        });
     }
 
     pub fn add_priority(&mut self, provider: Provider) {
-        let mut order = self.config.priority_providers();
-        if order.contains(&provider) {
-            return;
-        }
-        order.push(provider);
-        let slugs = Self::slug_array(&order);
-        self.patch_and_persist(
-            "provider_priority",
-            slugs,
-            &format!("Added {} to priority list.", provider.display_name()),
-        );
+        self.patch_and_persist(|table, current| {
+            let mut order = current.priority_providers();
+            if order.contains(&provider) {
+                return None;
+            }
+            order.push(provider);
+            table.insert("provider_priority".into(), Self::slug_array(&order));
+            Some(format!(
+                "Added {} to priority list.",
+                provider.display_name()
+            ))
+        });
     }
 
     pub fn remove_priority(&mut self, provider: Provider) {
-        let mut order = self.config.priority_providers();
-        let before = order.len();
-        order.retain(|&item| item != provider);
-        if order.len() == before {
-            return;
-        }
-        let slugs = Self::slug_array(&order);
-        self.patch_and_persist(
-            "provider_priority",
-            slugs,
-            &format!("Removed {} from priority list.", provider.display_name()),
-        );
+        self.patch_and_persist(|table, current| {
+            let mut order = current.priority_providers();
+            let before = order.len();
+            order.retain(|&item| item != provider);
+            if order.len() == before {
+                return None;
+            }
+            table.insert("provider_priority".into(), Self::slug_array(&order));
+            Some(format!(
+                "Removed {} from priority list.",
+                provider.display_name()
+            ))
+        });
     }
 
     pub fn move_priority(&mut self, provider: Provider, delta: isize) {
-        let mut order = self.config.priority_providers();
-        let Some(idx) = order.iter().position(|&item| item == provider) else {
-            return;
-        };
-        let target = idx as isize + delta;
-        if target < 0 || target as usize >= order.len() {
-            return;
-        }
-        order.swap(idx, target as usize);
-        let slugs = Self::slug_array(&order);
-        self.patch_and_persist(
-            "provider_priority",
-            slugs,
-            &format!("Moved {} to #{}.", provider.display_name(), target + 1),
-        );
+        self.patch_and_persist(|table, current| {
+            let mut order = current.priority_providers();
+            let idx = order.iter().position(|&item| item == provider)?;
+            let target = idx as isize + delta;
+            if target < 0 || target as usize >= order.len() {
+                return None;
+            }
+            order.swap(idx, target as usize);
+            table.insert("provider_priority".into(), Self::slug_array(&order));
+            Some(format!(
+                "Moved {} to #{}.",
+                provider.display_name(),
+                target + 1
+            ))
+        });
     }
 
     pub fn clear_priority(&mut self) {
-        if self.config.provider_priority.is_empty() {
-            return;
-        }
-        self.patch_and_persist(
-            "provider_priority",
-            toml::Value::Array(Vec::new()),
-            "Reset priority to automatic order.",
-        );
+        self.patch_and_persist(|table, current| {
+            if current.provider_priority.is_empty() {
+                return None;
+            }
+            table.insert("provider_priority".into(), toml::Value::Array(Vec::new()));
+            Some("Reset priority to automatic order.".into())
+        });
     }
 
     pub fn open_config(&mut self) {
@@ -197,49 +204,17 @@ impl PresenceSettingsState {
         )
     }
 
-    /// Reads the latest `config.toml` table from disk, updates only the single
-    /// requested key without synthesizing omitted privacy keys, writes it back,
-    /// and updates `self.config` only after persistence succeeds.
-    fn patch_and_persist(&mut self, key: &str, value: toml::Value, message: &str) {
-        let Some(path) = &self.config_path else {
+    /// Exclusively opens `config.toml` across the full read-modify-write cycle,
+    /// applies `mutate` against the freshly parsed table and `AppConfig`
+    /// without synthesizing omitted privacy keys, persists in place while
+    /// holding exclusive access, and updates `self.config` only after success.
+    fn patch_and_persist(
+        &mut self,
+        mutate: impl FnOnce(&mut toml::Table, &AppConfig) -> Option<String>,
+    ) {
+        let Some(path) = self.config_path.clone() else {
             self.error = Some("Cannot save: config.toml path unavailable.".into());
             return;
-        };
-        let mut table = if path.exists() {
-            let raw = match fs::read_to_string(path) {
-                Ok(text) => text,
-                Err(err) => {
-                    self.error = Some(format!("Could not read config.toml: {err}"));
-                    return;
-                }
-            };
-            match toml::from_str::<toml::Table>(&raw) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    self.error = Some(format!(
-                        "Could not parse config.toml; fix syntax before editing Presence settings: {err}"
-                    ));
-                    return;
-                }
-            }
-        } else {
-            toml::Table::new()
-        };
-
-        table.insert(key.to_string(), value);
-        let serialized = match toml::to_string_pretty(&table) {
-            Ok(text) => text,
-            Err(err) => {
-                self.error = Some(format!("Could not serialize config.toml: {err}"));
-                return;
-            }
-        };
-        let candidate: AppConfig = match toml::from_str(&serialized) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                self.error = Some(format!("Invalid config.toml after update: {err}"));
-                return;
-            }
         };
         if let Some(parent) = path.parent()
             && let Err(err) = fs::create_dir_all(parent)
@@ -247,15 +222,137 @@ impl PresenceSettingsState {
             self.error = Some(format!("Could not create config directory: {err}"));
             return;
         }
-        if let Err(err) = fs::write(path, serialized) {
+
+        let (mut file, created) = match open_exclusive(&path, false) {
+            Ok(file) => (file, false),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match open_exclusive(&path, true) {
+                    Ok(file) => (file, true),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        match open_exclusive(&path, false) {
+                            Ok(file) => (file, false),
+                            Err(err) => {
+                                self.error =
+                                    Some(format!("Could not open config.toml exclusively: {err}"));
+                                return;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.error =
+                            Some(format!("Could not create config.toml exclusively: {err}"));
+                        return;
+                    }
+                }
+            }
+            Err(err) => {
+                self.error = Some(format!("Could not open config.toml exclusively: {err}"));
+                return;
+            }
+        };
+
+        let mut raw = String::new();
+        if let Err(err) = file.read_to_string(&mut raw) {
+            drop(file);
+            if created {
+                let _ = fs::remove_file(&path);
+            }
+            self.error = Some(format!("Could not read config.toml: {err}"));
+            return;
+        }
+
+        let (mut table, current) = if raw.trim().is_empty() {
+            (toml::Table::new(), AppConfig::default())
+        } else {
+            let table = match toml::from_str::<toml::Table>(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.error = Some(format!(
+                        "Could not parse config.toml; fix syntax before editing Presence settings: {err}"
+                    ));
+                    return;
+                }
+            };
+            let current = match toml::from_str::<AppConfig>(&raw) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    self.error = Some(format!(
+                        "Could not load config.toml; fix invalid values before editing Presence settings: {err}"
+                    ));
+                    return;
+                }
+            };
+            (table, current)
+        };
+
+        let Some(message) = mutate(&mut table, &current) else {
+            drop(file);
+            if created {
+                let _ = fs::remove_file(&path);
+            }
+            self.config = current;
+            self.config_mtime = file_mtime(&path);
+            self.error = None;
+            return;
+        };
+
+        let serialized = match toml::to_string_pretty(&table) {
+            Ok(text) => text,
+            Err(err) => {
+                drop(file);
+                if created {
+                    let _ = fs::remove_file(&path);
+                }
+                self.error = Some(format!("Could not serialize config.toml: {err}"));
+                return;
+            }
+        };
+        let candidate: AppConfig = match toml::from_str(&serialized) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                drop(file);
+                if created {
+                    let _ = fs::remove_file(&path);
+                }
+                self.error = Some(format!("Invalid config.toml after update: {err}"));
+                return;
+            }
+        };
+        if let Err(err) = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.write_all(serialized.as_bytes()))
+            .and_then(|_| file.set_len(serialized.len() as u64))
+            .and_then(|_| file.flush())
+        {
+            drop(file);
+            if created {
+                let _ = fs::remove_file(&path);
+            }
             self.error = Some(format!("Could not save config.toml: {err}"));
             return;
         }
+        drop(file);
+
         self.config = candidate;
-        self.config_mtime = file_mtime(path);
+        self.config_mtime = file_mtime(&path);
         self.error = None;
-        self.notice = Some(message.to_string());
+        self.notice = Some(message);
     }
+}
+
+fn open_exclusive(path: &Path, create_new: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    if create_new {
+        opts.create_new(true);
+    }
+    #[cfg(windows)]
+    opts.share_mode(0);
+
+    let file = opts.open(path)?;
+    #[cfg(not(windows))]
+    file.lock()?;
+    Ok(file)
 }
 
 fn file_mtime(path: &PathBuf) -> Option<SystemTime> {
@@ -944,7 +1041,36 @@ mod tests {
         assert!(!text.contains("show_file_names"), "{text}");
         assert!(!text.contains("share_reasoning"), "{text}");
 
+        // External priority edit on disk must not be overwritten by stale in-memory priority.
+        fs::write(
+            &path,
+            "enabled = true\nprovider_priority = [\"claude-code\", \"codex\"]\n[privacy]\nshow_project_names = false\n",
+        )
+        .unwrap();
+        state.add_priority(Provider::ZCode);
+        let reloaded = AppConfig::load(&path).unwrap();
+        assert_eq!(
+            reloaded.priority_providers(),
+            vec![Provider::ClaudeCode, Provider::Codex, Provider::ZCode]
+        );
+        assert!(!reloaded.privacy.show_project_names);
+
+        // Concurrent open handle on Windows blocks exclusive read-modify-write instead of clobbering.
+        #[cfg(windows)]
+        {
+            let held = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            state.set_dual_presence(false);
+            assert!(state.error.is_some());
+            assert!(state.config.dual_presence);
+            drop(held);
+        }
+
         // External edit disables project names while in-memory state still has true.
+        state.config.privacy.show_project_names = true;
         fs::write(
             &path,
             "enabled = true\n[privacy]\nshow_project_names = false\n",
