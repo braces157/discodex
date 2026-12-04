@@ -13,7 +13,7 @@
 
   <p>
     <a href="#highlights">Highlights</a> &middot;
-    <a href="#usage-dashboard">Usage Dashboard</a> &middot;
+    <a href="#usage-dashboard--presence-priority">Usage &amp; Presence</a> &middot;
     <a href="#provider-support">Providers</a> &middot;
     <a href="#installation">Install</a> &middot;
     <a href="#privacy">Privacy</a> &middot;
@@ -23,31 +23,47 @@
 
 ---
 
-Discodex is a single-binary Windows tray application written in Rust that turns local AI coding activity into **Discord Rich Presence** and tracks **local model usage, cache hit rates, and API cost estimates** across 16 harnesses—without accounts, cloud sync, Electron, or telemetry.
+Discodex is a single-binary Windows tray application written in Rust that turns local AI coding activity into **Discord Rich Presence** (up to 2 simultaneous apps) and tracks **local model usage, cache hit rates, and API cost estimates** across **17 harnesses**—without accounts, cloud sync, Electron, or telemetry.
 
 It runs quietly in the notification area, recovers automatically when Discord or Explorer restarts, and enforces a strict local privacy boundary: normal activity never sends prompts, responses, raw commands, full paths, tool output, window titles, or usage totals to Discord.
+
+<p align="center">
+  <img src="assets/screenshots/discord-rich-presence.png" alt="Live Discord Rich Presence card powered by Discodex" width="420" />
+  <br />
+  <sub><em>Live Discord Rich Presence — unified provider mark, model, project, stack, normalized activity, and elapsed timer.</em></sub>
+</p>
 
 ## Highlights
 
 | Capability | What it does |
 | --- | --- |
-| **39 provider targets** | Combines **21 rich session adapters** (project, language, current file basename, phase, elapsed time), **17 focused-app fallbacks**, and **1 activity-only adapter**. |
-| **Native GPUI usage cockpit** | Click the tray icon for a preloaded Compact or Wide GPUI cockpit with tokens, cache savings, stacked/area charts, 12-week &amp; peak-hours heatmaps, sortable models, and base-rate API cost estimates across **16 harnesses**. |
+| **43 provider targets** | Combines **23 rich session adapters** (project, language, current file basename, phase, elapsed time), **19 focused-app fallbacks**, and **1 activity-only adapter** across **32 providers**. |
+| **Dual Discord Rich Presence** | Publish up to **2 simultaneous Rich Presences** (*Playing* + *Watching*) with automatic ranking or custom visual **Presence Priority** controls in the GPUI popup (`discodex --presence`). |
+| **Native GPUI usage cockpit** | Click the tray icon for a preloaded Compact or Wide GPUI cockpit with KPI sparklines, cache savings, interactive `Area` / `Bar` / `Dots` charts, 12-week &amp; peak-hours heatmaps, Token Mix donut, sortable models, and base-rate API cost estimates across **17 harnesses**. |
 | **Privacy by design** | Strips conversation content, paths, commands, and tool output before anything reaches local Discord IPC. Reasoning headings require explicit opt-in. |
-| **Unified provider artwork** | 31 provider marks rebuilt onto a consistent 512px plate and hosted from this repository—no mismatched external hotlinks. |
+| **Unified provider artwork** | 32 provider marks rebuilt onto a consistent 512px plate and hosted from this repository—no mismatched external hotlinks. |
 | **Zero-dependency footprint** | Single native Windows `.exe` with automatic Discord reconnection, Explorer tray recovery, startup toggle, and CLI lifecycle controls. |
-| **Built-in diagnostics** | One-click local snapshot of detected providers, store access, watcher state, and Discord connection health without exposing paths or session contents. |
+| **Built-in diagnostics** | One-click local snapshot of detected providers, store access, watcher state, dual-presence slots, and Discord connection health without exposing paths or session contents. |
 
-## Usage Dashboard
+## Usage Dashboard &amp; Presence Priority
 
-Click the Discodex tray icon—or run `discodex --usage` (or `discodex --usage --wide`) standalone—to open the preloaded native **GPUI** cockpit tracking local usage across **16 harnesses**:
+Click the Discodex tray icon—or run `discodex --usage`, `discodex --usage --wide`, or `discodex --presence` standalone—to open the preloaded native **GPUI** cockpit tracking local usage across **17 harnesses**:
 
-> **Codex** (including `.jsonl.zst` archives) &middot; **Claude Code** &middot; **Google Antigravity** &middot; **DeepSeek Harness** &middot; **Gemini CLI** &middot; **Qwen Code** &middot; **OpenCode** &middot; **Kilo Code** &middot; **Factory Droid** &middot; **GitHub Copilot CLI** &middot; **Junie** &middot; **Cline** &middot; **Roo Code** &middot; **Zed** &middot; **Crush** &middot; **Aider**
+> **Codex** (including `.jsonl.zst` archives) &middot; **Claude Code** &middot; **Google Antigravity** &middot; **DeepSeek Harness** &middot; **Gemini CLI** &middot; **Qwen Code** &middot; **OpenCode** &middot; **Kilo Code** &middot; **Factory Droid** &middot; **GitHub Copilot CLI** &middot; **Junie** &middot; **Cline** &middot; **Roo Code** &middot; **Zed** &middot; **Crush** &middot; **Aider** &middot; **ZCode**
 
-- **Compact &amp; wide cockpit:** Toggle between the compact tray popup and a two-column analytics cockpit (`w`) featuring KPI sparklines, cache-savings telemetry, `12-Week` streak &amp; `Peak Hours` heatmaps, `Token Mix`, and click-to-expand model rows.
+<p align="center">
+  <img src="assets/screenshots/usage-dashboard-wide.png" alt="Discodex GPUI Usage Dashboard (Wide Cockpit)" width="820" />
+</p>
+
+| Compact Usage Popup (`discodex --usage`) | Presence Priority &amp; Dual Presence (`discodex --presence`) |
+| :---: | :---: |
+| <img src="assets/screenshots/usage-dashboard-compact.png" alt="Discodex Compact Usage Popup" width="400" /> | <img src="assets/screenshots/presence-priority.png" alt="Discodex Presence Priority and Dual Presence Settings" width="400" /> |
+
+- **Compact &amp; wide cockpit:** Toggle between the compact tray popup and a two-column analytics cockpit (`w`) featuring KPI sparklines, cache-savings telemetry, `12-Week` streak &amp; `Peak Hours` heatmaps, `Token Mix` donut, and click-to-expand model rows.
+- **Dual Presence &amp; visual priority:** Switch to the **Presence** tab to toggle `1 App` / `2 Apps` simultaneous Rich Presence and pin custom provider display priority across all 32 providers without hand-editing TOML.
 - **Normalized totals &amp; instant preload:** Cached input and reasoning output are normalized to inclusive totals once across every store format (JSONL, Zstandard, JSON, Markdown, SQLite + `-wal`), and a background tray preloader caches all four periods locally so the popup opens instantly.
-- **Interactive filters &amp; charts:** Filter hero cards, stacked or smooth area charts (`c` — `Tokens`, `Cost`, `Calls`, `Mix` vs `Providers`, rolling `24h` hourly on `Last 24h`), heatmaps, and sortable model rows by time period (`Last 24h`, `7d`, `30d`, `All`) and provider.
-- **Automatic official pricing:** Bundles a Standard API base-rate catalog (checked `2026-11-19`) covering OpenAI, Claude, Google Gemini, DeepSeek, and Qwen (including effort-suffixed model fallback), with per-provider/model overrides in `%APPDATA%\Discodex\usage-rates.toml`.
+- **Interactive filters &amp; charts:** Filter hero cards, interactive `Area`, `Bar`, or `Dots` charts (`c` — `Tokens`, `Cost`, `Calls`; `Total` vs `Providers`; hover to inspect &amp; drag to compare ranges; rolling `24h` hourly on `Last 24h`), heatmaps, and sortable model rows by time period (`Last 24h`, `7d`, `30d`, `All`) and provider.
+- **Automatic official pricing:** Bundles a Standard API base-rate catalog covering OpenAI, Claude, Google Gemini, DeepSeek, Qwen, and GLM (including effort-suffixed model fallback), preserving known priced spend with a `*` partial indicator when a bucket mixes priced and unpriced models. Override any rate in `%APPDATA%\Discodex\usage-rates.toml`.
 - **100% local:** Opens no network listener, makes no API calls, and never sends usage totals or costs to Discord.
 
 See [docs/USAGE.md](docs/USAGE.md) for full details on storage schemas, pricing sources, normalization rules, and custom rate overrides.
@@ -138,10 +154,11 @@ cargo test
 cargo build --release
 ```
 
-The release binary is written to `target\release\discodex.exe`. To embed a custom Discord application ID at build time:
+The release binary is written to `target\release\discodex.exe`. To embed custom primary/secondary Discord application IDs at build time:
 
 ```powershell
-$env:DISCODEX_DISCORD_APPLICATION_ID = "YOUR_APPLICATION_ID"
+$env:DISCODEX_DISCORD_APPLICATION_ID = "YOUR_PRIMARY_APPLICATION_ID"
+$env:DISCODEX_SECONDARY_DISCORD_APPLICATION_ID = "YOUR_SECONDARY_APPLICATION_ID" # optional, for dual presence
 cargo build --release
 ```
 
@@ -150,7 +167,8 @@ cargo build --release
 Run from the download directory (or use `discodex` directly after `tools/discodex.ps1 install` adds it to `PATH`):
 
 ```powershell
-.\discodex.exe --usage          # Open the GPUI Usage Dashboard standalone
+.\discodex.exe --usage          # Open the GPUI Usage Dashboard (add --wide for 2-column layout)
+.\discodex.exe --presence       # Open Presence Priority & Dual Presence settings
 .\discodex.exe --diagnostics    # Print a standalone local diagnostics snapshot
 .\discodex.exe --restart        # Cleanly restart (alias: --replace)
 .\discodex.exe --quit           # Stop the running tray instance (alias: --stop)
@@ -163,15 +181,18 @@ You can also manage local builds and installs with `tools/discodex.ps1`:
 
 ## Tray Controls &amp; Configuration
 
-Right-click the tray icon to toggle presence, focused-app fallback, startup with Windows, privacy switches (**Share reasoning**, **Show project names**, **Show file names**), **Usage Dashboard**, **Diagnostics**, **Open Config**, **Restart**, and **Exit**.
+Right-click the tray icon to toggle presence, **Usage Dashboard**, **Presence Priority...**, **Test Presence**, **Show 2 Presences**, focused-app fallback, startup with Windows, privacy switches (**Share reasoning**, **Show project names**, **Show file names**), **Diagnostics**, **Open Config**, **Restart**, and **Exit**.
 
 Configuration lives at `%APPDATA%\Discodex\config.toml`:
 
 ```toml
 discord_application_id = ""
+secondary_discord_application_id = ""
 enabled = true
 start_with_windows = false
 foreground_detection = true
+dual_presence = true
+provider_priority = []
 
 [privacy]
 share_reasoning = false
@@ -181,7 +202,7 @@ show_file_names = true
 
 - `share_reasoning` is **off by default** (including across upgrades).
 - Hiding project or file names also suppresses opted-in reasoning headings so names cannot leak indirectly.
-- Setting `discord_application_id` overrides the build-time default; leave it empty to use the embedded ID.
+- Setting `discord_application_id` or `secondary_discord_application_id` overrides the build-time defaults; leave empty to use the embedded IDs. Dual presence requires two distinct Application IDs and falls back cleanly to 1 slot otherwise.
 
 See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for every setting.
 
@@ -204,8 +225,8 @@ Read the full privacy model in [docs/PRIVACY.md](docs/PRIVACY.md).
 
 | Guide | Topic |
 | --- | --- |
-| [docs/USAGE.md](docs/USAGE.md) | GPUI usage dashboard, 16 harnesses, normalization, pricing catalog &amp; overrides |
-| [docs/PROVIDERS.md](docs/PROVIDERS.md) | Rich session adapters vs. focused-app detection across all 39 targets |
+| [docs/USAGE.md](docs/USAGE.md) | GPUI usage dashboard, 17 harnesses, normalization, pricing catalog &amp; overrides |
+| [docs/PROVIDERS.md](docs/PROVIDERS.md) | Rich session adapters vs. focused-app detection across all 43 targets |
 | [docs/PRIVACY.md](docs/PRIVACY.md) | Data boundary, opt-in controls, and threat model |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Runtime TOML settings, environment variables, and diagnostics |
 | [docs/INSTALLATION.md](docs/INSTALLATION.md) | Release installation, Windows startup, and building from source |
