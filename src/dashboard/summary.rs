@@ -110,12 +110,16 @@ pub fn render_hero_bento(
     let show_tok_spark = !empty && known_tok_pts >= 2;
     let show_cost_spark =
         !empty && known_cost_pts >= 2 && spark_cost.iter().flatten().any(|v| *v > 0.0);
+    // Plot known priced spend continuously across the 34px KPI ribbon (unpriced-only buckets
+    // contribute $0 to the already-starred partial total) instead of splitting into broken shards.
+    let spark_cost_continuous: Vec<Option<f64>> =
+        spark_cost.iter().map(|v| Some(v.unwrap_or(0.0))).collect();
     let cost_partial_note =
         (!empty && !show_cost_spark && total_cost_buckets > 0 && cost.0.is_some()).then(|| {
             if known_cost_pts == 0 {
                 "Unpriced models in daily buckets".to_string()
             } else {
-                format!("{known_cost_pts}/{total_cost_buckets} buckets fully priced")
+                format!("{known_cost_pts}/{total_cost_buckets} buckets priced")
             }
         });
 
@@ -213,7 +217,11 @@ pub fn render_hero_bento(
                         ),
                 )
                 .when(show_cost_spark, |card| {
-                    card.child(div().mt(px(6.)).child(sparkline(spark_cost, ACCENT_COST)))
+                    card.child(
+                        div()
+                            .mt(px(6.))
+                            .child(sparkline(spark_cost_continuous, ACCENT_COST)),
+                    )
                 })
                 .when_some(cost_partial_note, |card, note| {
                     card.child(

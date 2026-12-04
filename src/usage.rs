@@ -83,6 +83,8 @@ pub struct UsageDay {
     pub output_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
     pub estimated_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_partial: bool,
     pub requests: u64,
 }
 
@@ -95,6 +97,8 @@ pub struct UsageHour {
     pub output_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
     pub estimated_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_partial: bool,
     pub requests: u64,
 }
 
@@ -3566,7 +3570,7 @@ fn add_day_usage(
         usage.cached_input_tokens,
         first,
     );
-    day.estimated_cost_usd = sum_cost(day.estimated_cost_usd, cost, first);
+    accumulate_bucket_cost(&mut day.estimated_cost_usd, &mut day.cost_partial, cost);
     day.requests = day.requests.saturating_add(1);
 }
 
@@ -3591,7 +3595,7 @@ fn add_hour_usage(
         usage.cached_input_tokens,
         first,
     );
-    entry.estimated_cost_usd = sum_cost(entry.estimated_cost_usd, cost, first);
+    accumulate_bucket_cost(&mut entry.estimated_cost_usd, &mut entry.cost_partial, cost);
     entry.requests = entry.requests.saturating_add(1);
 }
 
@@ -3722,6 +3726,22 @@ fn add_usage(
 fn sum_cost(previous: Option<f64>, cost: Option<f64>, first: bool) -> Option<f64> {
     let sum = if first { cost? } else { previous? + cost? };
     sum.is_finite().then_some(sum)
+}
+
+fn accumulate_bucket_cost(previous: &mut Option<f64>, partial: &mut bool, cost: Option<f64>) {
+    match cost {
+        Some(value) if value.is_finite() => {
+            let sum = previous.unwrap_or(0.0) + value;
+            if sum.is_finite() {
+                *previous = Some(sum);
+            } else {
+                *partial = true;
+            }
+        }
+        _ => {
+            *partial = true;
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -5460,6 +5480,7 @@ mod tests {
                 assert_eq!(a.output_tokens, e.output_tokens);
                 assert_eq!(a.cached_input_tokens, e.cached_input_tokens);
                 assert_eq!(a.estimated_cost_usd, e.estimated_cost_usd);
+                assert_eq!(a.cost_partial, e.cost_partial);
                 assert_eq!(a.requests, e.requests);
             }
         };
@@ -5480,6 +5501,7 @@ mod tests {
                 assert_eq!(a.output_tokens, e.output_tokens);
                 assert_eq!(a.cached_input_tokens, e.cached_input_tokens);
                 assert_eq!(a.estimated_cost_usd, e.estimated_cost_usd);
+                assert_eq!(a.cost_partial, e.cost_partial);
                 assert_eq!(a.requests, e.requests);
             }
         };
@@ -5922,6 +5944,65 @@ mod tests {
         let cost = row.estimated_cost_usd.expect("official GLM-5.3-Flash rate");
         assert!((cost - 0.104).abs() < 1e-6, "unexpected cost {cost}");
         assert!(row.cache_savings_usd.is_some_and(|s| s > 0.09));
+    }
+
+    #[test]
+    fn mixed_priced_and_unpriced_calls_preserve_bucket_spend_with_partial_flag() {
+        let f = Fixture::new();
+        f.write(
+            "mixed.jsonl",
+            &[
+                meta(),
+                context("gpt-6.1-sol", "high"),
+                at_ms(total("", 100, 20), local_ms(2026, 1, 1, 12, 10)),
+                context("unknown-unpriced-model-xyz", "high"),
+                at_ms(total("", 160, 40), local_ms(2026, 1, 1, 12, 20)),
+                at_ms(total("", 220, 60), local_ms(2026, 1, 1, 13, 15)),
+            ],
+        );
+        let snapshot = f.scanner(Provider::Codex).scan();
+        let priced_row = snapshot
+            .rows
+            .iter()
+            .find(|r| r.model == "gpt-6.1-sol")
+            .expect("priced model row");
+        let unpriced_row = snapshot
+            .rows
+            .iter()
+            .find(|r| r.model == "unknown-unpriced-model-xyz")
+            .expect("unpriced model row");
+        let expected_cost = priced_row.estimated_cost_usd.expect("priced cost");
+        assert_eq!(unpriced_row.estimated_cost_usd, None);
+
+        assert_eq!(snapshot.daily.len(), 1);
+        assert!(
+            (snapshot.daily[0]
+                .estimated_cost_usd
+                .expect("partial day cost")
+                - expected_cost)
+                .abs()
+                < 1e-12
+        );
+        assert!(snapshot.daily[0].cost_partial);
+
+        let mixed_hour = snapshot
+            .hourly
+            .iter()
+            .find(|h| h.hour == 12)
+            .expect("mixed hour 12");
+        assert!(
+            (mixed_hour.estimated_cost_usd.expect("partial hour cost") - expected_cost).abs()
+                < 1e-12
+        );
+        assert!(mixed_hour.cost_partial);
+
+        let unpriced_only_hour = snapshot
+            .hourly
+            .iter()
+            .find(|h| h.hour == 13)
+            .expect("unpriced hour 13");
+        assert_eq!(unpriced_only_hour.estimated_cost_usd, None);
+        assert!(unpriced_only_hour.cost_partial);
     }
 
     #[test]

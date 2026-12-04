@@ -258,6 +258,7 @@ mod tests {
                     fresh_input: 0,
                     output: 0,
                     cost: Some(0.0),
+                    cost_partial: false,
                     requests: 0,
                     by_provider: Vec::new(),
                     is_incomplete: false,

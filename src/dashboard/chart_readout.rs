@@ -203,11 +203,14 @@ pub fn render_editorial_header(
                 };
                 delta_badge = Some((format_signed_pct(pct), col));
             }
+            let range_cost_partial = points[r.start..=r.end].iter().any(|p| p.cost_partial);
+            let range_metric_partial =
+                r.known_count < r.count || (params.metric == Metric::Cost && range_cost_partial);
             let (hero_val_str, hero_col) = if r.known_count == 0 {
                 ("Unknown".into(), ACCENT_AMBER)
             } else {
                 let mut s = format_metric_value(params.metric, r.total);
-                if r.known_count < r.count {
+                if range_metric_partial {
                     s.push('*');
                 }
                 (s, metric_color)
@@ -218,11 +221,20 @@ pub fn render_editorial_header(
                     format!(
                         "Avg {}{}",
                         format_metric_value(params.metric, v),
-                        if r.known_count < r.count { "*" } else { "" }
+                        if range_metric_partial { "*" } else { "" }
                     )
                 })
                 .unwrap_or_else(|| "Avg —".into());
-            let cost_str = r.cost_usd.map(money).unwrap_or_else(|| "Unpriced".into());
+            let cost_str = r
+                .cost_usd
+                .map(|c| {
+                    if range_cost_partial {
+                        format!("{}*", money(c))
+                    } else {
+                        money(c)
+                    }
+                })
+                .unwrap_or_else(|| "Unpriced".into());
             let calls_word = if r.calls == 1 { "call" } else { "calls" };
             (
                 eyebrow,
@@ -314,7 +326,13 @@ pub fn render_editorial_header(
         let pt = &points[h_idx];
         let val = values[h_idx];
         let hero_str = val
-            .map(|v| format_metric_value(params.metric, v))
+            .map(|v| {
+                let mut s = format_metric_value(params.metric, v);
+                if params.metric == Metric::Cost && pt.cost_partial {
+                    s.push('*');
+                }
+                s
+            })
             .unwrap_or_else(|| "Unknown".into());
         if let (Some(v), Some(avg)) = (val, avg_val)
             && avg > 0.0
@@ -336,7 +354,16 @@ pub fn render_editorial_header(
         } else {
             0
         };
-        let cost_str = pt.cost.map(money).unwrap_or_else(|| "Unpriced".into());
+        let cost_str = pt
+            .cost
+            .map(|c| {
+                if pt.cost_partial {
+                    format!("{}*", money(c))
+                } else {
+                    money(c)
+                }
+            })
+            .unwrap_or_else(|| "Unpriced".into());
         (
             pt.hover_title.to_uppercase(),
             hero_str,
@@ -353,12 +380,14 @@ pub fn render_editorial_header(
             ),
         )
     } else {
+        let any_partial_cost =
+            params.metric == Metric::Cost && points.iter().any(|p| p.cost_partial);
         let mut total_str = if values.is_empty() || values.iter().all(Option::is_none) {
             "—".into()
         } else {
             format_metric_value(params.metric, total)
         };
-        if has_unknown && values.iter().any(Option::is_some) {
+        if (has_unknown || any_partial_cost) && values.iter().any(Option::is_some) {
             total_str.push('*');
         }
         let summary_left = match avg_val {
@@ -366,7 +395,11 @@ pub fn render_editorial_header(
                 "Peak {} · Avg {}{}",
                 format_metric_value(params.metric, max_raw),
                 format_metric_value(params.metric, avg),
-                if avg_partial { "*" } else { "" }
+                if avg_partial || any_partial_cost {
+                    "*"
+                } else {
+                    ""
+                }
             ),
             None if has_unknown => "Average unavailable".into(),
             _ => "No activity in period".into(),
@@ -509,7 +542,13 @@ pub fn render_crosshair_pill(
     _metric_color: u32,
 ) -> gpui::Div {
     let val_str = value
-        .map(|v| format_metric_value(metric, v))
+        .map(|v| {
+            let mut s = format_metric_value(metric, v);
+            if metric == Metric::Cost && pt.cost_partial {
+                s.push('*');
+            }
+            s
+        })
         .unwrap_or_else(|| "Unknown".into());
     let place_on_left = cursor_norm_x > 0.55;
     div()
