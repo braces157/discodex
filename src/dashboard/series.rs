@@ -16,6 +16,7 @@ pub struct ChartPoint {
     pub fresh_input: u64,
     pub output: u64,
     pub cost: Option<f64>,
+    pub cost_partial: bool,
     pub requests: u64,
     pub by_provider: Vec<(String, u64)>,
     pub is_incomplete: bool,
@@ -37,6 +38,7 @@ pub struct HeatmapCell {
     pub day_name: String,
     pub tokens: u64,
     pub cost: Option<f64>,
+    pub cost_partial: bool,
     pub requests: u64,
 }
 
@@ -112,6 +114,7 @@ pub fn chart_days(
                     output_tokens: Some(0),
                     cached_input_tokens: Some(0),
                     estimated_cost_usd: Some(0.0),
+                    cost_partial: false,
                     requests: 0,
                 }),
         );
@@ -177,6 +180,8 @@ pub fn build_chart_series(
             let hover_title = NaiveDate::parse_from_str(&day.date, "%Y-%m-%d")
                 .map(|d| format!("{}, {}", d.format("%a"), pretty_date(&day.date)))
                 .unwrap_or_else(|_| label.clone());
+            let cost_partial =
+                day.cost_partial || (day.requests > 0 && day.estimated_cost_usd.is_none());
             ChartPoint {
                 label,
                 hover_title,
@@ -185,6 +190,7 @@ pub fn build_chart_series(
                 fresh_input: fresh,
                 output,
                 cost: day.estimated_cost_usd,
+                cost_partial,
                 requests: day.requests,
                 by_provider,
                 is_incomplete: incomplete,
@@ -211,13 +217,25 @@ fn merge_usage_hour(slot: &mut Option<UsageHour>, next: &UsageHour) {
         (Some(a), Some(b)) => Some(a.saturating_add(b)),
         _ => None,
     };
+    let mut cost_partial = acc.cost_partial
+        || next.cost_partial
+        || (acc.requests > 0 && acc.estimated_cost_usd.is_none())
+        || (next.requests > 0 && next.estimated_cost_usd.is_none());
     acc.estimated_cost_usd = match (acc.estimated_cost_usd, next.estimated_cost_usd) {
         (Some(a), Some(b)) => {
             let sum = a + b;
-            sum.is_finite().then_some(sum)
+            if sum.is_finite() {
+                Some(sum)
+            } else {
+                cost_partial = true;
+                None
+            }
         }
-        _ => None,
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     };
+    acc.cost_partial = cost_partial;
     acc.requests = acc.requests.saturating_add(next.requests);
 }
 
@@ -331,6 +349,7 @@ fn build_hourly_series(
                     fresh_input: 0,
                     output: 0,
                     cost: Some(0.0),
+                    cost_partial: false,
                     requests: 0,
                     by_provider: Vec::new(),
                     is_incomplete: false,
@@ -352,6 +371,8 @@ fn build_hourly_series(
                     (slug.clone(), tok)
                 })
                 .collect();
+            let cost_partial =
+                entry.cost_partial || (entry.requests > 0 && entry.estimated_cost_usd.is_none());
             ChartPoint {
                 label,
                 hover_title,
@@ -360,6 +381,7 @@ fn build_hourly_series(
                 fresh_input: fresh,
                 output,
                 cost: entry.estimated_cost_usd,
+                cost_partial,
                 requests: entry.requests,
                 by_provider,
                 is_incomplete: incomplete,
@@ -428,8 +450,13 @@ pub fn build_sparkline_series(
                         _ => None,
                     };
                     cost_h[idx] = match (cost_h[idx], h.estimated_cost_usd) {
-                        (Some(a), Some(b)) => Some(a + b),
-                        _ => None,
+                        (Some(a), Some(b)) => {
+                            let sum = a + b;
+                            sum.is_finite().then_some(sum)
+                        }
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
                     };
                 }
             }
@@ -493,11 +520,14 @@ pub fn build_heatmap_84(all_daily: &[UsageDay], refreshed_at_ms: i64) -> Heatmap
             if day.requests > 0 {
                 active_days += 1;
             }
+            let cost_partial =
+                day.cost_partial || (day.requests > 0 && day.estimated_cost_usd.is_none());
             cells.push(HeatmapCell {
                 pretty,
                 day_name,
                 tokens,
                 cost: day.estimated_cost_usd,
+                cost_partial,
                 requests: day.requests,
             });
         } else {
@@ -506,6 +536,7 @@ pub fn build_heatmap_84(all_daily: &[UsageDay], refreshed_at_ms: i64) -> Heatmap
                 day_name,
                 tokens: 0,
                 cost: Some(0.0),
+                cost_partial: false,
                 requests: 0,
             });
         }
@@ -682,6 +713,7 @@ mod tests {
                     cached_input_tokens: Some(100),
                     output_tokens: Some(50),
                     estimated_cost_usd: Some(0.05),
+                    cost_partial: false,
                     requests: 1,
                 },
                 UsageHour {
@@ -691,6 +723,7 @@ mod tests {
                     cached_input_tokens: Some(300),
                     output_tokens: Some(100),
                     estimated_cost_usd: Some(0.12),
+                    cost_partial: false,
                     requests: 2,
                 },
             ],
@@ -749,6 +782,7 @@ mod tests {
             cached_input_tokens: Some(100),
             output_tokens: Some(50),
             estimated_cost_usd: Some(0.08),
+            cost_partial: false,
             requests: 2,
         };
         let aligned = UsageHour {
@@ -758,6 +792,7 @@ mod tests {
             cached_input_tokens: Some(50),
             output_tokens: Some(25),
             estimated_cost_usd: Some(0.04),
+            cost_partial: false,
             requests: 1,
         };
         let mut hourly_by_provider = BTreeMap::new();
@@ -789,5 +824,53 @@ mod tests {
         let (tok, cost) = build_sparkline_series(Some(&bundle), &[], UsagePeriod::Last24h, None);
         assert_eq!(tok[2], Some(675.0));
         assert!((cost[2].unwrap() - 0.12).abs() < 1e-9);
+    }
+
+    #[test]
+    fn merging_priced_and_unpriced_hours_preserves_known_spend_and_marks_partial() {
+        let at = Local
+            .with_ymd_and_hms(2026, 11, 21, 10, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let win_start = UsagePeriod::Last24h.since_ms(at).unwrap();
+        let priced = UsageHour {
+            hour: 13,
+            start_ms: Some(win_start + 2 * HOUR_MS),
+            input_tokens: Some(400),
+            cached_input_tokens: Some(100),
+            output_tokens: Some(50),
+            estimated_cost_usd: Some(0.25),
+            cost_partial: false,
+            requests: 2,
+        };
+        let unpriced = UsageHour {
+            hour: 13,
+            start_ms: Some(win_start + 2 * HOUR_MS + 15 * 60_000),
+            input_tokens: Some(200),
+            cached_input_tokens: Some(0),
+            output_tokens: Some(25),
+            estimated_cost_usd: None,
+            cost_partial: true,
+            requests: 1,
+        };
+        let snap = UsageSnapshot {
+            hourly: vec![priced, unpriced],
+            refreshed_at_ms: at,
+            ..Default::default()
+        };
+
+        let (pts, _, _) = build_chart_series(&snap, UsagePeriod::Last24h, None, &[]);
+        assert!((pts[2].cost.unwrap() - 0.25).abs() < 1e-9);
+        assert!(pts[2].cost_partial);
+        assert!(!pts[0].cost_partial);
+
+        let bundle = UsageBundle {
+            last_24h: snap,
+            ..Default::default()
+        };
+        let (_, spark_cost) =
+            build_sparkline_series(Some(&bundle), &[], UsagePeriod::Last24h, None);
+        assert!((spark_cost[2].unwrap() - 0.25).abs() < 1e-9);
     }
 }

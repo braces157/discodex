@@ -449,7 +449,16 @@ fn render_calendar_grid(
             let fill_col = CAL_RAMP[tier];
             let is_today = idx == last_cell_idx;
 
-            let cost_str = cell.cost.map(money).unwrap_or_else(|| "Unpriced".into());
+            let cost_str = cell
+                .cost
+                .map(|c| {
+                    if cell.cost_partial {
+                        format!("{}*", money(c))
+                    } else {
+                        money(c)
+                    }
+                })
+                .unwrap_or_else(|| "Unpriced".into());
             let calls_word = if cell.requests == 1 { "call" } else { "calls" };
             let pct_peak = (ratio * 100.0).round() as u32;
             let hover_data = HeatmapHover {
