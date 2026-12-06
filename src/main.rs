@@ -407,7 +407,11 @@ fn worker_loop(
     let startup_now = now_ms();
     activity.expire_terminal_candidates(startup_now);
     activity.discard_stale_active(startup_now, SESSION_ACTIVE_TIMEOUT_MS);
-    let mut historical_completed = activity.take_completed_live_agents();
+    let mut historical_completed: Vec<_> = activity
+        .take_completed_live_agents()
+        .into_iter()
+        .filter(|entry| entry.provider_slug != "t3-code" && entry.duration_ms > 0)
+        .collect();
     for source in ingestion.sources() {
         if source.provider == Provider::T3Code {
             historical_completed.extend(sources::t3_code::recent_completed_runs(&source.root, 12));
@@ -557,8 +561,13 @@ fn worker_loop(
             }
         }
         let newly_waiting = live_tracker.take_newly_waiting();
-        let should_auto_peek = !newly_completed.is_empty() || !newly_waiting.is_empty();
-        if config.notifications.notify_on_complete {
+        let completed_peek = live_tracker.take_completed_for_peek();
+        let hud_handles_alerts = config.hud.enabled && config.hud.auto_peek;
+        let should_auto_peek = (config.notifications.notify_on_complete && completed_peek)
+            || !newly_waiting.is_empty();
+        // When the top-edge Dynamic Island HUD auto-peek is active, notify exclusively
+        // from the top island instead of also showing Windows bottom-right tray balloons.
+        if config.notifications.notify_on_complete && !hud_handles_alerts {
             for done in newly_completed {
                 let dur = live_agents::format_duration_short(done.duration_ms);
                 let step_suffix = events::StepSummary::from_steps(&done.steps)

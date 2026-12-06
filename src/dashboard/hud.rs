@@ -9,10 +9,10 @@
 
 use std::{
     collections::BTreeSet,
-    f32::consts::{FRAC_PI_2, TAU},
+    f32::consts::{FRAC_PI_2, PI, TAU},
     io,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -51,8 +51,8 @@ const HUD_EXPANDED_W: f32 = 368.0;
 const HUD_TOP_REST_Y: f32 = 4.0;
 const HUD_TOP_HIDDEN_Y: f32 = -42.0;
 const HUD_LEAVE_GRACE_MS: u64 = 260;
-const HUD_AUTO_PEEK_MS: u64 = 3_000;
-const HUD_RECENT_DONE_WINDOW_MS: i64 = 20_000;
+const HUD_AUTO_PEEK_MS: u64 = 4_000;
+const HUD_RECENT_DONE_WINDOW_MS: i64 = 12_000;
 const HUD_REFRESH_INTERVAL_MS: u64 = 500;
 const HUD_CONFIG_REFRESH_MS: u64 = 3_000;
 const HUD_MAX_VISIBLE_AGENTS: usize = 6;
@@ -62,6 +62,7 @@ const COLOR_RUN: u32 = 0x3EE08F;
 const COLOR_PLAN: u32 = 0xF5B74A;
 const COLOR_INPUT: u32 = 0x7AA2FF;
 const COLOR_INPUT_TEXT: u32 = 0x8FB3FF;
+const COLOR_WAITING: u32 = 0x5EC4D4;
 const COLOR_IDLE: u32 = 0x8E8E93;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +71,7 @@ enum HudKind {
     Done,
     Run,
     Plan,
+    Waiting,
     Idle,
 }
 
@@ -78,6 +80,7 @@ impl HudKind {
         match phase {
             "Needs input" => Self::Input,
             "Running tools" => Self::Run,
+            "Waiting" => Self::Waiting,
             _ => Self::Plan,
         }
     }
@@ -88,6 +91,7 @@ impl HudKind {
             Self::Done => "Done",
             Self::Run => "Running",
             Self::Plan => "Planning",
+            Self::Waiting => "Waiting",
             Self::Idle => "Idle",
         }
     }
@@ -97,6 +101,7 @@ impl HudKind {
             Self::Input => COLOR_INPUT,
             Self::Done | Self::Run => COLOR_RUN,
             Self::Plan => COLOR_PLAN,
+            Self::Waiting => COLOR_WAITING,
             Self::Idle => COLOR_IDLE,
         }
     }
@@ -106,6 +111,7 @@ impl HudKind {
             Self::Input => COLOR_INPUT_TEXT,
             Self::Done | Self::Run => COLOR_RUN,
             Self::Plan => COLOR_PLAN,
+            Self::Waiting => COLOR_WAITING,
             Self::Idle => COLOR_IDLE,
         }
     }
@@ -321,6 +327,10 @@ impl HudView {
         lip_w.snap_to(64.0);
 
         let now = Instant::now();
+        if peek && hud_settings.sound && !is_hud_suppressed() {
+            let primary_kind = rows.first().map(|r| r.kind).unwrap_or(HudKind::Done);
+            play_hud_chime(primary_kind);
+        }
         let view = Self {
             focus_handle: cx.focus_handle(),
             assets: Assets::load(),
@@ -410,7 +420,7 @@ impl HudView {
     fn expanded_target_height(&self) -> f32 {
         if self.rows.is_empty() && !self.recent_history.is_empty() {
             let count = self.recent_history.len().min(3) as f32;
-            return (40.0 + count * 64.0 + 8.0).clamp(112.0, HUD_MAX_EXPANDED_H);
+            return (45.0 + count * 64.0 + 2.0).clamp(111.0, HUD_MAX_EXPANDED_H);
         }
         estimate_expanded_height(&self.rows, &self.expanded_steps)
     }
@@ -469,6 +479,10 @@ impl HudView {
         self.left_hover_at = None;
         self.dwell_progress = 0.0;
         self.reload_live(cx);
+        if peek && self.hud_settings.sound {
+            let primary_kind = self.rows.first().map(|r| r.kind).unwrap_or(HudKind::Done);
+            play_hud_chime(primary_kind);
+        }
         self.slide_y.snap_to(HUD_TOP_HIDDEN_Y);
         self.slide_y.set_target(HUD_TOP_REST_Y);
         self.island_w.snap_to(self.compact_target_width());
@@ -551,12 +565,37 @@ impl HudView {
             .peek_event
             .as_ref()
             .is_some_and(HudPeekEvent::poll_signaled)
-            && self.mode == HudMode::Resting
             && self.hud_settings.auto_peek
             && !is_hud_suppressed()
         {
-            self.unfurl(true, cx);
-            return true;
+            match self.mode {
+                HudMode::Resting | HudMode::Tucking => {
+                    self.unfurl(true, cx);
+                    return true;
+                }
+                HudMode::Compact => {
+                    self.show_recent_done = true;
+                    self.peek_started_at = now;
+                    self.reload_live(cx);
+                    if self.hud_settings.sound {
+                        let primary_kind =
+                            self.rows.first().map(|r| r.kind).unwrap_or(HudKind::Done);
+                        play_hud_chime(primary_kind);
+                    }
+                    cx.notify();
+                    return true;
+                }
+                HudMode::Expanded => {
+                    self.reload_live(cx);
+                    if self.hud_settings.sound {
+                        let primary_kind =
+                            self.rows.first().map(|r| r.kind).unwrap_or(HudKind::Done);
+                        play_hud_chime(primary_kind);
+                    }
+                    cx.notify();
+                    return true;
+                }
+            }
         }
 
         // Hide the resting bezel bar automatically during fullscreen games/videos or drags.
@@ -733,6 +772,10 @@ impl HudView {
                 COLOR_PLAN,
                 (48.0 + 26.0 * pulse + dwell * 100.0).min(185.0) as u8,
             ),
+            HudKind::Waiting => (
+                COLOR_WAITING,
+                (42.0 + 22.0 * pulse + dwell * 100.0).min(180.0) as u8,
+            ),
             HudKind::Idle => (0xFFFFFF, (32.0 + dwell * 110.0).min(165.0) as u8),
         };
         let bar_w = self.lip_w.value.clamp(60.0, 128.0);
@@ -905,20 +948,31 @@ impl HudView {
     }
 
     fn render_expanded_contents(&self, t_secs: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_count = self
+        let working_count = self
             .rows
             .iter()
-            .filter(|r| r.kind != HudKind::Done && r.kind != HudKind::Idle)
+            .filter(|r| {
+                r.kind != HudKind::Done && r.kind != HudKind::Idle && r.kind != HudKind::Waiting
+            })
+            .count();
+        let passive_waiting_count = self
+            .rows
+            .iter()
+            .filter(|r| r.kind == HudKind::Waiting)
             .count();
         let waiting_count = self
             .rows
             .iter()
             .filter(|r| r.kind == HudKind::Input)
             .count();
-        let header_title = if active_count == 1 {
+        let header_title = if working_count == 1 {
             "1 agent working".to_string()
-        } else if active_count > 1 {
-            format!("{active_count} agents working")
+        } else if working_count > 1 {
+            format!("{working_count} agents working")
+        } else if passive_waiting_count == 1 {
+            "1 agent waiting".to_string()
+        } else if passive_waiting_count > 1 {
+            format!("{passive_waiting_count} agents waiting")
         } else if !self.rows.is_empty() {
             "Recently finished".to_string()
         } else if !self.recent_history.is_empty() {
@@ -930,7 +984,7 @@ impl HudView {
         let header = div()
             .w_full()
             .flex_shrink_0()
-            .px(px(15.))
+            .px(px(16.))
             .py(px(9.))
             .border_b_1()
             .border_color(rgba(0xFFFFFF12))
@@ -963,6 +1017,17 @@ impl HudView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(COLOR_INPUT_TEXT))
                                 .child(format!("· {waiting_count} waiting on you")),
+                        )
+                    })
+                    .when(working_count > 0 && passive_waiting_count > 0, |d| {
+                        d.child(
+                            div()
+                                .pb(px(1.))
+                                .text_size(px(11.5))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(COLOR_WAITING))
+                                .child(format!("· {passive_waiting_count} waiting")),
                         )
                     }),
             )
@@ -1039,17 +1104,15 @@ impl HudView {
                 hist_col = hist_col.child(
                     div()
                         .w_full()
-                        .px(px(16.))
-                        .py(px(11.))
+                        .px(px(10.))
+                        .py(px(8.))
                         .when(idx > 0, |d| d.border_t_1().border_color(rgba(0xFFFFFF10)))
                         .child(
                             div()
                                 .id(("hud-recent-row", idx))
                                 .w_full()
-                                .px(px(6.))
-                                .py(px(4.))
-                                .mx(px(-6.))
-                                .my(px(-4.))
+                                .px(px(8.))
+                                .py(px(6.))
                                 .rounded(px(12.))
                                 .hover(|s| s.bg(rgba(0xFFFFFF0A)))
                                 .cursor_pointer()
@@ -1241,10 +1304,8 @@ impl HudView {
         let main_line = div()
             .id(("hud-agent-row", idx))
             .w_full()
-            .px(px(6.))
-            .py(px(4.))
-            .mx(px(-6.))
-            .my(px(-4.))
+            .px(px(8.))
+            .py(px(6.))
             .rounded(px(12.))
             .hover(|s| s.bg(rgba(0xFFFFFF0A)))
             .cursor_pointer()
@@ -1368,8 +1429,8 @@ impl HudView {
             let chevron = if steps_open { "\u{E70D}" } else { "\u{E76C}" };
 
             let mut block = div()
-                .ml(px(52.))
-                .mt(px(7.))
+                .ml(px(60.))
+                .mt(px(6.))
                 .flex()
                 .flex_col()
                 .items_start()
@@ -1437,8 +1498,8 @@ impl HudView {
 
         div()
             .w_full()
-            .px(px(16.))
-            .py(px(12.))
+            .px(px(10.))
+            .py(px(8.))
             .when(idx > 0, |d| d.border_t_1().border_color(rgba(0xFFFFFF10)))
             .flex()
             .flex_col()
@@ -1729,6 +1790,28 @@ fn paint_state_indicator(bounds: Bounds<Pixels>, kind: HudKind, t: f32, window: 
                 window.paint_path(path, rgb(COLOR_RUN));
             }
         }
+        HudKind::Waiting => {
+            // Calm, slow-breathing hollow ring for passive external waits (e.g. watching a PR).
+            let pulse = 0.5 + 0.5 * (t * 1.3).sin();
+            let ring_alpha = (255.0 * (0.45 + 0.35 * pulse)).round() as u8;
+            paint_ring(
+                cx,
+                cy,
+                4.5,
+                5.9,
+                0.0,
+                TAU,
+                rgba(with_alpha(COLOR_WAITING, ring_alpha)),
+                window,
+            );
+            paint_disc(
+                cx,
+                cy,
+                1.7,
+                rgba(with_alpha(COLOR_WAITING, (140.0 + 90.0 * pulse) as u8)),
+                window,
+            );
+        }
         HudKind::Idle => {
             paint_ring(cx, cy, 4.5, 5.8, 0.0, TAU, rgba(0xFFFFFF44), window);
             paint_disc(cx, cy, 1.8, rgba(0xFFFFFF88), window);
@@ -1800,7 +1883,7 @@ fn build_hud_rows(snap: &LiveAgentSnapshot, now_ms: i64, peek: bool) -> Vec<HudA
         .map(|entry| HudAgentRow::from_active(entry, now_ms))
         .collect();
 
-    if rows.is_empty() || peek {
+    if peek {
         for done in &snap.recent_completed {
             if now_ms.saturating_sub(done.completed_at_ms) <= HUD_RECENT_DONE_WINDOW_MS {
                 rows.push(HudAgentRow::from_completed(done));
@@ -1816,7 +1899,8 @@ fn build_hud_rows(snap: &LiveAgentSnapshot, now_ms: i64, peek: bool) -> Vec<HudA
         HudKind::Done => 1,
         HudKind::Run => 2,
         HudKind::Plan => 3,
-        HudKind::Idle => 4,
+        HudKind::Waiting => 4,
+        HudKind::Idle => 5,
     });
     rows
 }
@@ -1838,22 +1922,102 @@ fn estimate_compact_width(rows: &[HudAgentRow], today_cost_usd: Option<f64>) -> 
 }
 
 fn estimate_expanded_height(rows: &[HudAgentRow], expanded_steps: &BTreeSet<String>) -> f32 {
-    let header_h = 40.0;
+    let header_h = 45.0;
     if rows.is_empty() {
-        return header_h + 78.0;
+        return header_h + 72.0;
     }
     let mut body_h = 0.0;
     for row in rows.iter().take(HUD_MAX_VISIBLE_AGENTS) {
         body_h += 68.0;
         if !row.steps.is_empty() {
-            body_h += 30.0;
+            body_h += 28.0;
             if expanded_steps.contains(&row.id) {
                 let visible_steps = row.steps.len() as f32;
                 body_h += 24.0 + visible_steps * 22.0;
             }
         }
     }
-    (header_h + body_h + 8.0).clamp(124.0, HUD_MAX_EXPANDED_H)
+    (header_h + body_h + 2.0).clamp(112.0, HUD_MAX_EXPANDED_H)
+}
+
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn PlaySoundW(psz_sound: *const u16, hmod: *mut core::ffi::c_void, fdw_sound: u32) -> i32;
+}
+
+const SND_ASYNC: u32 = 0x0001;
+const SND_NODEFAULT: u32 = 0x0002;
+const SND_MEMORY: u32 = 0x0004;
+
+/// Plays a subtle, non-blocking in-memory glass chime when the top island auto-peeks.
+fn play_hud_chime(kind: HudKind) {
+    static DONE_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    static INPUT_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+
+    let wav = match kind {
+        HudKind::Input => INPUT_WAV
+            .get_or_init(|| synthesize_chime_wav(&[(659.25, 0.0, 0.14), (880.00, 0.09, 0.22)])),
+        _ => DONE_WAV
+            .get_or_init(|| synthesize_chime_wav(&[(783.99, 0.0, 0.14), (1046.50, 0.085, 0.24)])),
+    };
+
+    // SAFETY: `wav` lives in a `'static` `OnceLock<Vec<u8>>`, so the PCM WAV buffer remains
+    // valid for the entire duration of asynchronous `SND_MEMORY | SND_ASYNC` playback.
+    unsafe {
+        let _ = PlaySoundW(
+            wav.as_ptr() as *const u16,
+            core::ptr::null_mut(),
+            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+        );
+    }
+}
+
+/// Synthesizes a short 44.1 kHz 16-bit mono PCM WAV chime with soft cosine attack and
+/// exponential decay (no clicks, no external audio assets).
+fn synthesize_chime_wav(notes: &[(f32, f32, f32)]) -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 44_100;
+    const AMPLITUDE: f32 = 0.24;
+    let total_secs = notes
+        .iter()
+        .map(|(_, start, dur)| start + dur)
+        .fold(0.0_f32, f32::max);
+    let total_samples = ((total_secs * SAMPLE_RATE as f32).ceil() as usize).max(1);
+    let data_bytes = (total_samples * 2) as u32;
+
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16_u32.to_le_bytes());
+    buf.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    buf.extend_from_slice(&1_u16.to_le_bytes()); // mono
+    buf.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    buf.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    buf.extend_from_slice(&2_u16.to_le_bytes());
+    buf.extend_from_slice(&16_u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for i in 0..total_samples {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let mut mixed = 0.0_f32;
+        for &(freq, start, dur) in notes {
+            if t >= start && t < start + dur {
+                let local = t - start;
+                let attack = (local / 0.006).min(1.0);
+                let attack_smooth = 0.5 - 0.5 * (attack * PI).cos();
+                let tail_fade = ((dur - local) / 0.012).min(1.0);
+                let decay = (-local / (dur * 0.38)).exp();
+                let env = attack_smooth * tail_fade * decay;
+                let tone = (TAU * freq * local).sin() + 0.16 * (TAU * freq * 2.0 * local).sin();
+                mixed += tone * env * AMPLITUDE;
+            }
+        }
+        let sample = (mixed.clamp(-0.95, 0.95) * i16::MAX as f32).round() as i16;
+        buf.extend_from_slice(&sample.to_le_bytes());
+    }
+    buf
 }
 
 fn load_hud_settings() -> HudSettings {
@@ -1983,6 +2147,7 @@ mod tests {
         let snap = LiveAgentSnapshot {
             updated_at_ms: 10_000,
             active: vec![
+                sample_entry("wait", "Waiting", vec![]),
                 sample_entry("plan", "Thinking", vec![]),
                 sample_entry("run", "Running tools", vec![]),
                 sample_entry("input", "Needs input", vec![]),
@@ -2004,8 +2169,23 @@ mod tests {
         let kinds: Vec<HudKind> = rows.iter().map(|r| r.kind).collect();
         assert_eq!(
             kinds,
-            vec![HudKind::Input, HudKind::Done, HudKind::Run, HudKind::Plan]
+            vec![
+                HudKind::Input,
+                HudKind::Done,
+                HudKind::Run,
+                HudKind::Plan,
+                HudKind::Waiting,
+            ]
         );
+
+        // Outside an auto-peek, completed runs do not linger in active HUD rows.
+        let idle_snap = LiveAgentSnapshot {
+            updated_at_ms: 10_000,
+            active: vec![],
+            recent_completed: snap.recent_completed,
+        };
+        assert!(build_hud_rows(&idle_snap, 10_000, false).is_empty());
+        assert_eq!(build_hud_rows(&idle_snap, 10_000, true).len(), 1);
     }
 
     #[test]
@@ -2031,5 +2211,26 @@ mod tests {
         expanded.insert("run-1".to_string());
         let open_h = estimate_expanded_height(&rows, &expanded);
         assert!(open_h > collapsed_h + 40.0);
+    }
+
+    #[test]
+    fn synthesized_hud_chime_produces_valid_pcm_wav() {
+        let wav = synthesize_chime_wav(&[(783.99, 0.0, 0.14), (1046.50, 0.085, 0.24)]);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(&wav[36..40], b"data");
+        let data_len = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+        assert_eq!(wav.len(), 44 + data_len);
+        assert!(data_len > 10_000);
+        // Ensure audible non-zero samples without clipping.
+        let peak = wav[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(peak > 1_000 && peak < 25_000);
     }
 }

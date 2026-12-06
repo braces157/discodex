@@ -40,12 +40,28 @@ pub fn render_live_view(
         .unwrap_or(&[]);
     let needs_input = active.iter().filter(|a| a.phase == "Needs input").count();
     let running_tools = active.iter().filter(|a| a.phase == "Running tools").count();
-    let thinking = active.len().saturating_sub(needs_input + running_tools);
-    let active_breakdown = if needs_input > 0 {
-        format!("{needs_input} needs input · {running_tools} running · {thinking} thinking")
-    } else {
-        format!("{running_tools} running tools · {thinking} thinking")
-    };
+    let waiting = active.iter().filter(|a| a.phase == "Waiting").count();
+    let thinking = active
+        .len()
+        .saturating_sub(needs_input + running_tools + waiting);
+    let mut breakdown_parts = Vec::new();
+    if needs_input > 0 {
+        breakdown_parts.push(format!("{needs_input} needs input"));
+    }
+    if running_tools > 0 || (needs_input == 0 && waiting == 0) {
+        breakdown_parts.push(if needs_input > 0 || waiting > 0 {
+            format!("{running_tools} running")
+        } else {
+            format!("{running_tools} running tools")
+        });
+    }
+    if thinking > 0 || (needs_input == 0 && waiting == 0) {
+        breakdown_parts.push(format!("{thinking} thinking"));
+    }
+    if waiting > 0 {
+        breakdown_parts.push(format!("{waiting} waiting"));
+    }
+    let active_breakdown = breakdown_parts.join(" · ");
 
     let header_strip =
         div()
@@ -196,6 +212,7 @@ pub fn render_live_view(
         for entry in active {
             let is_input = entry.phase == "Needs input";
             let is_tools = entry.phase == "Running tools";
+            let is_waiting = entry.phase == "Waiting";
             let elapsed_ms = if entry.started_at_ms > 0 {
                 params.now_ms.saturating_sub(entry.started_at_ms).max(0) as u64
             } else {
@@ -279,6 +296,8 @@ pub fn render_live_view(
                                                     0x7AA2FF24
                                                 } else if is_tools {
                                                     ACCENT_POS_SOFT
+                                                } else if is_waiting {
+                                                    0x5EC4D424
                                                 } else {
                                                     (BG_ELEVATED << 8) | 0xFF
                                                 }))
@@ -287,6 +306,8 @@ pub fn render_live_view(
                                                     0x7AA2FF55
                                                 } else if is_tools {
                                                     ACCENT_POS_BORDER
+                                                } else if is_waiting {
+                                                    0x5EC4D455
                                                 } else {
                                                     BORDER_SUBTLE
                                                 }))
@@ -296,6 +317,8 @@ pub fn render_live_view(
                                                     0x8FB3FF
                                                 } else if is_tools {
                                                     ACCENT_POS
+                                                } else if is_waiting {
+                                                    0x5EC4D4
                                                 } else {
                                                     ACCENT_REASONING
                                                 }))

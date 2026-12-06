@@ -11,13 +11,23 @@ use crate::{config::PrivacySettings, events::StepItem};
 
 pub const LIVE_AGENTS_FILE_NAME: &str = "live-agents.json";
 const MAX_RECENT_COMPLETED: usize = 20;
+const HUD_MIN_PEEK_MS: u64 = 3_000;
 
 pub fn phase_priority(phase: &str) -> u8 {
     match phase {
-        "Needs input" => 2,
-        "Running tools" => 1,
+        "Needs input" => 3,
+        "Running tools" => 2,
+        "Thinking" => 1,
+        "Waiting" => 0,
         _ => 0,
     }
+}
+
+pub fn redact_activity_for_privacy(activity: &str, show_project_names: bool) -> String {
+    if !show_project_names && activity.starts_with("Watching PR #") {
+        return "Watching pull request".to_owned();
+    }
+    activity.to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +76,7 @@ impl LiveAgentEntry {
             } else {
                 None
             },
+            activity: redact_activity_for_privacy(&self.activity, privacy.show_project_names),
             steps: redact_steps(&self.steps, privacy.show_project_names),
             ..self.clone()
         }
@@ -118,6 +129,7 @@ pub struct LiveAgentTracker {
     last_published_active: Vec<LiveAgentEntry>,
     last_waiting_ids: BTreeSet<String>,
     newly_waiting: Vec<LiveAgentEntry>,
+    newly_completed_for_peek: bool,
     has_published: bool,
     pending_publish: bool,
 }
@@ -192,6 +204,9 @@ impl LiveAgentTracker {
             if item.duration_ms >= min_notify_ms {
                 notify.push(item.clone());
             }
+            if item.duration_ms >= HUD_MIN_PEEK_MS {
+                self.newly_completed_for_peek = true;
+            }
         }
 
         let completed_changed = !newly_completed.is_empty();
@@ -250,6 +265,10 @@ impl LiveAgentTracker {
 
     pub fn take_newly_waiting(&mut self) -> Vec<LiveAgentEntry> {
         std::mem::take(&mut self.newly_waiting)
+    }
+
+    pub fn take_completed_for_peek(&mut self) -> bool {
+        std::mem::take(&mut self.newly_completed_for_peek)
     }
 
     pub fn cleared_snapshot(&self, now_ms: i64) -> LiveAgentSnapshot {
@@ -533,5 +552,23 @@ mod tests {
         // Default privacy preserves full local step titles.
         let open = entry.redacted(&PrivacySettings::default());
         assert_eq!(open.steps[0].title, "Audit Witch Supply");
+
+        // Watching PR numbers are redacted when project names are hidden.
+        let mut watching = sample("a-2", 1_000, 2_000);
+        watching.phase = "Waiting".to_owned();
+        watching.activity = "Watching PR #16".to_owned();
+        assert_eq!(
+            watching
+                .redacted(&PrivacySettings {
+                    show_project_names: false,
+                    ..PrivacySettings::default()
+                })
+                .activity,
+            "Watching pull request"
+        );
+        assert_eq!(
+            watching.redacted(&PrivacySettings::default()).activity,
+            "Watching PR #16"
+        );
     }
 }

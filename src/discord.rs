@@ -25,6 +25,10 @@ impl PresenceSnapshot {
         let mut snapshot = self.clone();
         if !privacy.show_project_names {
             snapshot.project = snapshot.provider.display_name().to_string();
+            snapshot.activity = crate::live_agents::redact_activity_for_privacy(
+                &snapshot.activity,
+                privacy.show_project_names,
+            );
         }
         if !privacy.show_file_names {
             snapshot.current_file = None;
@@ -396,7 +400,12 @@ mod tests {
         );
         snapshot.project = "SECRET_PROJECT".to_string();
         snapshot.current_file = Some("SECRET_FILE.rs".to_string());
-        for phase in [Phase::Thinking, Phase::RunningTools, Phase::WaitingForInput] {
+        for phase in [
+            Phase::Thinking,
+            Phase::RunningTools,
+            Phase::WaitingForInput,
+            Phase::Waiting,
+        ] {
             snapshot.phase = phase;
             for share_reasoning in [false, true] {
                 for show_project_names in [false, true] {
