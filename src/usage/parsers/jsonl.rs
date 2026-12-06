@@ -8,11 +8,12 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    for_each_jsonl_value, identity, is_zstd_path, label, number, push_record, read_capped_bytes,
-    read_zstd_bytes, task_id, timestamp_ms,
+    extract_project_from_fields, for_each_jsonl_value, identity, is_zstd_path, label, number,
+    push_record, read_capped_bytes, read_zstd_bytes, task_id, timestamp_ms,
 };
-use crate::usage::types::{
-    Context, MAX_FILE_BYTES, MAX_RECORDS, ParsedFile, Record, RecordKind, TokenUsage,
+use crate::usage::{
+    project::{ProjectResolver, resolve_project_name},
+    types::{Context, MAX_FILE_BYTES, MAX_RECORDS, ParsedFile, Record, RecordKind, TokenUsage},
 };
 
 pub(super) fn parse_codex_file(path: &Path) -> io::Result<ParsedFile> {
@@ -31,6 +32,8 @@ pub(super) fn parse_codex_file(path: &Path) -> io::Result<ParsedFile> {
 
 fn parse_codex_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Result<()> {
     let mut session = None;
+    let mut project = None;
+    let mut resolver = ProjectResolver::default();
     let mut context = Context::default();
     let mut forked = false;
     let mut fork_time = None;
@@ -47,6 +50,16 @@ fn parse_codex_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Resu
                     if let Some(id) = identity(&payload["id"]) {
                         session = Some(id);
                     }
+                    if project.is_none() {
+                        project = extract_project_from_fields(
+                            payload,
+                            &["cwd", "workspace", "project_root"],
+                            &mut resolver,
+                        );
+                    }
+                    if let (Some(sess), Some(proj)) = (&session, &project) {
+                        parsed.record_project_label(sess, Some(proj.clone()));
+                    }
                     forked = identity(&payload["forked_from_id"]).is_some();
                     fork_time = payload
                         .get("timestamp")
@@ -58,6 +71,16 @@ fn parse_codex_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Resu
                     None
                 }
                 "turn_context" => {
+                    if project.is_none() {
+                        project = extract_project_from_fields(
+                            payload,
+                            &["cwd", "workspace", "project_root"],
+                            &mut resolver,
+                        );
+                    }
+                    if let (Some(sess), Some(proj)) = (&session, &project) {
+                        parsed.record_project_label(sess, Some(proj.clone()));
+                    }
                     context = Context {
                         model: label(&payload["model"], 128),
                         effort: label(
@@ -153,6 +176,7 @@ pub(super) fn parse_claude_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
     let reader = BufReader::new(File::open(path)?.take(MAX_FILE_BYTES + 1));
     let mut session = None;
+    let mut resolver = ProjectResolver::default();
     let mut last_effort = String::new();
     let mut warnings = std::mem::take(&mut parsed.warnings);
     for_each_jsonl_value(
@@ -162,6 +186,16 @@ pub(super) fn parse_claude_file(path: &Path) -> io::Result<ParsedFile> {
         |sequence, value, warnings| {
             if let Some(id) = identity(&value["sessionId"]) {
                 session = Some(id);
+            }
+            if let Some(sess) = &session
+                && !parsed.session_projects.contains_key(sess)
+                && let Some(proj) = extract_project_from_fields(
+                    &value,
+                    &["cwd", "workspace", "projectRoot"],
+                    &mut resolver,
+                )
+            {
+                parsed.record_project_label(sess, Some(proj));
             }
             match value["type"].as_str().unwrap_or("") {
                 "api-request" => {
@@ -252,6 +286,7 @@ pub(super) fn parse_antigravity_file(path: &Path, root: &Path) -> io::Result<Par
     let mut parsed = ParsedFile::default();
     let reader = BufReader::new(File::open(path)?.take(MAX_FILE_BYTES + 1));
     let session = antigravity_session_id(path, root);
+    let mut resolver = ProjectResolver::default();
     let mut last_model = String::new();
     let mut warnings = std::mem::take(&mut parsed.warnings);
     for_each_jsonl_value(
@@ -259,6 +294,22 @@ pub(super) fn parse_antigravity_file(path: &Path, root: &Path) -> io::Result<Par
         "antigravity",
         &mut warnings,
         |sequence, value, warnings| {
+            if !parsed.session_projects.contains_key(&session)
+                && let Some(proj) = extract_project_from_fields(
+                    &value,
+                    &[
+                        "cwd",
+                        "workspace",
+                        "workspace_path",
+                        "project_root",
+                        "/metadata/cwd",
+                        "/metadata/workspace",
+                    ],
+                    &mut resolver,
+                )
+            {
+                parsed.record_project_label(&session, Some(proj));
+            }
             let kind_str = value["type"].as_str().unwrap_or("");
             if !matches!(kind_str, "PLANNER_RESPONSE" | "CHECKPOINT") {
                 return true;
@@ -331,7 +382,8 @@ pub(super) fn parse_deepseek_file(path: &Path) -> io::Result<ParsedFile> {
 }
 
 fn parse_deepseek_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Result<()> {
-    let mut session = None;
+    let mut session: Option<String> = None;
+    let mut resolver = ProjectResolver::default();
     let mut context = Context::default();
     let mut in_seed = false;
     let mut warnings = std::mem::take(&mut parsed.warnings);
@@ -341,6 +393,23 @@ fn parse_deepseek_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::R
         &mut warnings,
         |sequence, value, warnings| {
             let time = value.get("time").and_then(timestamp_ms).unwrap_or(0);
+            if let Some(sess) = &session
+                && !parsed.session_projects.contains_key(sess)
+                && let Some(proj) = extract_project_from_fields(
+                    &value,
+                    &[
+                        "cwd",
+                        "workspace",
+                        "/data/cwd",
+                        "/data/workspace",
+                        "/data/workingDir",
+                        "/data/header/cwd",
+                    ],
+                    &mut resolver,
+                )
+            {
+                parsed.record_project_label(sess, Some(proj));
+            }
             match value["type"].as_str().unwrap_or("") {
                 "session" => {
                     if let Some(id) = identity(&value["id"]) {
@@ -503,6 +572,12 @@ fn gemini_record_from_msg(msg: &Value, session: &str, sequence: usize) -> Option
 
 pub(super) fn parse_gemini_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
+    let marker_project = path
+        .parent()
+        .and_then(|chats| chats.parent())
+        .map(|proj_dir| proj_dir.join(".project_root"))
+        .and_then(|marker| std::fs::read_to_string(marker).ok())
+        .and_then(|raw| resolve_project_name(&raw));
     let is_json = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
@@ -525,6 +600,11 @@ pub(super) fn parse_gemini_file(path: &Path) -> io::Result<ParsedFile> {
             parsed.warnings.insert("gemini-cli records without a session ID were excluded because sessions and duplicated usage cannot be identified safely.".to_owned());
             return Ok(parsed);
         };
+        let mut resolver = ProjectResolver::default();
+        let proj = marker_project.or_else(|| {
+            extract_project_from_fields(&value, &["cwd", "projectRoot", "workspace"], &mut resolver)
+        });
+        parsed.record_project_label(&session, proj);
         if let Some(messages) = value["messages"].as_array() {
             for (idx, msg) in messages.iter().enumerate() {
                 if let Some((_, record)) = gemini_record_from_msg(msg, &session, idx + 1)
@@ -539,6 +619,7 @@ pub(super) fn parse_gemini_file(path: &Path) -> io::Result<ParsedFile> {
 
     let reader = BufReader::new(File::open(path)?.take(MAX_FILE_BYTES + 1));
     let mut session = None;
+    let mut resolver = ProjectResolver::default();
     let mut by_id = HashMap::<String, usize>::new();
     let mut warnings = std::mem::take(&mut parsed.warnings);
     for_each_jsonl_value(
@@ -548,6 +629,18 @@ pub(super) fn parse_gemini_file(path: &Path) -> io::Result<ParsedFile> {
         |sequence, value, warnings| {
             if let Some(id) = identity(&value["sessionId"]) {
                 session = Some(id);
+            }
+            if let Some(sess) = &session
+                && !parsed.session_projects.contains_key(sess)
+            {
+                let proj = marker_project.clone().or_else(|| {
+                    extract_project_from_fields(
+                        &value,
+                        &["cwd", "projectRoot", "workspace"],
+                        &mut resolver,
+                    )
+                });
+                parsed.record_project_label(sess, proj);
             }
             let mut handle_msg = |msg: &Value| {
                 let Some(sess) = &session else {
@@ -589,6 +682,7 @@ pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
     let reader = BufReader::new(File::open(path)?.take(MAX_FILE_BYTES + 1));
     let mut session = None;
+    let mut resolver = ProjectResolver::default();
     let mut telemetry = Vec::new();
     let mut fallback = Vec::new();
     let mut warnings = std::mem::take(&mut parsed.warnings);
@@ -599,6 +693,16 @@ pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
         |sequence, value, warnings| {
             if let Some(id) = identity(&value["sessionId"]) {
                 session = Some(id);
+            }
+            if let Some(sess) = &session
+                && !parsed.session_projects.contains_key(sess)
+                && let Some(proj) = extract_project_from_fields(
+                    &value,
+                    &["cwd", "workspace", "projectRoot"],
+                    &mut resolver,
+                )
+            {
+                parsed.record_project_label(sess, Some(proj));
             }
             let base_time = value.get("timestamp").and_then(timestamp_ms).unwrap_or(0);
             if value["type"] == "system"

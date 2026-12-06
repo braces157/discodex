@@ -15,6 +15,8 @@ use crate::{
 #[derive(Default)]
 struct PendingWork {
     scan: bool,
+    save_snapshot: bool,
+    purge_archive: bool,
     edit_rates: bool,
 }
 
@@ -26,6 +28,7 @@ pub struct Worker {
 pub enum Update {
     Bundle(Box<CachedUsage>),
     ScanError(String),
+    ArchiveNotice(Result<String, String>),
     Rates(Result<(), String>),
 }
 
@@ -47,17 +50,23 @@ impl Worker {
                 let mut generation =
                     usage_cache::load_cache(&cache_path, &scope_key).map_or(0, |c| c.generation);
                 loop {
-                    let (scan, edit) = {
+                    let (scan, save_snapshot, purge_archive, edit) = {
                         let (lock, ready) = &*work;
                         let mut pending =
                             lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        while !pending.scan && !pending.edit_rates {
+                        while !pending.scan
+                            && !pending.save_snapshot
+                            && !pending.purge_archive
+                            && !pending.edit_rates
+                        {
                             pending = ready
                                 .wait(pending)
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                         }
                         (
                             std::mem::take(&mut pending.scan),
+                            std::mem::take(&mut pending.save_snapshot),
+                            std::mem::take(&mut pending.purge_archive),
                             std::mem::take(&mut pending.edit_rates),
                         )
                     };
@@ -72,6 +81,76 @@ impl Worker {
                             .map_err(|error| format!("Cannot open custom rates. {error}"));
                         if send.send(Update::Rates(result)).is_err() {
                             break;
+                        }
+                    }
+                    if save_snapshot || purge_archive {
+                        let op_result = if purge_archive {
+                            scanner
+                                .purge_archive()
+                                .map(|bundle| {
+                                    ("Cleared saved snapshot archive.".to_owned(), bundle)
+                                })
+                                .map_err(|err| format!("Could not purge archive: {err}"))
+                        } else {
+                            scanner
+                                .save_snapshot()
+                                .map(|bundle| {
+                                    let count = bundle.all.archive.saved_sessions;
+                                    (
+                                        if count == 0 {
+                                            "Nothing new to save.".to_owned()
+                                        } else {
+                                            format!("Saved snapshot ({count} sessions).")
+                                        },
+                                        bundle,
+                                    )
+                                })
+                                .map_err(|err| format!("Could not save snapshot: {err}"))
+                        };
+                        match op_result {
+                            Ok((notice, bundle)) => {
+                                let rates_fp = usage_cache::rates_fingerprint(&rates_path);
+                                let fallback_date =
+                                    usage_cache::local_date_for_ms(bundle.refreshed_at_ms())
+                                        .unwrap_or_else(usage_cache::current_local_date);
+                                let cached = match usage_cache::publish_cache(
+                                    &cache_path,
+                                    &scope_key,
+                                    rates_fp.clone(),
+                                    bundle.clone(),
+                                    generation,
+                                ) {
+                                    Ok(PublishOutcome::Published(saved)) => {
+                                        generation = saved.generation;
+                                        saved
+                                    }
+                                    Ok(PublishOutcome::Superseded(existing)) => {
+                                        generation = generation.max(existing.generation);
+                                        existing
+                                    }
+                                    Err(_) => {
+                                        generation = generation.saturating_add(1);
+                                        CachedUsage {
+                                            schema_version: CACHE_SCHEMA_VERSION,
+                                            scope_key: scope_key.clone(),
+                                            local_date: fallback_date,
+                                            generation,
+                                            rates_fingerprint: rates_fp,
+                                            bundle,
+                                        }
+                                    }
+                                };
+                                if send.send(Update::Bundle(Box::new(cached))).is_err()
+                                    || send.send(Update::ArchiveNotice(Ok(notice))).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                if send.send(Update::ArchiveNotice(Err(err))).is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                     if scan {
@@ -139,6 +218,22 @@ impl Worker {
         lock.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .edit_rates = true;
+        ready.notify_one();
+    }
+
+    pub fn save_snapshot(&self) {
+        let (lock, ready) = &*self.pending;
+        lock.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .save_snapshot = true;
+        ready.notify_one();
+    }
+
+    pub fn purge_archive(&self) {
+        let (lock, ready) = &*self.pending;
+        lock.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .purge_archive = true;
         ready.notify_one();
     }
 }

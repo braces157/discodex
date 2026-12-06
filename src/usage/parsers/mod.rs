@@ -12,7 +12,10 @@ use std::{
 
 use serde_json::Value;
 
-use super::types::{MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_RECORDS, ParsedFile, Record};
+use super::{
+    project::{ProjectResolver, resolve_project_name},
+    types::{MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_RECORDS, ParsedFile, Record},
+};
 use crate::provider::SessionStore;
 
 pub(crate) use self::sessions::droid_log_path;
@@ -240,6 +243,30 @@ pub(crate) fn system_time_ms(t: SystemTime) -> Option<i64> {
     t.duration_since(UNIX_EPOCH)
         .ok()
         .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+}
+
+pub(crate) fn extract_project_from_fields(
+    value: &Value,
+    keys: &[&str],
+    resolver: &mut ProjectResolver,
+) -> Option<String> {
+    for key in keys {
+        let candidate = if key.starts_with('/') {
+            value.pointer(key)
+        } else {
+            value.get(*key)
+        };
+        if let Some(raw) = candidate.and_then(Value::as_str)
+            && let Some(project) = resolver.resolve(raw)
+        {
+            return Some(project);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_project_from_path(path: &Path) -> Option<String> {
+    resolve_project_name(&path.to_string_lossy())
 }
 
 pub(crate) fn label(value: &Value, max: usize) -> String {

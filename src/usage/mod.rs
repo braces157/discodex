@@ -2,6 +2,8 @@ mod aggregate;
 mod discovery;
 mod parsers;
 mod pricing;
+mod project;
+mod store;
 mod types;
 
 #[cfg(test)]
@@ -9,7 +11,8 @@ mod tests;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    io,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -17,10 +20,13 @@ use std::{
 use crate::provider::SessionSource;
 
 use self::{
-    aggregate::{aggregate_period, collect_sorted_sessions, reconcile_claude},
+    aggregate::{
+        aggregate_period, collect_sorted_sessions, reconcile_claude, snapshot_live_sessions,
+    },
     discovery::{collect_source, expand_sources, supported},
     parsers::parse_source,
     pricing::{RateIndex, load_rates},
+    store::{UsageStore, db_path_from_rates, opaque_source_key},
     types::{CachedFile, MAX_FILE_BYTES, MAX_FILES, MAX_SCAN_BYTES, MAX_SCAN_RECORDS},
 };
 
@@ -28,8 +34,8 @@ pub use self::{
     discovery::{extra_usage_watch_roots, usage_scope_key},
     pricing::ensure_rates_file,
     types::{
-        HOUR_MS, ROLLING_HOURS, UsageBundle, UsageDay, UsageHour, UsagePeriod, UsageRow,
-        UsageSnapshot, current_hour_start_ms,
+        ArchiveStatus, HOUR_MS, ProjectSummary, ROLLING_HOURS, SessionSummary, UsageBundle,
+        UsageDay, UsageHour, UsagePeriod, UsageRow, UsageSnapshot, current_hour_start_ms,
     },
 };
 
@@ -42,7 +48,12 @@ use self::{
 pub struct UsageScanner {
     sources: Vec<SessionSource>,
     rates_path: PathBuf,
+    db_path: PathBuf,
+    scope_key: String,
     cache: BTreeMap<(String, PathBuf), CachedFile>,
+    store: Option<UsageStore>,
+    #[cfg(test)]
+    last_disk_parses: usize,
 }
 
 struct PreparedScan {
@@ -54,11 +65,29 @@ struct PreparedScan {
 
 impl UsageScanner {
     pub fn new(sources: Vec<SessionSource>, rates_path: PathBuf) -> Self {
+        let db_path = db_path_from_rates(&rates_path);
+        Self::with_db(sources, rates_path, db_path)
+    }
+
+    pub fn with_db(sources: Vec<SessionSource>, rates_path: PathBuf, db_path: PathBuf) -> Self {
+        let expanded = expand_sources(sources);
+        let scope_key = usage_scope_key(&expanded, &rates_path);
+        let store = UsageStore::open(&db_path).ok();
         Self {
-            sources: expand_sources(sources),
+            sources: expanded,
             rates_path,
+            db_path,
+            scope_key,
             cache: BTreeMap::new(),
+            store,
+            #[cfg(test)]
+            last_disk_parses: 0,
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -82,13 +111,66 @@ impl UsageScanner {
         self.scan_all_periods_at(now_ms(), Some(cancel))
     }
 
+    /// Snapshots all currently live sessions into the local SQLite archive so they
+    /// survive future harness log deletion, then returns the refreshed bundle.
+    pub fn save_snapshot(&mut self) -> io::Result<UsageBundle> {
+        let refreshed_at_ms = now_ms();
+        let prepared = self
+            .prepare_scan(None)
+            .expect("uncancelled usage scan must prepare");
+        let claude_records = reconcile_claude(&self.cache);
+        let (live_only, _) = collect_sorted_sessions(&self.cache, &claude_records, &[]);
+        let to_archive = snapshot_live_sessions(&live_only, refreshed_at_ms);
+
+        let store = self.ensure_store()?;
+        store.save_snapshot(&to_archive, refreshed_at_ms)?;
+
+        let archived = store.load_archived_sessions();
+        let last_saved_at_ms = store.last_saved_at_ms();
+        let (sessions, saved_only_sessions) =
+            collect_sorted_sessions(&self.cache, &claude_records, &archived);
+        let archive = ArchiveStatus {
+            saved_sessions: archived.len(),
+            saved_only_sessions,
+            last_saved_at_ms,
+        };
+        let bundle = build_bundle(&sessions, refreshed_at_ms, &prepared, &archive, None)
+            .expect("uncancelled bundle build must succeed");
+        if let Some(store) = self.store.as_mut() {
+            let _ = store.replace_session_summaries(&bundle.all.sessions);
+        }
+        Ok(bundle)
+    }
+
+    /// Permanently deletes all user-saved archived sessions from `discodex.db` and
+    /// returns the refreshed live-only bundle.
+    pub fn purge_archive(&mut self) -> io::Result<UsageBundle> {
+        let store = self.ensure_store()?;
+        store.purge_archive()?;
+        Ok(self.scan_all_periods())
+    }
+
+    fn ensure_store(&mut self) -> io::Result<&mut UsageStore> {
+        if self.store.is_none() {
+            self.store = Some(UsageStore::open(&self.db_path)?);
+        }
+        Ok(self.store.as_mut().expect("store initialized"))
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     fn scan_at(&mut self, period: UsagePeriod, refreshed_at_ms: i64) -> UsageSnapshot {
         let prepared = self
             .prepare_scan(None)
             .expect("uncancelled usage scan must prepare");
         let claude_records = reconcile_claude(&self.cache);
-        let sessions = collect_sorted_sessions(&self.cache, &claude_records);
+        let (archived, last_saved_at_ms) = self.load_archive_state();
+        let (sessions, saved_only_sessions) =
+            collect_sorted_sessions(&self.cache, &claude_records, &archived);
+        let archive = ArchiveStatus {
+            saved_sessions: archived.len(),
+            saved_only_sessions,
+            last_saved_at_ms,
+        };
         aggregate_period(
             &sessions,
             period,
@@ -97,6 +179,7 @@ impl UsageScanner {
             &prepared.pricing_checked_at,
             &prepared.rates,
             prepared.base_warnings,
+            archive,
         )
     }
 
@@ -110,43 +193,44 @@ impl UsageScanner {
             return None;
         }
         let claude_records = reconcile_claude(&self.cache);
-        let sessions = collect_sorted_sessions(&self.cache, &claude_records);
-        let periods = [
-            UsagePeriod::Last24h,
-            UsagePeriod::Week,
-            UsagePeriod::Month,
-            UsagePeriod::All,
-        ];
-        let mut snapshots = Vec::with_capacity(periods.len());
-        for period in periods {
-            if is_cancelled(cancel) {
-                return None;
-            }
-            snapshots.push(aggregate_period(
-                &sessions,
-                period,
-                refreshed_at_ms,
-                prepared.scanned_files,
-                &prepared.pricing_checked_at,
-                &prepared.rates,
-                prepared.base_warnings.clone(),
-            ));
+        let (archived, last_saved_at_ms) = self.load_archive_state();
+        let (sessions, saved_only_sessions) =
+            collect_sorted_sessions(&self.cache, &claude_records, &archived);
+        let archive = ArchiveStatus {
+            saved_sessions: archived.len(),
+            saved_only_sessions,
+            last_saved_at_ms,
+        };
+        let bundle = build_bundle(&sessions, refreshed_at_ms, &prepared, &archive, cancel)?;
+        if let Some(store) = self.store.as_mut() {
+            let _ = store.replace_session_summaries(&bundle.all.sessions);
         }
-        let mut iter = snapshots.into_iter();
-        Some(UsageBundle {
-            last_24h: iter.next().unwrap_or_default(),
-            week: iter.next().unwrap_or_default(),
-            month: iter.next().unwrap_or_default(),
-            all: iter.next().unwrap_or_default(),
-        })
+        Some(bundle)
+    }
+
+    fn load_archive_state(&self) -> (Vec<store::ArchivedSession>, Option<i64>) {
+        match self.store.as_ref() {
+            Some(store) => (store.load_archived_sessions(), store.last_saved_at_ms()),
+            None => (Vec::new(), None),
+        }
     }
 
     fn prepare_scan(&mut self, cancel: Option<&AtomicBool>) -> Option<PreparedScan> {
         let mut base_warnings = BTreeSet::from([
-            "Coverage includes local session logs and databases for supported coding harnesses only. Deleted logs, remote history, and focused-window-only apps are not included.".to_owned(),
+            "Coverage includes local session logs and databases for supported coding harnesses only. Deleted logs, remote history, and focused-window-only apps are not included unless archived locally.".to_owned(),
             "Task time includes matched explicit task/turn starts and completions only; it is not active work time. Message-only stores do not measure task time.".to_owned(),
             "Costs are approximate standard API base-rate estimates, not subscription bills. Missing basic token categories and unknown model IDs remain unpriced. Long-context, speed/service-tier, time-of-day, region and unrecorded cache-write premiums are excluded.".to_owned(),
         ]);
+        if self
+            .store
+            .as_mut()
+            .is_some_and(UsageStore::take_recovered_corrupt)
+        {
+            base_warnings.insert(
+                "Local usage index was rebuilt from source logs after a corrupted database file."
+                    .to_owned(),
+            );
+        }
         let mut files = BTreeMap::new();
         let mut entries = 0;
         for source in &self.sources {
@@ -169,11 +253,41 @@ impl UsageScanner {
                 "Coverage capped at {MAX_FILES} files in deterministic path order."
             ));
         }
+
+        // Pre-hydrate unchanged sources from `discodex.db` in one batch query.
+        let candidates: Vec<_> = files.into_iter().take(MAX_FILES).collect();
+        let mut wanted_for_db = BTreeMap::new();
+        for (key, discovered) in &candidates {
+            let in_ram = self.cache.get(key).is_some_and(|cached| {
+                discovered.fingerprint.modified.is_some()
+                    && cached.fingerprint == discovered.fingerprint
+            });
+            if !in_ram && discovered.fingerprint.modified.is_some() {
+                wanted_for_db.insert(
+                    opaque_source_key(&key.0, &key.1),
+                    discovered.fingerprint.clone(),
+                );
+            }
+        }
+        let mut hydrated = if !wanted_for_db.is_empty() {
+            self.store
+                .as_ref()
+                .map(|store| store.hydrate_matching_sources(&self.scope_key, &wanted_for_db))
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+
         let mut used_bytes = 0u64;
         let mut retained = BTreeSet::new();
+        let mut live_opaque_keys = BTreeSet::new();
+        let mut newly_parsed_keys = Vec::new();
         let mut scanned_files = 0;
         let mut retained_records = 0usize;
-        for (key, discovered) in files.into_iter().take(MAX_FILES) {
+        #[cfg(test)]
+        let mut disk_parses = 0usize;
+
+        for (key, discovered) in candidates {
             if is_cancelled(cancel) {
                 return None;
             }
@@ -193,25 +307,41 @@ impl UsageScanner {
                 );
                 break;
             }
+            let opaque_key = opaque_source_key(&key.0, &key.1);
             if !self.cache.get(&key).is_some_and(|cached| {
                 fingerprint.modified.is_some() && cached.fingerprint == fingerprint
             }) {
-                match parse_source(&key.1, &discovered.root, &key.0, discovered.store) {
-                    Ok(parsed) => {
-                        self.cache.insert(
-                            key.clone(),
-                            CachedFile {
-                                fingerprint,
-                                parsed,
-                            },
-                        );
-                    }
-                    Err(_) => {
-                        base_warnings.insert(format!(
-                            "{} source files could not be read; coverage is incomplete.",
-                            key.0
-                        ));
-                        continue;
+                if let Some(parsed) = hydrated.remove(&opaque_key) {
+                    self.cache.insert(
+                        key.clone(),
+                        CachedFile {
+                            fingerprint,
+                            parsed,
+                        },
+                    );
+                } else {
+                    match parse_source(&key.1, &discovered.root, &key.0, discovered.store) {
+                        Ok(parsed) => {
+                            #[cfg(test)]
+                            {
+                                disk_parses += 1;
+                            }
+                            self.cache.insert(
+                                key.clone(),
+                                CachedFile {
+                                    fingerprint,
+                                    parsed,
+                                },
+                            );
+                            newly_parsed_keys.push((key.clone(), opaque_key.clone()));
+                        }
+                        Err(_) => {
+                            base_warnings.insert(format!(
+                                "{} source files could not be read; coverage is incomplete.",
+                                key.0
+                            ));
+                            continue;
+                        }
                     }
                 }
             }
@@ -222,9 +352,31 @@ impl UsageScanner {
                 break;
             }
             retained.insert(key);
+            live_opaque_keys.insert(opaque_key);
             scanned_files += 1;
         }
+        #[cfg(test)]
+        {
+            self.last_disk_parses = disk_parses;
+        }
         self.cache.retain(|key, _| retained.contains(key));
+
+        if let Some(store) = self.store.as_mut() {
+            let upserts: Vec<_> = newly_parsed_keys
+                .into_iter()
+                .filter_map(|(key, opaque_key)| {
+                    let cached = self.cache.get(&key)?;
+                    Some((
+                        opaque_key,
+                        key.0,
+                        cached.fingerprint.clone(),
+                        &cached.parsed,
+                    ))
+                })
+                .collect();
+            let _ = store.sync_sources(&self.scope_key, &live_opaque_keys, &upserts, now_ms());
+        }
+
         for cached in self.cache.values() {
             base_warnings.extend(cached.parsed.warnings.iter().cloned());
         }
@@ -236,6 +388,44 @@ impl UsageScanner {
             rates,
         })
     }
+}
+
+fn build_bundle(
+    sessions: &[aggregate::CollectedSession<'_>],
+    refreshed_at_ms: i64,
+    prepared: &PreparedScan,
+    archive: &ArchiveStatus,
+    cancel: Option<&AtomicBool>,
+) -> Option<UsageBundle> {
+    let periods = [
+        UsagePeriod::Last24h,
+        UsagePeriod::Week,
+        UsagePeriod::Month,
+        UsagePeriod::All,
+    ];
+    let mut snapshots = Vec::with_capacity(periods.len());
+    for period in periods {
+        if is_cancelled(cancel) {
+            return None;
+        }
+        snapshots.push(aggregate_period(
+            sessions,
+            period,
+            refreshed_at_ms,
+            prepared.scanned_files,
+            &prepared.pricing_checked_at,
+            &prepared.rates,
+            prepared.base_warnings.clone(),
+            archive.clone(),
+        ));
+    }
+    let mut iter = snapshots.into_iter();
+    Some(UsageBundle {
+        last_24h: iter.next().unwrap_or_default(),
+        week: iter.next().unwrap_or_default(),
+        month: iter.next().unwrap_or_default(),
+        all: iter.next().unwrap_or_default(),
+    })
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {

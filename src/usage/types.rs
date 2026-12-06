@@ -33,6 +33,60 @@ pub fn current_hour_start_ms(now_ms: i64) -> Option<i64> {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectSummary {
+    pub project: String,
+    pub providers: Vec<String>,
+    pub top_model: String,
+    pub sessions: usize,
+    pub requests: u64,
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub task_time_ms: Option<u64>,
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cache_savings_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_partial: bool,
+    pub last_seen_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub provider: String,
+    pub session_id: String,
+    pub project: String,
+    pub primary_model: String,
+    pub effort: String,
+    pub models: Vec<String>,
+    pub started_at_ms: i64,
+    pub last_seen_ms: i64,
+    pub task_time_ms: Option<u64>,
+    pub requests: u64,
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cache_savings_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_partial: bool,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveStatus {
+    pub saved_sessions: usize,
+    pub saved_only_sessions: usize,
+    pub last_saved_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageSnapshot {
     pub rows: Vec<UsageRow>,
     pub daily: Vec<UsageDay>,
@@ -45,6 +99,12 @@ pub struct UsageSnapshot {
     pub weekday_hour: [[u64; 24]; 7],
     #[serde(default)]
     pub weekday_hour_by_provider: BTreeMap<String, [[u64; 24]; 7]>,
+    #[serde(default)]
+    pub projects: Vec<ProjectSummary>,
+    #[serde(default)]
+    pub sessions: Vec<SessionSummary>,
+    #[serde(default)]
+    pub archive: ArchiveStatus,
     pub pricing_checked_at: String,
     pub scanned_files: usize,
     pub warnings: Vec<String>,
@@ -154,7 +214,7 @@ pub struct UsageRow {
     pub last_seen_ms: i64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
@@ -251,13 +311,13 @@ impl TokenUsage {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Context {
     pub(crate) model: String,
     pub(crate) effort: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum RecordKind {
     CodexUsage {
         total: Option<TokenUsage>,
@@ -356,7 +416,7 @@ impl<'a> ClaudeResponse<'a> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Record {
     pub(crate) session: String,
     pub(crate) context: Context,
@@ -366,13 +426,27 @@ pub(crate) struct Record {
     pub(crate) kind: RecordKind,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub(crate) struct ParsedFile {
     pub(crate) records: Vec<Record>,
     pub(crate) warnings: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) session_projects: BTreeMap<String, String>,
 }
 
-#[derive(PartialEq, Eq)]
+impl ParsedFile {
+    pub(crate) fn record_project_label(&mut self, session: &str, label: Option<String>) {
+        if let Some(project) = label
+            && !session.is_empty()
+        {
+            self.session_projects
+                .entry(session.to_owned())
+                .or_insert(project);
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Fingerprint {
     pub(crate) bytes: u64,
     pub(crate) modified: Option<SystemTime>,

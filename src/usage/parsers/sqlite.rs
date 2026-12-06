@@ -6,9 +6,13 @@ use std::{
 
 use serde_json::Value;
 
-use super::{identity, label, number, parse_flexible_timestamp, push_record, timestamp_ms};
-use crate::usage::types::{
-    Context, MAX_ZED_BLOB_BYTES, ParsedFile, Record, RecordKind, TokenUsage,
+use super::{
+    extract_project_from_fields, identity, label, number, parse_flexible_timestamp, push_record,
+    resolve_project_from_path, timestamp_ms,
+};
+use crate::usage::{
+    project::ProjectResolver,
+    types::{Context, MAX_ZED_BLOB_BYTES, ParsedFile, Record, RecordKind, TokenUsage},
 };
 
 pub(super) fn parse_opencode_db(path: &Path, provider: &str) -> io::Result<ParsedFile> {
@@ -17,6 +21,25 @@ pub(super) fn parse_opencode_db(path: &Path, provider: &str) -> io::Result<Parse
     let mut parsed = ParsedFile::default();
     let mut seen_ids = HashSet::new();
     let mut sequence = 0usize;
+    let mut resolver = ProjectResolver::default();
+    for sql in [
+        "SELECT id, directory FROM session",
+        "SELECT id, cwd FROM session",
+    ] {
+        if let Ok(mut stmt) = conn.prepare(sql)
+            && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                if let Some(sid) = crate::sources::column_text_opt(row, "id")
+                    && let Some(dir) = crate::sources::column_text_opt(row, "directory")
+                        .or_else(|| crate::sources::column_text_opt(row, "cwd"))
+                {
+                    parsed.record_project_label(sid.trim(), resolver.resolve(&dir));
+                }
+            }
+            break;
+        }
+    }
 
     for (sql, is_v2) in [
         (
@@ -216,6 +239,7 @@ pub(super) fn parse_zed_db(path: &Path) -> io::Result<ParsedFile> {
         return Ok(parsed);
     };
     let mut sequence = 0usize;
+    let mut resolver = ProjectResolver::default();
     while let Some(row) = rows
         .next()
         .map_err(|_| io::Error::other("sqlite row read failed"))?
@@ -238,6 +262,17 @@ pub(super) fn parse_zed_db(path: &Path) -> io::Result<ParsedFile> {
         let Some(snapshot) = zed_decode_snapshot(data_type.as_deref(), data) else {
             continue;
         };
+        let proj = extract_project_from_fields(
+            &snapshot,
+            &[
+                "project_path",
+                "cwd",
+                "/worktree_snapshots/0/worktree_path",
+                "/worktrees/0/path",
+            ],
+            &mut resolver,
+        );
+        parsed.record_project_label(&session, proj);
         let model = zed_model_from_snapshot(&snapshot);
         if let Some(req_map) = snapshot
             .get("request_token_usage")
@@ -351,6 +386,15 @@ pub(super) fn parse_crush_db(path: &Path) -> io::Result<ParsedFile> {
         return Ok(parsed);
     };
     let mut sequence = 0usize;
+    let mut resolver = ProjectResolver::default();
+    let fallback_crush_project = path
+        .parent()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.eq_ignore_ascii_case("crush"))
+        })
+        .and_then(resolve_project_from_path);
     while let Some(row) = rows
         .next()
         .map_err(|_| io::Error::other("sqlite row read failed"))?
@@ -361,6 +405,12 @@ pub(super) fn parse_crush_db(path: &Path) -> io::Result<ParsedFile> {
         else {
             continue;
         };
+        let proj = crate::sources::column_text_opt(row, "working_dir")
+            .or_else(|| crate::sources::column_text_opt(row, "directory"))
+            .or_else(|| crate::sources::column_text_opt(row, "cwd"))
+            .and_then(|raw| resolver.resolve(&raw))
+            .or_else(|| fallback_crush_project.clone());
+        parsed.record_project_label(&session, proj);
         let prompt = crate::sources::column_text_opt(row, "prompt_tokens")
             .and_then(|s| s.trim().parse::<u64>().ok());
         let completion = crate::sources::column_text_opt(row, "completion_tokens")
@@ -414,6 +464,27 @@ pub(super) fn parse_zcode_db(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
     let mut sequence = 0usize;
     let mut session_context = HashMap::<String, Context>::new();
+    let mut resolver = ProjectResolver::default();
+    for sql in [
+        "SELECT id, cwd FROM sessions",
+        "SELECT id, workspace_path FROM sessions",
+        "SELECT id, directory FROM sessions",
+    ] {
+        if let Ok(mut stmt) = conn.prepare(sql)
+            && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                if let Some(sid) = crate::sources::column_text_opt(row, "id")
+                    && let Some(dir) = crate::sources::column_text_opt(row, "cwd")
+                        .or_else(|| crate::sources::column_text_opt(row, "workspace_path"))
+                        .or_else(|| crate::sources::column_text_opt(row, "directory"))
+                {
+                    parsed.record_project_label(sid.trim(), resolver.resolve(&dir));
+                }
+            }
+            break;
+        }
+    }
 
     if let Ok(mut stmt) = conn.prepare(
         "SELECT id, session_id, model_id, variant, started_at, completed_at, \

@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
 };
@@ -7,12 +8,23 @@ use chrono::{Datelike, Local, TimeZone, Timelike};
 
 use super::{
     pricing::{RateIndex, estimate_cache_savings, estimate_usage},
+    project::UNASSIGNED_PROJECT,
+    store::{ArchivedSession, opaque_session_id},
     types::{
-        CachedFile, ClaudeResponse, ClaudeResponseId, Context, HOUR_MS, Record, RecordKind,
-        TokenUsage, UsageDay, UsageHour, UsagePeriod, UsageRow, UsageSnapshot,
-        current_hour_start_ms,
+        ArchiveStatus, CachedFile, ClaudeResponse, ClaudeResponseId, Context, HOUR_MS,
+        ProjectSummary, Record, RecordKind, SessionSummary, TokenUsage, UsageDay, UsageHour,
+        UsagePeriod, UsageRow, UsageSnapshot, current_hour_start_ms,
     },
 };
+
+pub(crate) struct CollectedSession<'a> {
+    pub(crate) provider: &'a str,
+    pub(crate) opaque_id: String,
+    pub(crate) session_key: String,
+    pub(crate) project: String,
+    pub(crate) archived: bool,
+    pub(crate) records: Vec<(&'a str, &'a Record)>,
+}
 
 pub(crate) fn reconcile_claude(cache: &BTreeMap<(String, PathBuf), CachedFile>) -> Vec<Record> {
     let mut claude = BTreeMap::<ClaudeResponseId<'_>, ClaudeResponse<'_>>::new();
@@ -42,42 +54,123 @@ pub(crate) fn reconcile_claude(cache: &BTreeMap<(String, PathBuf), CachedFile>) 
 pub(crate) fn collect_sorted_sessions<'a>(
     cache: &'a BTreeMap<(String, PathBuf), CachedFile>,
     claude_records: &'a [Record],
-) -> Vec<(String, Vec<(&'a str, &'a Record)>)> {
-    let mut records = BTreeMap::<String, Vec<(&'a str, &'a Record)>>::new();
+    archived_sessions: &'a [ArchivedSession],
+) -> (Vec<CollectedSession<'a>>, usize) {
+    let mut records = BTreeMap::<(String, String), Vec<(&'a str, &'a Record)>>::new();
+    let mut projects = BTreeMap::<(String, String), String>::new();
+
     for ((provider, _), cached) in cache {
+        for (sess_id, proj) in &cached.parsed.session_projects {
+            projects
+                .entry((provider.clone(), sess_id.clone()))
+                .or_insert_with(|| proj.clone());
+        }
         for record in &cached.parsed.records {
             if matches!(record.kind, RecordKind::ClaudeUsage { .. }) {
                 continue;
             }
             records
-                .entry(format!("{provider}/{}", record.session))
+                .entry((provider.clone(), record.session.clone()))
                 .or_default()
-                .push((provider, record));
+                .push((provider.as_str(), record));
         }
     }
     for record in claude_records {
         records
-            .entry(format!("claude-code/{}", record.session))
+            .entry(("claude-code".to_owned(), record.session.clone()))
             .or_default()
             .push(("claude-code", record));
     }
-    records
-        .into_iter()
-        .map(|(session, mut recs)| {
-            recs.sort_by_key(|(_, r)| (r.time, r.sequence));
-            (session, recs)
+
+    let mut live_keys = BTreeSet::new();
+    let mut collected = Vec::with_capacity(records.len() + archived_sessions.len());
+    for ((provider_key, session_id_key), mut recs) in records {
+        recs.sort_by_key(|(_, r)| (r.time, r.sequence));
+        let Some(&(provider, first_rec)) = recs.first() else {
+            continue;
+        };
+        let session_id = first_rec.session.as_str();
+        let opaque_id = opaque_session_id(provider, session_id);
+        let project = projects
+            .get(&(provider_key.clone(), session_id_key.clone()))
+            .cloned()
+            .unwrap_or_else(|| UNASSIGNED_PROJECT.to_owned());
+        live_keys.insert((provider_key.clone(), opaque_id.clone()));
+        collected.push(CollectedSession {
+            provider,
+            opaque_id,
+            session_key: format!("{provider_key}/{session_id_key}"),
+            project,
+            archived: false,
+            records: recs,
+        });
+    }
+
+    let mut saved_only = 0usize;
+    for archived in archived_sessions {
+        let key = (archived.provider.clone(), archived.session_id.clone());
+        if live_keys.contains(&key) {
+            continue;
+        }
+        let mut recs: Vec<(&'a str, &'a Record)> = archived
+            .records
+            .iter()
+            .map(|r| (archived.provider.as_str(), r))
+            .collect();
+        if recs.is_empty() {
+            continue;
+        }
+        recs.sort_by_key(|(_, r)| (r.time, r.sequence));
+        saved_only += 1;
+        collected.push(CollectedSession {
+            provider: archived.provider.as_str(),
+            opaque_id: archived.session_id.clone(),
+            session_key: format!("{}/{}", archived.provider, archived.session_id),
+            project: archived.project.clone(),
+            archived: true,
+            records: recs,
+        });
+    }
+
+    (collected, saved_only)
+}
+
+/// Converts live collected sessions into canonical `ArchivedSession` payloads for `save_snapshot`.
+pub(crate) fn snapshot_live_sessions(
+    sessions: &[CollectedSession<'_>],
+    archived_at_ms: i64,
+) -> Vec<ArchivedSession> {
+    sessions
+        .iter()
+        .filter(|s| !s.archived)
+        .map(|s| ArchivedSession {
+            provider: s.provider.to_owned(),
+            session_id: s.opaque_id.clone(),
+            project: s.project.clone(),
+            records: s
+                .records
+                .iter()
+                .map(|(_, r)| {
+                    let mut cloned = (*r).clone();
+                    cloned.session = s.opaque_id.clone();
+                    cloned
+                })
+                .collect(),
+            archived_at_ms,
         })
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn aggregate_period(
-    sessions: &[(String, Vec<(&str, &Record)>)],
+    sessions: &[CollectedSession<'_>],
     period: UsagePeriod,
     refreshed_at_ms: i64,
     scanned_files: usize,
     pricing_checked_at: &str,
     rates: &RateIndex,
     mut warnings: BTreeSet<String>,
+    archive: ArchiveStatus,
 ) -> UsageSnapshot {
     let mut totals = Totals {
         rows: BTreeMap::new(),
@@ -87,12 +180,14 @@ pub(crate) fn aggregate_period(
         hourly_by_provider: BTreeMap::new(),
         weekday_hour: [[0; 24]; 7],
         weekday_hour_by_provider: BTreeMap::new(),
+        sessions: Vec::new(),
+        projects: BTreeMap::new(),
         rolling_hourly: period == UsagePeriod::Last24h,
         since: period.since_ms(refreshed_at_ms),
         rates,
     };
-    for (session, records) in sessions {
-        aggregate_session(session, records, &mut totals, &mut warnings);
+    for session in sessions {
+        aggregate_session(session, &mut totals, &mut warnings);
     }
     let rows = totals
         .rows
@@ -112,6 +207,36 @@ pub(crate) fn aggregate_period(
         .into_iter()
         .map(|(provider, map)| (provider, map.into_values().collect()))
         .collect();
+
+    let mut session_summaries = totals.sessions;
+    session_summaries.sort_by(|a, b| {
+        b.last_seen_ms
+            .cmp(&a.last_seen_ms)
+            .then_with(|| b.requests.cmp(&a.requests))
+            .then_with(|| a.provider.cmp(&b.provider))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+
+    let mut project_summaries: Vec<ProjectSummary> = totals
+        .projects
+        .into_values()
+        .map(ProjectAccum::finish)
+        .collect();
+    project_summaries.sort_by(|a, b| {
+        let a_cost = a.estimated_cost_usd.unwrap_or(-1.0);
+        let b_cost = b.estimated_cost_usd.unwrap_or(-1.0);
+        b_cost
+            .partial_cmp(&a_cost)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                let a_tok = a.input_tokens.unwrap_or(0) + a.output_tokens.unwrap_or(0);
+                let b_tok = b.input_tokens.unwrap_or(0) + b.output_tokens.unwrap_or(0);
+                b_tok.cmp(&a_tok)
+            })
+            .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
+            .then_with(|| a.project.cmp(&b.project))
+    });
+
     UsageSnapshot {
         rows,
         daily: totals.daily.into_values().collect(),
@@ -120,6 +245,9 @@ pub(crate) fn aggregate_period(
         hourly_by_provider,
         weekday_hour: totals.weekday_hour,
         weekday_hour_by_provider: totals.weekday_hour_by_provider,
+        projects: project_summaries,
+        sessions: session_summaries,
+        archive,
         pricing_checked_at: pricing_checked_at.to_owned(),
         scanned_files,
         warnings: warnings.into_iter().collect(),
@@ -134,6 +262,247 @@ struct Aggregate {
     has_usage: bool,
 }
 
+#[derive(Default)]
+struct SessionAccum {
+    provider: String,
+    session_id: String,
+    project: String,
+    archived: bool,
+    started_at_ms: i64,
+    last_seen_ms: i64,
+    task_time_ms: Option<u64>,
+    requests: u64,
+    input_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    estimated_cost_usd: Option<f64>,
+    cache_savings_usd: Option<f64>,
+    cost_partial: bool,
+    has_usage: bool,
+    model_weights: BTreeMap<(String, String), (u64, u64)>,
+}
+
+impl SessionAccum {
+    fn new(session: &CollectedSession<'_>) -> Self {
+        Self {
+            provider: session.provider.to_owned(),
+            session_id: session.opaque_id.clone(),
+            project: session.project.clone(),
+            archived: session.archived,
+            ..Self::default()
+        }
+    }
+
+    fn observe_time(&mut self, time: i64) {
+        if time > 0 {
+            if self.started_at_ms == 0 || time < self.started_at_ms {
+                self.started_at_ms = time;
+            }
+            self.last_seen_ms = self.last_seen_ms.max(time);
+        }
+    }
+
+    fn observe_usage(
+        &mut self,
+        context: &Context,
+        time: i64,
+        usage: TokenUsage,
+        cost: Option<f64>,
+        savings: Option<f64>,
+    ) {
+        self.observe_time(time);
+        let first = !self.has_usage;
+        sum_opt(&mut self.input_tokens, usage.input_tokens, first);
+        sum_opt(
+            &mut self.cached_input_tokens,
+            usage.cached_input_tokens,
+            first,
+        );
+        sum_opt(
+            &mut self.cache_write_tokens,
+            usage.cache_write_tokens,
+            first,
+        );
+        sum_opt(&mut self.output_tokens, usage.output_tokens, first);
+        sum_opt(&mut self.reasoning_tokens, usage.reasoning_tokens, first);
+        accumulate_bucket_cost(&mut self.estimated_cost_usd, &mut self.cost_partial, cost);
+        if let Some(sav) = savings.filter(|v| v.is_finite()) {
+            let next = self.cache_savings_usd.unwrap_or(0.0) + sav;
+            if next.is_finite() {
+                self.cache_savings_usd = Some(next);
+            }
+        }
+        self.requests = self.requests.saturating_add(1);
+        self.has_usage = true;
+
+        let tok_weight = usage
+            .input_tokens
+            .unwrap_or(0)
+            .saturating_add(usage.output_tokens.unwrap_or(0));
+        let entry = self
+            .model_weights
+            .entry((context.model.clone(), context.effort.clone()))
+            .or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(tok_weight);
+        entry.1 = entry.1.saturating_add(1);
+    }
+
+    fn observe_task_time(&mut self, start_time: i64, end_time: i64, context: &Context) {
+        self.observe_time(start_time);
+        self.observe_time(end_time);
+        let duration = (end_time - start_time) as u64;
+        self.task_time_ms = self.task_time_ms.unwrap_or(0).checked_add(duration);
+        if !context.model.is_empty() {
+            self.model_weights
+                .entry((context.model.clone(), context.effort.clone()))
+                .or_insert((0, 0));
+        }
+    }
+
+    fn finish(self) -> SessionSummary {
+        let (primary_model, effort) = self
+            .model_weights
+            .iter()
+            .max_by(|((m1, e1), w1), ((m2, e2), w2)| {
+                w1.cmp(w2).then_with(|| m2.cmp(m1)).then_with(|| e2.cmp(e1))
+            })
+            .map(|((m, e), _)| (m.clone(), e.clone()))
+            .unwrap_or_default();
+        let models: Vec<String> = self
+            .model_weights
+            .keys()
+            .map(|(m, _)| m.clone())
+            .filter(|m| !m.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        SessionSummary {
+            provider: self.provider,
+            session_id: self.session_id,
+            project: self.project,
+            primary_model,
+            effort,
+            models,
+            started_at_ms: self.started_at_ms,
+            last_seen_ms: self.last_seen_ms,
+            task_time_ms: self.task_time_ms,
+            requests: self.requests,
+            input_tokens: self.input_tokens,
+            cached_input_tokens: self.cached_input_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            output_tokens: self.output_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            estimated_cost_usd: self.estimated_cost_usd,
+            cache_savings_usd: self.cache_savings_usd,
+            cost_partial: self.cost_partial,
+            archived: self.archived,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProjectAccum {
+    project: String,
+    providers: BTreeSet<String>,
+    model_weights: BTreeMap<String, (u64, u64)>,
+    sessions: usize,
+    requests: u64,
+    input_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    task_time_ms: Option<u64>,
+    estimated_cost_usd: Option<f64>,
+    cache_savings_usd: Option<f64>,
+    cost_partial: bool,
+    has_usage: bool,
+    last_seen_ms: i64,
+}
+
+impl ProjectAccum {
+    fn absorb(&mut self, s: &SessionSummary) {
+        self.providers.insert(s.provider.clone());
+        self.sessions = self.sessions.saturating_add(1);
+        self.requests = self.requests.saturating_add(s.requests);
+        self.last_seen_ms = self.last_seen_ms.max(s.last_seen_ms);
+        if let Some(tt) = s.task_time_ms {
+            self.task_time_ms = self.task_time_ms.unwrap_or(0).checked_add(tt);
+        }
+        if s.requests > 0 {
+            let first = !self.has_usage;
+            sum_opt(&mut self.input_tokens, s.input_tokens, first);
+            sum_opt(&mut self.cached_input_tokens, s.cached_input_tokens, first);
+            sum_opt(&mut self.cache_write_tokens, s.cache_write_tokens, first);
+            sum_opt(&mut self.output_tokens, s.output_tokens, first);
+            sum_opt(&mut self.reasoning_tokens, s.reasoning_tokens, first);
+            if s.cost_partial {
+                self.cost_partial = true;
+            }
+            match s.estimated_cost_usd {
+                Some(cost) if cost.is_finite() => {
+                    let sum = self.estimated_cost_usd.unwrap_or(0.0) + cost;
+                    if sum.is_finite() {
+                        self.estimated_cost_usd = Some(sum);
+                    } else {
+                        self.cost_partial = true;
+                    }
+                }
+                _ => {
+                    self.cost_partial = true;
+                }
+            }
+            if let Some(sav) = s.cache_savings_usd.filter(|v| v.is_finite()) {
+                let next = self.cache_savings_usd.unwrap_or(0.0) + sav;
+                if next.is_finite() {
+                    self.cache_savings_usd = Some(next);
+                }
+            }
+            self.has_usage = true;
+            if !s.primary_model.is_empty() {
+                let tok = s
+                    .input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(s.output_tokens.unwrap_or(0));
+                let entry = self
+                    .model_weights
+                    .entry(s.primary_model.clone())
+                    .or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(tok);
+                entry.1 = entry.1.saturating_add(s.requests);
+            }
+        }
+    }
+
+    fn finish(self) -> ProjectSummary {
+        let top_model = self
+            .model_weights
+            .into_iter()
+            .max_by(|(m1, w1), (m2, w2)| w1.cmp(w2).then_with(|| m2.cmp(m1)))
+            .map(|(m, _)| m)
+            .unwrap_or_default();
+        ProjectSummary {
+            project: self.project,
+            providers: self.providers.into_iter().collect(),
+            top_model,
+            sessions: self.sessions,
+            requests: self.requests,
+            input_tokens: self.input_tokens,
+            cached_input_tokens: self.cached_input_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            output_tokens: self.output_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            task_time_ms: self.task_time_ms,
+            estimated_cost_usd: self.estimated_cost_usd,
+            cache_savings_usd: self.cache_savings_usd,
+            cost_partial: self.cost_partial,
+            last_seen_ms: self.last_seen_ms,
+        }
+    }
+}
+
 type Rows = BTreeMap<(String, String, String), Aggregate>;
 
 struct Totals<'a> {
@@ -144,24 +513,27 @@ struct Totals<'a> {
     hourly_by_provider: BTreeMap<String, BTreeMap<i64, UsageHour>>,
     weekday_hour: [[u64; 24]; 7],
     weekday_hour_by_provider: BTreeMap<String, [[u64; 24]; 7]>,
+    sessions: Vec<SessionSummary>,
+    projects: BTreeMap<String, ProjectAccum>,
     rolling_hourly: bool,
     since: Option<i64>,
     rates: &'a RateIndex,
 }
 
 fn aggregate_session(
-    session: &str,
-    records: &[(&str, &Record)],
+    collected: &CollectedSession<'_>,
     totals: &mut Totals<'_>,
     warnings: &mut BTreeSet<String>,
 ) {
+    let session = collected.session_key.as_str();
+    let mut sess_accum = SessionAccum::new(collected);
     let mut previous = None;
     let mut seen_totals = BTreeSet::new();
     let mut seen_last = BTreeSet::new();
     let mut messages = BTreeMap::new();
     let mut pending = HashMap::<String, &Record>::new();
     let mut seen_tasks = BTreeSet::new();
-    for &(provider, record) in records {
+    for &(provider, record) in &collected.records {
         match &record.kind {
             RecordKind::CodexUsage { total, last } => {
                 let usage = if let Some(total) = total.filter(|t| t.any()) {
@@ -192,7 +564,16 @@ fn aggregate_session(
                 } else {
                     continue;
                 };
-                add_usage(totals, provider, session, record, usage, None, warnings);
+                add_usage(
+                    totals,
+                    &mut sess_accum,
+                    provider,
+                    session,
+                    record,
+                    usage,
+                    None,
+                    warnings,
+                );
             }
             RecordKind::CodexBaseline(total) => {
                 previous = Some(*total);
@@ -201,7 +582,14 @@ fn aggregate_session(
                 usage, write_1h, ..
             } => {
                 add_usage(
-                    totals, provider, session, record, *usage, *write_1h, warnings,
+                    totals,
+                    &mut sess_accum,
+                    provider,
+                    session,
+                    record,
+                    *usage,
+                    *write_1h,
+                    warnings,
                 );
             }
             RecordKind::MessageUsage {
@@ -240,6 +628,7 @@ fn aggregate_session(
                         .task_time_ms
                         .unwrap_or(0)
                         .checked_add((record.time - start_time) as u64);
+                    sess_accum.observe_task_time(start_time, record.time, context);
                 }
             }
         }
@@ -248,7 +637,29 @@ fn aggregate_session(
         warnings.insert("Incomplete task/turn intervals were excluded from task time.".to_owned());
     }
     for (_, (provider, record, usage, write_1h)) in messages {
-        add_usage(totals, provider, session, record, usage, write_1h, warnings);
+        add_usage(
+            totals,
+            &mut sess_accum,
+            provider,
+            session,
+            record,
+            usage,
+            write_1h,
+            warnings,
+        );
+    }
+
+    if sess_accum.requests > 0 || sess_accum.task_time_ms.is_some() {
+        let summary = sess_accum.finish();
+        totals
+            .projects
+            .entry(summary.project.clone())
+            .or_insert_with(|| ProjectAccum {
+                project: summary.project.clone(),
+                ..ProjectAccum::default()
+            })
+            .absorb(&summary);
+        totals.sessions.push(summary);
     }
 }
 
@@ -292,20 +703,20 @@ fn add_day_usage(
     usage: TokenUsage,
     cost: Option<f64>,
 ) {
-    let day = days.entry(date.clone()).or_insert_with(|| UsageDay {
+    let entry = days.entry(date.clone()).or_insert_with(|| UsageDay {
         date,
         ..UsageDay::default()
     });
-    let first = day.requests == 0;
-    sum_opt(&mut day.input_tokens, usage.input_tokens, first);
-    sum_opt(&mut day.output_tokens, usage.output_tokens, first);
+    let first = entry.requests == 0;
+    sum_opt(&mut entry.input_tokens, usage.input_tokens, first);
+    sum_opt(&mut entry.output_tokens, usage.output_tokens, first);
     sum_opt(
-        &mut day.cached_input_tokens,
+        &mut entry.cached_input_tokens,
         usage.cached_input_tokens,
         first,
     );
-    accumulate_bucket_cost(&mut day.estimated_cost_usd, &mut day.cost_partial, cost);
-    day.requests = day.requests.saturating_add(1);
+    accumulate_bucket_cost(&mut entry.estimated_cost_usd, &mut entry.cost_partial, cost);
+    entry.requests = entry.requests.saturating_add(1);
 }
 
 fn add_hour_usage(
@@ -333,8 +744,10 @@ fn add_hour_usage(
     entry.requests = entry.requests.saturating_add(1);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_usage(
     totals: &mut Totals<'_>,
+    sess_accum: &mut SessionAccum,
     provider: &str,
     session: &str,
     record: &Record,
@@ -371,6 +784,7 @@ fn add_usage(
         resolved_rate.and_then(|rate| estimate_usage(provider, usage, write_1h, rate, warnings));
     let savings =
         cost.and_then(|_| resolved_rate.and_then(|rate| estimate_cache_savings(usage, rate)));
+    sess_accum.observe_usage(&record.context, record.time, usage, cost, savings);
     let aggregate = row_for(
         &mut totals.rows,
         provider,

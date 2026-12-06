@@ -7,11 +7,12 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    for_each_jsonl_value, identity, label, number, push_record, read_capped_bytes, system_time_ms,
-    timestamp_ms,
+    extract_project_from_fields, for_each_jsonl_value, identity, label, number, push_record,
+    read_capped_bytes, resolve_project_from_path, system_time_ms, timestamp_ms,
 };
 use crate::usage::{
     discovery::fnv1a_64,
+    project::ProjectResolver,
     types::{Context, MAX_FILE_BYTES, MAX_RECORDS, ParsedFile, Record, RecordKind, TokenUsage},
 };
 
@@ -104,6 +105,10 @@ pub(super) fn parse_droid_file(path: &Path) -> io::Result<ParsedFile> {
     parsed.warnings.insert(
         "factory-droid reports session-level totals rather than per-request records.".to_owned(),
     );
+    let mut resolver = ProjectResolver::default();
+    let proj =
+        extract_project_from_fields(&doc, &["cwd", "workspace", "projectRoot"], &mut resolver);
+    parsed.record_project_label(&session, proj);
     parsed.records.push(Record {
         session,
         context: Context {
@@ -151,6 +156,7 @@ pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
         .filter(|s| !s.is_empty() && s.len() <= 256)
         .map(str::to_owned);
     let mut session = fallback_session;
+    let mut resolver = ProjectResolver::default();
     let mut context = Context::default();
     let mut task_records = Vec::new();
     let mut usage_records = Vec::new();
@@ -169,6 +175,15 @@ pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
                 "session.start" => {
                     if let Some(id) = identity(&data["sessionId"]) {
                         session = Some(id);
+                    }
+                    if let Some(sess) = &session
+                        && let Some(proj) = extract_project_from_fields(
+                            data,
+                            &["/context/cwd", "cwd", "workspace"],
+                            &mut resolver,
+                        )
+                    {
+                        parsed.record_project_label(sess, Some(proj));
                     }
                     let m = label(&data["selectedModel"], 128);
                     if !m.is_empty() {
@@ -639,15 +654,18 @@ pub(super) fn parse_aider_file(path: &Path) -> io::Result<ParsedFile> {
         return Ok(parsed);
     };
     let text = String::from_utf8_lossy(&bytes);
+    let aider_project = path.parent().and_then(resolve_project_from_path);
     let path_hash = fnv1a_64(path.to_string_lossy().as_bytes());
     let mut session_idx = 0usize;
     let mut session = format!("aider-{path_hash:016x}-0");
+    parsed.record_project_label(&session, aider_project.clone());
     let mut model = String::new();
     for (idx, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim_end();
         if line.starts_with("# aider chat started at ") {
             session_idx += 1;
             session = format!("aider-{path_hash:016x}-{session_idx}");
+            parsed.record_project_label(&session, aider_project.clone());
         } else if let Some(rest) = line.strip_prefix("> Main model: ") {
             if let Some(tok) = rest.split_whitespace().next() {
                 let m = label(&Value::String(tok.to_owned()), 128);

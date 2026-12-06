@@ -2034,3 +2034,177 @@ fn live_usage_scan_detects_local_providers() {
     }
     assert!(by_provider.len() >= 2);
 }
+
+#[test]
+fn sqlite_store_hydrates_without_disk_reparse_and_never_stores_raw_paths() {
+    let fixture = Fixture::new();
+    let repo = fixture.0.join("secret-parent-folder").join("Discodex");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let now = now_ms();
+    fixture.write(
+        "rollout-1.jsonl",
+        &[
+            json!({"timestamp": now - 2_000, "type": "session_meta", "payload": {"id": "sess-1", "cwd": repo.to_string_lossy()}}),
+            json!({"timestamp": now - 1_500, "type": "turn_context", "payload": {"model": "gpt-5.4", "effort": "high"}}),
+            json!({"timestamp": now - 1_000, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 250, "reasoning_output_tokens": 50}}}}),
+        ],
+    );
+
+    let mut first = fixture.scanner(Provider::Codex);
+    let bundle1 = first.scan_all_periods();
+    assert_eq!(first.last_disk_parses, 1);
+    assert_eq!(bundle1.all.projects.len(), 1);
+    assert_eq!(bundle1.all.projects[0].project, "Discodex");
+    assert_eq!(bundle1.all.sessions.len(), 1);
+    assert_eq!(bundle1.all.sessions[0].project, "Discodex");
+    assert!(!bundle1.all.sessions[0].archived);
+
+    // Cold-start a brand-new scanner pointed at the same rates/db directory.
+    let mut second = fixture.scanner(Provider::Codex);
+    let bundle2 = second.scan_all_periods();
+    assert_eq!(
+        second.last_disk_parses, 0,
+        "second cold start must hydrate from discodex.db"
+    );
+    assert_eq!(bundle2.all.rows.len(), bundle1.all.rows.len());
+    assert_eq!(
+        bundle2.all.rows[0].input_tokens,
+        bundle1.all.rows[0].input_tokens
+    );
+    assert_eq!(
+        bundle2.all.rows[0].output_tokens,
+        bundle1.all.rows[0].output_tokens
+    );
+    assert_eq!(bundle2.all.projects[0].project, "Discodex");
+
+    // Privacy invariant: raw absolute path must never appear anywhere in discodex.db.
+    let db_bytes = fs::read(second.db_path()).expect("read discodex.db");
+    let db_lossy = String::from_utf8_lossy(&db_bytes);
+    assert!(
+        !db_lossy.contains("secret-parent-folder"),
+        "raw parent path leaked into discodex.db"
+    );
+    assert!(
+        !db_lossy.contains("rollout-1.jsonl"),
+        "raw filename leaked into discodex.db"
+    );
+}
+
+#[test]
+fn worktree_sessions_roll_up_to_single_git_repo_project() {
+    let fixture = Fixture::new();
+    let repo = fixture.0.join("Discodex");
+    let wt_gitdir = repo.join(".git").join("worktrees").join("feat-wt");
+    let wt_dir = fixture.0.join(".t3").join("worktrees").join("feat-wt");
+    fs::create_dir_all(&wt_gitdir).unwrap();
+    fs::create_dir_all(&wt_dir).unwrap();
+    fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        wt_dir.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )
+    .unwrap();
+
+    let now = now_ms();
+    fixture.write(
+        "rollout-main.jsonl",
+        &[
+            json!({"timestamp": now - 4_000, "type": "session_meta", "payload": {"id": "s-main", "cwd": repo.to_string_lossy()}}),
+            json!({"timestamp": now - 3_500, "type": "turn_context", "payload": {"model": "gpt-5.4"}}),
+            json!({"timestamp": now - 3_000, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 2000, "cached_input_tokens": 500, "output_tokens": 400}}}}),
+        ],
+    );
+    fixture.write(
+        "rollout-wt.jsonl",
+        &[
+            json!({"timestamp": now - 2_000, "type": "session_meta", "payload": {"id": "s-wt", "cwd": wt_dir.to_string_lossy()}}),
+            json!({"timestamp": now - 1_500, "type": "turn_context", "payload": {"model": "gpt-5.4"}}),
+            json!({"timestamp": now - 1_000, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 3000, "cached_input_tokens": 1000, "output_tokens": 600}}}}),
+        ],
+    );
+
+    let mut scanner = fixture.scanner(Provider::Codex);
+    let snap = scanner.scan();
+    assert_eq!(snap.projects.len(), 1);
+    assert_eq!(snap.projects[0].project, "Discodex");
+    assert_eq!(snap.projects[0].sessions, 2);
+    assert_eq!(snap.projects[0].input_tokens, Some(5_000));
+    assert_eq!(snap.projects[0].output_tokens, Some(1_000));
+    assert_eq!(snap.sessions.len(), 2);
+    assert!(snap.sessions.iter().all(|s| s.project == "Discodex"));
+}
+
+#[test]
+fn save_snapshot_retains_deleted_logs_without_double_counting_live_and_purge_clears() {
+    let fixture = Fixture::new();
+    let repo = fixture.0.join("MyApp");
+    fs::create_dir_all(&repo).unwrap();
+    let now = now_ms();
+    fixture.write(
+        "rollout-a.jsonl",
+        &[
+            json!({"timestamp": now - 3_000, "type": "session_meta", "payload": {"id": "s-a", "cwd": repo.to_string_lossy()}}),
+            json!({"timestamp": now - 2_500, "type": "turn_context", "payload": {"model": "gpt-5.4"}}),
+            json!({"timestamp": now - 2_000, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 200, "output_tokens": 300}}}}),
+        ],
+    );
+
+    let mut scanner = fixture.scanner(Provider::Codex);
+    let live = scanner.scan_all_periods();
+    assert_eq!(live.all.rows[0].input_tokens, Some(1_000));
+    assert_eq!(live.all.archive.saved_sessions, 0);
+
+    // Save snapshot while live: totals MUST NOT double-count!
+    let saved = scanner.save_snapshot().expect("save snapshot");
+    assert_eq!(saved.all.rows[0].input_tokens, Some(1_000));
+    assert_eq!(saved.all.sessions.len(), 1);
+    assert!(!saved.all.sessions[0].archived);
+    assert_eq!(saved.all.archive.saved_sessions, 1);
+    assert_eq!(saved.all.archive.saved_only_sessions, 0);
+
+    // Delete the upstream log file: archived session survives!
+    fs::remove_file(fixture.0.join("rollout-a.jsonl")).unwrap();
+    let after_delete = scanner.scan_all_periods();
+    assert_eq!(after_delete.all.rows.len(), 1);
+    assert_eq!(after_delete.all.rows[0].input_tokens, Some(1_000));
+    assert_eq!(after_delete.all.sessions.len(), 1);
+    assert!(after_delete.all.sessions[0].archived);
+    assert_eq!(after_delete.all.archive.saved_sessions, 1);
+    assert_eq!(after_delete.all.archive.saved_only_sessions, 1);
+    assert_eq!(after_delete.all.projects[0].project, "MyApp");
+
+    // Purge archive: deleted log disappears completely.
+    let purged = scanner.purge_archive().expect("purge archive");
+    assert!(purged.all.rows.is_empty());
+    assert!(purged.all.sessions.is_empty());
+    assert!(purged.all.projects.is_empty());
+    assert_eq!(purged.all.archive.saved_sessions, 0);
+}
+
+#[test]
+fn corrupt_sqlite_db_auto_recovers_cleanly() {
+    let fixture = Fixture::new();
+    let now = now_ms();
+    fixture.write(
+        "rollout-c.jsonl",
+        &[
+            json!({"timestamp": now - 2_000, "type": "session_meta", "payload": {"id": "s-c"}}),
+            json!({"timestamp": now - 1_500, "type": "turn_context", "payload": {"model": "gpt-5.4"}}),
+            json!({"timestamp": now - 1_000, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 500, "cached_input_tokens": 100, "output_tokens": 100}}}}),
+        ],
+    );
+    let db_path = fixture.0.join("discodex.db");
+    fs::write(&db_path, b"not a valid sqlite database!!!").unwrap();
+
+    let mut scanner = fixture.scanner(Provider::Codex);
+    let snap = scanner.scan();
+    assert_eq!(snap.rows.len(), 1);
+    assert_eq!(snap.rows[0].input_tokens, Some(500));
+    assert!(
+        snap.warnings
+            .iter()
+            .any(|w| w.contains("rebuilt from source logs")),
+        "expected recovery notice in warnings: {:?}",
+        snap.warnings
+    );
+}

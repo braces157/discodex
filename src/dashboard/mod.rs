@@ -532,6 +532,14 @@ impl Dashboard {
                     self.waiting_for_tray = None;
                     changed = true;
                 }
+                Update::ArchiveNotice(result) => {
+                    self.rates_message = Some(match result {
+                        Ok(msg) => msg,
+                        Err(error) => error,
+                    });
+                    self.refreshing = false;
+                    changed = true;
+                }
                 Update::Rates(result) => {
                     self.rates_message = Some(match result {
                         Ok(()) => "Custom rates opened in Notepad. Save, then refresh.".into(),
