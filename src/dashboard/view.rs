@@ -18,8 +18,10 @@ use super::{
     heatmap::render_activity_heatmap,
     models::{ModelsSectionParams, render_models_section},
     presence::render_presence_panel,
+    projects::{ProjectsViewParams, render_projects_view},
     providers::render_provider_share,
     series::{Heatmap84, build_chart_series, build_heatmap_84},
+    sessions::{SessionsViewParams, render_sessions_view},
     summary::{render_hero_bento, render_telemetry_strip, render_token_mix},
     theme::{
         ACCENT_AMBER, ACCENT_ERR, ACCENT_ERR_BORDER, ACCENT_ERR_SOFT, ACCENT_LIME,
@@ -73,18 +75,76 @@ impl Dashboard {
             ))
     }
 
+    fn nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let snap = self.current_snapshot();
+        let proj_count = snap.map(|s| s.projects.len()).unwrap_or(0);
+        let sess_count = snap.map(|s| s.sessions.len()).unwrap_or(0);
+
+        let proj_label = if proj_count > 0 {
+            format!("Projects ({proj_count})")
+        } else {
+            "Projects".to_owned()
+        };
+        let sess_label = if sess_count > 0 {
+            format!("Sessions ({sess_count})")
+        } else {
+            "Sessions".to_owned()
+        };
+
+        div()
+            .bg(rgb(BG_RECESSED))
+            .border_1()
+            .border_color(rgba(BORDER_SUBTLE))
+            .rounded(px(9.))
+            .p(px(3.))
+            .flex()
+            .gap(px(2.))
+            .child(segment_button(
+                "nav-overview",
+                "Overview",
+                self.tab == DashboardTab::Usage,
+                None,
+                Action::SelectTab(DashboardTab::Usage),
+                cx,
+            ))
+            .child(segment_button(
+                "nav-projects",
+                proj_label,
+                self.tab == DashboardTab::Projects,
+                None,
+                Action::SelectTab(DashboardTab::Projects),
+                cx,
+            ))
+            .child(segment_button(
+                "nav-sessions",
+                sess_label,
+                self.tab == DashboardTab::Sessions,
+                None,
+                Action::SelectTab(DashboardTab::Sessions),
+                cx,
+            ))
+            .child(segment_button(
+                "nav-presence",
+                "Presence",
+                self.tab == DashboardTab::Presence,
+                None,
+                Action::SelectTab(DashboardTab::Presence),
+                cx,
+            ))
+    }
+
     pub fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let on_presence = self.tab == DashboardTab::Presence;
-        let (dot_color, subtitle) = if on_presence {
-            (ACCENT_LIME, "Presence Priority")
-        } else if self.error.is_some() {
-            (ACCENT_ERR, "Scan issue")
-        } else if self.refreshing && self.current_snapshot().is_none() {
-            (ACCENT_AMBER, "Scanning logs...")
-        } else if self.refreshing {
-            (ACCENT_AMBER, "Refreshing...")
-        } else {
-            (ACCENT_LIME, "Usage")
+        let (dot_color, subtitle) = match self.tab {
+            DashboardTab::Presence => (ACCENT_LIME, "Presence Priority"),
+            _ if self.error.is_some() => (ACCENT_ERR, "Scan issue"),
+            _ if self.refreshing && self.current_snapshot().is_none() => {
+                (ACCENT_AMBER, "Scanning logs...")
+            }
+            _ if self.refreshing => (ACCENT_AMBER, "Refreshing..."),
+            DashboardTab::Projects => (ACCENT_LIME, "Projects"),
+            DashboardTab::Sessions => (ACCENT_LIME, "Sessions"),
+            DashboardTab::Usage => (ACCENT_LIME, "Usage"),
         };
         let is_wide = self.layout == LayoutMode::Wide;
         let period_inline =
@@ -156,14 +216,6 @@ impl Dashboard {
                             .items_center()
                             .gap(px(3.))
                             .child(icon_label_button(
-                                "presence-tab",
-                                "\u{E9E9}",
-                                if on_presence { "Usage" } else { "Presence" },
-                                on_presence,
-                                Action::TogglePresenceTab,
-                                cx,
-                            ))
-                            .child(icon_label_button(
                                 "layout-toggle",
                                 if is_wide { "\u{E73F}" } else { "\u{E740}" },
                                 if is_wide { "Compact" } else { "Wide" },
@@ -188,8 +240,9 @@ impl Dashboard {
                             .child(icon_button("close", "\u{E8BB}", false, Action::Close, cx)),
                     ),
             )
+            .child(div().mt(px(9.)).child(self.nav_bar(cx)))
             .when_some(period_below, |hdr, selector| {
-                hdr.child(div().mt(px(10.)).child(selector))
+                hdr.child(div().mt(px(8.)).child(selector))
             })
     }
 
@@ -214,7 +267,7 @@ impl Dashboard {
                     cx,
                 ))
                 .into_any_element();
-            let footer = render_footer("Live config", 0, false, cx).into_any_element();
+            let footer = render_footer("Live config", 0, None, false, false, cx).into_any_element();
             return (body, footer);
         }
 
@@ -254,6 +307,128 @@ impl Dashboard {
             .map(|s| s.refreshed_at_ms)
             .filter(|t| *t > 0)
             .unwrap_or_else(crate::now_ms);
+
+        let archive_status = snapshot.map(|s| s.archive.clone());
+        let project_summaries = snapshot.map(|s| s.projects.clone()).unwrap_or_default();
+        let session_summaries = snapshot.map(|s| s.sessions.clone()).unwrap_or_default();
+
+        if matches!(self.tab, DashboardTab::Projects | DashboardTab::Sessions) {
+            let filtered_sessions: Vec<_> = session_summaries
+                .into_iter()
+                .filter(|s| {
+                    self.provider_filter
+                        .as_ref()
+                        .is_none_or(|f| &s.provider == f)
+                })
+                .collect();
+            let filtered_projects: Vec<_> = project_summaries
+                .into_iter()
+                .filter(|p| {
+                    self.provider_filter
+                        .as_ref()
+                        .is_none_or(|f| p.providers.iter().any(|slug| slug == f))
+                })
+                .collect();
+            let show_providers = distinct_providers.len() > 1;
+            let providers_strip = show_providers.then(|| {
+                render_provider_share(
+                    &provider_shares,
+                    &self.assets,
+                    self.provider_filter.as_deref(),
+                    cx,
+                )
+                .into_any_element()
+            });
+            let error_banner = self
+                .error
+                .clone()
+                .map(|error| render_error_banner(error, cx).into_any_element());
+            let rates_banner = self
+                .rates_message
+                .clone()
+                .map(|msg| render_rates_banner(msg).into_any_element());
+            let info_drawer = self
+                .info_open
+                .then(|| render_info_drawer(&date, warnings.clone()).into_any_element());
+
+            let content = if snapshot.is_none() && self.refreshing {
+                div()
+                    .bg(rgb(BG_SURFACE))
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .rounded(px(10.))
+                    .p(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("Scanning local AI harness logs...")
+                    .into_any_element()
+            } else if self.tab == DashboardTab::Projects {
+                if filtered_projects.is_empty() {
+                    render_empty_state(self.period, cx).into_any_element()
+                } else {
+                    render_projects_view(
+                        ProjectsViewParams {
+                            projects: &filtered_projects,
+                            assets: &self.assets,
+                            sort: self.project_sort,
+                            now_ms,
+                        },
+                        cx,
+                    )
+                    .into_any_element()
+                }
+            } else if filtered_sessions.is_empty() {
+                render_empty_state(self.period, cx).into_any_element()
+            } else {
+                render_sessions_view(
+                    SessionsViewParams {
+                        sessions: &filtered_sessions,
+                        projects: &filtered_projects,
+                        assets: &self.assets,
+                        project_filter: self.project_filter.as_deref(),
+                        sort: self.session_sort,
+                        expanded: &self.expanded_sessions,
+                        visible_limit: self.session_visible_limit,
+                        now_ms,
+                    },
+                    cx,
+                )
+                .into_any_element()
+            };
+
+            let body = div()
+                .id("usage-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(16.))
+                .py(px(13.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .children(error_banner)
+                        .children(rates_banner)
+                        .children(providers_strip)
+                        .child(content)
+                        .children(info_drawer),
+                )
+                .into_any_element();
+            let footer = render_footer(
+                &updated,
+                scanned_files,
+                archive_status.as_ref(),
+                self.confirm_purge,
+                self.info_open,
+                cx,
+            )
+            .into_any_element();
+            return (body, footer);
+        }
 
         let (chart_points, truncated, is_hourly) = snapshot
             .map(|snap| {
@@ -563,7 +738,15 @@ impl Dashboard {
             )
             .into_any_element();
 
-        let footer = render_footer(&updated, scanned_files, self.info_open, cx).into_any_element();
+        let footer = render_footer(
+            &updated,
+            scanned_files,
+            archive_status.as_ref(),
+            self.confirm_purge,
+            self.info_open,
+            cx,
+        )
+        .into_any_element();
         (body, footer)
     }
 }

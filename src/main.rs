@@ -129,7 +129,7 @@ where
     let mut quit = false;
     for arg in args {
         match arg.as_ref() {
-            "--usage" | "--presence" => return CliAction::Usage,
+            "--usage" | "--presence" | "--projects" | "--sessions" => return CliAction::Usage,
             "--diagnostics" => return CliAction::Diagnostics,
             "--quit" | "--stop" => quit = true,
             "--replace" | "--restart" => replace = true,
