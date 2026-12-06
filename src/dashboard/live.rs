@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use gpui::{Context, FontWeight, IntoElement, ObjectFit, div, img, prelude::*, px, rgb, rgba};
 
 use super::{
@@ -5,13 +7,16 @@ use super::{
     controls::chip_button,
     format::format_relative_time,
     theme::{
-        ACCENT_AMBER, ACCENT_LIME, ACCENT_POS, ACCENT_POS_BORDER, ACCENT_POS_SOFT,
-        ACCENT_REASONING, Assets, BG_ELEVATED, BG_RECESSED, BG_ROW_HOVER, BG_SURFACE,
-        BORDER_SUBTLE, FONT_ICON, FONT_MONO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-        provider_display,
+        ACCENT_AMBER, ACCENT_ERR, ACCENT_ERR_BORDER, ACCENT_ERR_SOFT, ACCENT_LIME, ACCENT_POS,
+        ACCENT_POS_BORDER, ACCENT_POS_SOFT, ACCENT_REASONING, Assets, BG_ELEVATED, BG_RECESSED,
+        BG_ROW_HOVER, BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, FONT_ICON, FONT_MONO, TEXT_MUTED,
+        TEXT_PRIMARY, TEXT_SECONDARY, provider_display, with_alpha,
     },
 };
-use crate::live_agents::{LiveAgentSnapshot, format_duration_short};
+use crate::{
+    events::{StepItem, StepStatus, StepSummary},
+    live_agents::{LiveAgentSnapshot, format_duration_short},
+};
 
 pub struct LiveViewParams<'a> {
     pub snapshot: Option<&'a LiveAgentSnapshot>,
@@ -19,6 +24,7 @@ pub struct LiveViewParams<'a> {
     pub notify_on_complete: bool,
     pub min_duration_secs: u64,
     pub now_ms: i64,
+    pub expanded_completed: &'a BTreeSet<(String, i64)>,
 }
 
 pub fn render_live_view(
@@ -182,6 +188,7 @@ pub fn render_live_view(
     } else {
         let mut cards = Vec::with_capacity(active.len());
         for entry in active {
+            let is_input = entry.phase == "Needs input";
             let is_tools = entry.phase == "Running tools";
             let elapsed_ms = if entry.started_at_ms > 0 {
                 params.now_ms.saturating_sub(entry.started_at_ms).max(0) as u64
@@ -203,6 +210,144 @@ pub fn render_live_view(
             if let Some(stack) = &entry.project_stack {
                 detail_parts.push(stack.clone());
             }
+            let step_summary = StepSummary::from_steps(&entry.steps);
+
+            let top_row = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(match icon {
+                            Some(src) => img(src)
+                                .size(px(22.))
+                                .rounded(px(5.))
+                                .object_fit(ObjectFit::Contain)
+                                .into_any_element(),
+                            None => div()
+                                .size(px(22.))
+                                .rounded(px(5.))
+                                .bg(rgb(BG_ELEVATED))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.))
+                                .text_color(rgb(TEXT_SECONDARY))
+                                .child(letter)
+                                .into_any_element(),
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .truncate()
+                                                .child(entry.project.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(rgba(if is_input {
+                                                    0x7AA2FF24
+                                                } else if is_tools {
+                                                    ACCENT_POS_SOFT
+                                                } else {
+                                                    (BG_ELEVATED << 8) | 0xFF
+                                                }))
+                                                .border_1()
+                                                .border_color(rgba(if is_input {
+                                                    0x7AA2FF55
+                                                } else if is_tools {
+                                                    ACCENT_POS_BORDER
+                                                } else {
+                                                    BORDER_SUBTLE
+                                                }))
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(if is_input {
+                                                    0x8FB3FF
+                                                } else if is_tools {
+                                                    ACCENT_POS
+                                                } else {
+                                                    ACCENT_REASONING
+                                                }))
+                                                .child(entry.phase.clone()),
+                                        )
+                                        .when_some(step_summary, |d, summary| {
+                                            d.child(render_step_count_badge(&summary, None))
+                                        })
+                                        .when_some(entry.agent.clone(), |d, agent| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.5))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(rgb(BG_ELEVATED))
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(TEXT_SECONDARY))
+                                                    .child(agent),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .truncate()
+                                        .child(detail_parts.join(" · ")),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(ACCENT_LIME))
+                                .child(format_duration_short(elapsed_ms)),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(format_relative_time(entry.last_activity_ms, params.now_ms)),
+                        ),
+                );
+
+            let checklist = (!entry.steps.is_empty()).then(|| render_steps_checklist(&entry.steps));
 
             cards.push(
                 div()
@@ -212,132 +357,10 @@ pub fn render_live_view(
                     .py(px(10.))
                     .hover(|s| s.bg(rgba(BG_ROW_HOVER)))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(match icon {
-                                Some(src) => img(src)
-                                    .size(px(22.))
-                                    .rounded(px(5.))
-                                    .object_fit(ObjectFit::Contain)
-                                    .into_any_element(),
-                                None => div()
-                                    .size(px(22.))
-                                    .rounded(px(5.))
-                                    .bg(rgb(BG_ELEVATED))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(TEXT_SECONDARY))
-                                    .child(letter)
-                                    .into_any_element(),
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(TEXT_PRIMARY))
-                                                    .truncate()
-                                                    .child(entry.project.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px(px(6.))
-                                                    .py(px(1.))
-                                                    .rounded(px(4.))
-                                                    .bg(rgba(if is_tools {
-                                                        ACCENT_POS_SOFT
-                                                    } else {
-                                                        (BG_ELEVATED << 8) | 0xFF
-                                                    }))
-                                                    .border_1()
-                                                    .border_color(rgba(if is_tools {
-                                                        ACCENT_POS_BORDER
-                                                    } else {
-                                                        BORDER_SUBTLE
-                                                    }))
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
-                                                    .text_color(rgb(if is_tools {
-                                                        ACCENT_POS
-                                                    } else {
-                                                        ACCENT_REASONING
-                                                    }))
-                                                    .child(entry.phase.clone()),
-                                            )
-                                            .when_some(entry.agent.clone(), |d, agent| {
-                                                d.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px(px(5.5))
-                                                        .py(px(1.))
-                                                        .rounded(px(4.))
-                                                        .bg(rgb(BG_ELEVATED))
-                                                        .font_family(FONT_MONO)
-                                                        .text_size(px(9.5))
-                                                        .text_color(rgb(TEXT_SECONDARY))
-                                                        .child(agent),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .truncate()
-                                            .child(detail_parts.join(" · ")),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(ACCENT_LIME))
-                                    .child(format_duration_short(elapsed_ms)),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(10.))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(format_relative_time(
-                                        entry.last_activity_ms,
-                                        params.now_ms,
-                                    )),
-                            ),
-                    ),
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(top_row)
+                    .children(checklist),
             );
         }
         div()
@@ -375,72 +398,99 @@ pub fn render_live_view(
 
     let completed_section = (!completed.is_empty()).then(|| {
         let mut items = Vec::with_capacity(completed.len().min(12));
-        for done in completed.iter().take(12) {
+        for (index, done) in completed.iter().take(12).enumerate() {
             let icon = params.assets.provider_icon(&done.provider_slug);
             let subtitle = match &done.agent {
                 Some(a) if !a.is_empty() => format!("{} · {a}", done.provider_name),
                 _ => done.provider_name.clone(),
             };
-            items.push(
-                div()
-                    .border_t_1()
-                    .border_color(rgba(BORDER_SUBTLE))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .when_some(icon, |row, src| {
-                                row.child(
-                                    img(src)
-                                        .size(px(16.))
-                                        .rounded(px(4.))
-                                        .object_fit(ObjectFit::Contain),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .truncate()
-                                    .child(done.project.clone()),
+            let step_summary = StepSummary::from_steps(&done.steps);
+            let key = (done.id.clone(), done.completed_at_ms);
+            let is_expanded = step_summary.is_some() && params.expanded_completed.contains(&key);
+
+            let header = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .when_some(icon, |row, src| {
+                            row.child(
+                                img(src)
+                                    .size(px(16.))
+                                    .rounded(px(4.))
+                                    .object_fit(ObjectFit::Contain),
                             )
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .truncate()
-                                    .child(subtitle),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .font_family(FONT_MONO)
-                            .text_size(px(11.))
-                            .text_color(rgb(
-                                if done.duration_ms >= params.min_duration_secs * 1_000 {
-                                    ACCENT_AMBER
-                                } else {
-                                    TEXT_SECONDARY
-                                },
-                            ))
-                            .child(format!(
-                                "{} · {}",
-                                format_duration_short(done.duration_ms),
-                                format_relative_time(done.completed_at_ms, params.now_ms)
-                            )),
-                    ),
-            );
+                        })
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .truncate()
+                                .child(done.project.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .text_color(rgb(TEXT_MUTED))
+                                .truncate()
+                                .child(subtitle),
+                        )
+                        .when_some(step_summary.clone(), |row, summary| {
+                            row.child(render_step_count_badge(&summary, Some(is_expanded)))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.))
+                        .text_color(rgb(
+                            if done.duration_ms >= params.min_duration_secs * 1_000 {
+                                ACCENT_AMBER
+                            } else {
+                                TEXT_SECONDARY
+                            },
+                        ))
+                        .child(format!(
+                            "{} · {}",
+                            format_duration_short(done.duration_ms),
+                            format_relative_time(done.completed_at_ms, params.now_ms)
+                        )),
+                );
+
+            let checklist = is_expanded.then(|| render_steps_checklist(&done.steps));
+            let row_base = div()
+                .id(("live-completed", index))
+                .border_t_1()
+                .border_color(rgba(BORDER_SUBTLE))
+                .px(px(12.))
+                .py(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .child(header)
+                .children(checklist);
+
+            let row_el = if step_summary.is_some() {
+                row_base
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(BG_ROW_HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.act(Action::ToggleCompletedSteps(key.clone()), cx);
+                    }))
+                    .into_any_element()
+            } else {
+                row_base.into_any_element()
+            };
+            items.push(row_el);
         }
         div()
             .bg(rgb(BG_SURFACE))
@@ -481,4 +531,158 @@ pub fn render_live_view(
         .child(header_strip)
         .child(active_section)
         .children(completed_section)
+}
+
+fn render_step_count_badge(
+    summary: &StepSummary,
+    expanded: Option<bool>,
+) -> impl IntoElement + use<> {
+    let all_done = summary.done == summary.total && summary.total > 0;
+    let (bg, border, color) = if all_done {
+        (ACCENT_POS_SOFT, ACCENT_POS_BORDER, ACCENT_POS)
+    } else {
+        (
+            with_alpha(ACCENT_REASONING, 0x18),
+            with_alpha(ACCENT_REASONING, 0x38),
+            ACCENT_REASONING,
+        )
+    };
+    let label = match expanded {
+        Some(true) => format!("{} ▾", summary.count_label()),
+        Some(false) => format!("{} ▸", summary.count_label()),
+        None => summary.count_label(),
+    };
+    div()
+        .flex_shrink_0()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(rgba(bg))
+        .border_1()
+        .border_color(rgba(border))
+        .font_family(FONT_MONO)
+        .text_size(px(9.5))
+        .text_color(rgb(color))
+        .child(label)
+}
+
+fn render_steps_checklist(steps: &[StepItem]) -> impl IntoElement + use<> {
+    let mut rows = Vec::with_capacity(steps.len());
+    for step in steps {
+        let (icon_el, text_color, weight) = match step.status {
+            StepStatus::Done => (
+                div()
+                    .flex_shrink_0()
+                    .size(px(14.))
+                    .rounded_full()
+                    .bg(rgba(ACCENT_POS_SOFT))
+                    .border_1()
+                    .border_color(rgba(ACCENT_POS_BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family(FONT_ICON)
+                    .text_size(px(8.))
+                    .text_color(rgb(ACCENT_POS))
+                    .child("\u{E73E}")
+                    .into_any_element(),
+                TEXT_SECONDARY,
+                FontWeight::NORMAL,
+            ),
+            StepStatus::InProgress => (
+                div()
+                    .flex_shrink_0()
+                    .size(px(14.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(ACCENT_REASONING))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(ACCENT_REASONING)))
+                    .into_any_element(),
+                TEXT_PRIMARY,
+                FontWeight::MEDIUM,
+            ),
+            StepStatus::Pending => (
+                div()
+                    .flex_shrink_0()
+                    .size(px(14.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgba(BORDER_STRONG))
+                    .into_any_element(),
+                TEXT_MUTED,
+                FontWeight::NORMAL,
+            ),
+            StepStatus::Skipped => (
+                div()
+                    .flex_shrink_0()
+                    .size(px(14.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family(FONT_MONO)
+                    .text_size(px(8.5))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("–")
+                    .into_any_element(),
+                TEXT_MUTED,
+                FontWeight::NORMAL,
+            ),
+            StepStatus::Failed => (
+                div()
+                    .flex_shrink_0()
+                    .size(px(14.))
+                    .rounded_full()
+                    .bg(rgba(ACCENT_ERR_SOFT))
+                    .border_1()
+                    .border_color(rgba(ACCENT_ERR_BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family(FONT_ICON)
+                    .text_size(px(7.5))
+                    .text_color(rgb(ACCENT_ERR))
+                    .child("\u{E711}")
+                    .into_any_element(),
+                ACCENT_ERR,
+                FontWeight::NORMAL,
+            ),
+        };
+
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_w_0()
+                .child(icon_el)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .font_weight(weight)
+                        .text_color(rgb(text_color))
+                        .truncate()
+                        .child(step.title.clone()),
+                ),
+        );
+    }
+
+    div()
+        .bg(rgb(BG_RECESSED))
+        .border_1()
+        .border_color(rgba(BORDER_SUBTLE))
+        .rounded(px(8.))
+        .px(px(10.))
+        .py(px(8.))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .children(rows)
 }

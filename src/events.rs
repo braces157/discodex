@@ -1,9 +1,65 @@
 use std::path::Path;
 
 use chrono::DateTime;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::provider::Provider;
+
+pub const MAX_CAPTURED_STEPS: usize = 20;
+const MAX_STEP_TITLE_BYTES: usize = 96;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Pending,
+    InProgress,
+    Done,
+    Skipped,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepItem {
+    pub title: String,
+    pub status: StepStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepSummary {
+    pub done: usize,
+    pub total: usize,
+    pub current: Option<String>,
+}
+
+impl StepSummary {
+    pub fn from_steps(steps: &[StepItem]) -> Option<Self> {
+        if steps.is_empty() {
+            return None;
+        }
+        let done = steps
+            .iter()
+            .filter(|step| step.status == StepStatus::Done)
+            .count();
+        let current = steps
+            .iter()
+            .find(|step| step.status == StepStatus::InProgress)
+            .map(|step| step.title.clone());
+        Some(Self {
+            done,
+            total: steps.len(),
+            current,
+        })
+    }
+
+    pub fn count_label(&self) -> String {
+        if self.total == 1 {
+            format!("{}/1 step", self.done)
+        } else {
+            format!("{}/{} steps", self.done, self.total)
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolActivity {
@@ -24,6 +80,9 @@ pub enum ParsedEvent {
     Thinking {
         reasoning: Option<String>,
     },
+    WaitingForInput {
+        activity: String,
+    },
     ToolStarted {
         activity: ToolActivity,
     },
@@ -34,6 +93,18 @@ pub enum ParsedEvent {
     },
     TrackedToolFinished {
         call_id: String,
+    },
+    StepsUpdated {
+        steps: Vec<StepItem>,
+    },
+    StepCreated {
+        title: String,
+    },
+    StepStatusChanged {
+        task_id: String,
+        title: Option<String>,
+        status: Option<StepStatus>,
+        deleted: bool,
     },
     TerminalCandidate,
     Completed,
@@ -182,6 +253,11 @@ pub fn parse_line(line: &str) -> Option<ParsedEvent> {
         ("event_msg", "task_complete" | "task_completed" | "task_cancelled" | "task_failed") => {
             Some(ParsedEvent::Completed)
         }
+        ("event_msg", "plan_update") => payload
+            .get("plan")
+            .or_else(|| payload.get("steps"))
+            .and_then(parse_steps_array)
+            .map(|steps| ParsedEvent::StepsUpdated { steps }),
         ("response_item", "reasoning") => {
             let reasoning = payload
                 .get("summary")
@@ -193,9 +269,21 @@ pub fn parse_line(line: &str) -> Option<ParsedEvent> {
                 });
             Some(ParsedEvent::Thinking { reasoning })
         }
-        ("response_item", "function_call" | "custom_tool_call") => Some(ParsedEvent::ToolStarted {
-            activity: tool_activity(payload),
-        }),
+        ("response_item", "function_call" | "custom_tool_call") => {
+            let name = payload.get("name").and_then(Value::as_str).unwrap_or("");
+            if name.eq_ignore_ascii_case("update_plan")
+                && let Some(args) = tool_arguments(payload)
+                && let Some(steps) = args
+                    .get("plan")
+                    .or_else(|| args.get("steps"))
+                    .and_then(parse_steps_array)
+            {
+                return Some(ParsedEvent::StepsUpdated { steps });
+            }
+            Some(ParsedEvent::ToolStarted {
+                activity: tool_activity(payload),
+            })
+        }
         ("response_item", "function_call_output" | "custom_tool_call_output") => {
             Some(ParsedEvent::ToolFinished)
         }
@@ -256,11 +344,14 @@ fn parse_claude_line(line: &str) -> Vec<ParsedEvent> {
                 events.push(ParsedEvent::AgentDetected { agent });
             }
 
-            let tool = content.and_then(|items| {
-                items
-                    .iter()
-                    .find(|item| item.get("type").and_then(Value::as_str) == Some("tool_use"))
-            });
+            let tool_uses: Vec<&Value> = content
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|item| item.get("type").and_then(Value::as_str) == Some("tool_use"))
+                        .collect()
+                })
+                .unwrap_or_default();
             let thinking = content.and_then(|items| {
                 items
                     .iter()
@@ -269,7 +360,20 @@ fn parse_claude_line(line: &str) -> Vec<ParsedEvent> {
             });
             let reasoning = thinking.and_then(extract_reasoning_summary);
 
-            if let Some(tool) = tool {
+            let mut step_events = Vec::new();
+            let mut primary_tool: Option<&Value> = None;
+            for item in &tool_uses {
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                let input = item.get("input");
+                if let Some(step_event) = parse_claude_step_tool(name, input) {
+                    step_events.push(step_event);
+                } else if primary_tool.is_none() {
+                    primary_tool = Some(*item);
+                }
+            }
+            events.extend(step_events);
+
+            if let Some(tool) = primary_tool {
                 let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = tool.get("input").cloned();
                 if let Some(agent) = extract_claude_subagent(name, arguments.as_ref()) {
@@ -278,6 +382,8 @@ fn parse_claude_line(line: &str) -> Vec<ParsedEvent> {
                 events.push(ParsedEvent::ToolStarted {
                     activity: tool_activity_from_parts(name, arguments),
                 });
+            } else if !tool_uses.is_empty() {
+                // Step-only turn already emitted step events above.
             } else if content.is_some_and(|items| {
                 items
                     .iter()
@@ -379,6 +485,16 @@ fn parse_antigravity_line(line: &str) -> Vec<ParsedEvent> {
                 for tool in tool_calls {
                     let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
                     let arguments = tool_arguments(tool);
+
+                    if name.eq_ignore_ascii_case("update_steps")
+                        && let Some(steps) = arguments
+                            .as_ref()
+                            .and_then(|args| args.get("steps"))
+                            .and_then(parse_steps_array)
+                    {
+                        events.push(ParsedEvent::StepsUpdated { steps });
+                        continue;
+                    }
 
                     if let Some(metadata) = extract_antigravity_metadata(arguments.as_ref())
                         && !events.contains(&metadata)
@@ -656,11 +772,16 @@ pub(crate) fn classify_tool(name: &str, command: &str) -> &'static str {
     {
         return "Running coding agent";
     }
-    if name.contains("todo") || name.contains("plan") {
-        return "Planning changes";
-    }
-    if name.contains("request_user_input") || name.contains("ask") {
+    if name.contains("request_user_input")
+        || name.contains("ask")
+        || name == "exitplanmode"
+        || name == "exit_plan_mode"
+        || name == "question"
+    {
         return "Waiting for input";
+    }
+    if name.contains("todo") || name.contains("plan") || name.contains("update_steps") {
+        return "Planning changes";
     }
 
     if name.contains("exec")
@@ -1304,6 +1425,129 @@ fn extract_antigravity_agent_from_content(content: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn sanitize_step_title(raw: &str) -> Option<String> {
+    let single_line: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = single_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.len() <= MAX_STEP_TITLE_BYTES {
+        return Some(collapsed);
+    }
+    let mut end = MAX_STEP_TITLE_BYTES.saturating_sub(3);
+    while end > 0 && !collapsed.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(last_space) = collapsed[..end].rfind(' ')
+        && last_space >= 32
+    {
+        end = last_space;
+    }
+    Some(format!("{}...", collapsed[..end].trim_end()))
+}
+
+pub(crate) fn parse_step_status(raw: &str) -> StepStatus {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "in_progress" | "in-progress" | "inprogress" | "running" | "active" | "working" => {
+            StepStatus::InProgress
+        }
+        "done" | "completed" | "complete" | "finished" | "success" => StepStatus::Done,
+        "skipped" | "cancelled" | "canceled" => StepStatus::Skipped,
+        "failed" | "error" | "errored" => StepStatus::Failed,
+        _ => StepStatus::Pending,
+    }
+}
+
+pub(crate) fn parse_steps_array(value: &Value) -> Option<Vec<StepItem>> {
+    let owned_array: Option<Vec<Value>> = match value {
+        Value::Array(arr) => Some(arr.clone()),
+        Value::String(text) => serde_json::from_str::<Vec<Value>>(text).ok(),
+        _ => None,
+    };
+    let items = owned_array?;
+    let mut out = Vec::new();
+    for entry in items {
+        if out.len() >= MAX_CAPTURED_STEPS {
+            break;
+        }
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let raw_title = ["title", "text", "step", "content", "subject", "activeForm"]
+            .into_iter()
+            .find_map(|key| obj.get(key).and_then(clean_arg_str));
+        let Some(title) = raw_title.as_deref().and_then(sanitize_step_title) else {
+            continue;
+        };
+        let status = obj
+            .get("status")
+            .and_then(clean_arg_str)
+            .as_deref()
+            .map(parse_step_status)
+            .unwrap_or(StepStatus::Pending);
+        out.push(StepItem { title, status });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_claude_step_tool(name: &str, input: Option<&Value>) -> Option<ParsedEvent> {
+    let args = input?;
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "todowrite" | "todo_write" => args
+            .get("todos")
+            .or_else(|| args.get("steps"))
+            .and_then(parse_steps_array)
+            .map(|steps| ParsedEvent::StepsUpdated { steps }),
+        "taskcreate" | "task_create" => {
+            let title = ["subject", "title", "activeForm"]
+                .into_iter()
+                .find_map(|key| args.get(key).and_then(clean_arg_str))
+                .as_deref()
+                .and_then(sanitize_step_title)?;
+            Some(ParsedEvent::StepCreated { title })
+        }
+        "taskupdate" | "task_update" => {
+            let task_id = args
+                .get("taskId")
+                .or_else(|| args.get("task_id"))
+                .or_else(|| args.get("id"))
+                .and_then(|v| match v {
+                    Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })?;
+            let title = ["subject", "title", "activeForm"]
+                .into_iter()
+                .find_map(|key| args.get(key).and_then(clean_arg_str))
+                .as_deref()
+                .and_then(sanitize_step_title);
+            let raw_status = args.get("status").and_then(clean_arg_str);
+            let deleted = raw_status
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("deleted"));
+            let status = if deleted {
+                None
+            } else {
+                raw_status.as_deref().map(parse_step_status)
+            };
+            if title.is_none() && status.is_none() && !deleted {
+                return None;
+            }
+            Some(ParsedEvent::StepStatusChanged {
+                task_id,
+                title,
+                status,
+                deleted,
+            })
+        }
+        _ => None,
+    }
+}
+
 pub fn line_timestamp_ms(line: &str) -> Option<i64> {
     let value: Value = serde_json::from_str(line).ok()?;
     value
@@ -1901,5 +2145,219 @@ mod tests {
             })
         );
         assert_eq!(metadata_from_workspace_uris_json(""), None);
+    }
+
+    #[test]
+    fn parses_antigravity_update_steps_from_json_string_and_array() {
+        let string_steps = serde_json::json!({
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [
+                {
+                    "name": "update_steps",
+                    "args": {
+                        "steps": r#"[{"title":"Audit handlers","status":"done"},{"title":"Fix bugs","status":"in_progress"},{"title":"Verify online","status":"pending"}]"#
+                    }
+                },
+                {
+                    "name": "read_file",
+                    "args": {
+                        "Path": r"C:\Users\Alice\Documents\Discodex\src\events.rs"
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let events = parse_line_for(Provider::Antigravity, &string_steps);
+        assert!(events.contains(&ParsedEvent::StepsUpdated {
+            steps: vec![
+                StepItem {
+                    title: "Audit handlers".to_string(),
+                    status: StepStatus::Done,
+                },
+                StepItem {
+                    title: "Fix bugs".to_string(),
+                    status: StepStatus::InProgress,
+                },
+                StepItem {
+                    title: "Verify online".to_string(),
+                    status: StepStatus::Pending,
+                },
+            ],
+        }));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ParsedEvent::ToolStarted { activity } if activity.label == "Reading project files"
+        )));
+
+        // Step-only turn emits StepsUpdated without a spurious "Using development tools" tool call.
+        let array_steps = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{
+                "name": "update_steps",
+                "args": {
+                    "steps": [
+                        { "title": "All done\n\tclean", "status": "done" },
+                        { "title": "Skipped optional", "status": "skipped" }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        let events = parse_line_for(Provider::Antigravity, &array_steps);
+        assert_eq!(
+            events,
+            vec![ParsedEvent::StepsUpdated {
+                steps: vec![
+                    StepItem {
+                        title: "All done clean".to_string(),
+                        status: StepStatus::Done,
+                    },
+                    StepItem {
+                        title: "Skipped optional".to_string(),
+                        status: StepStatus::Skipped,
+                    },
+                ],
+            }]
+        );
+    }
+
+    #[test]
+    fn parses_codex_update_plan_and_plan_update_events() {
+        let fn_call = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "update_plan",
+                "arguments": r#"{"plan":[{"step":"Inspect parsers","status":"completed"},{"step":"Add step UI","status":"in_progress"},{"step":"Run cargo test","status":"pending"}]}"#
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_line(&fn_call),
+            Some(ParsedEvent::StepsUpdated {
+                steps: vec![
+                    StepItem {
+                        title: "Inspect parsers".to_string(),
+                        status: StepStatus::Done,
+                    },
+                    StepItem {
+                        title: "Add step UI".to_string(),
+                        status: StepStatus::InProgress,
+                    },
+                    StepItem {
+                        title: "Run cargo test".to_string(),
+                        status: StepStatus::Pending,
+                    },
+                ],
+            })
+        );
+
+        let event_msg = serde_json::json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "plan_update",
+                "plan": [
+                    { "step": "Ship release", "status": "completed" }
+                ]
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_line(&event_msg),
+            Some(ParsedEvent::StepsUpdated {
+                steps: vec![StepItem {
+                    title: "Ship release".to_string(),
+                    status: StepStatus::Done,
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn parses_claude_code_todowrite_and_task_tools() {
+        let todo_and_edit = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "TodoWrite",
+                        "input": {
+                            "todos": [
+                                { "id": "1", "content": "Read codebase", "status": "completed" },
+                                { "id": "2", "content": "Edit live view", "status": "in_progress" }
+                            ]
+                        }
+                    },
+                    {
+                        "type": "tool_use",
+                        "name": "Edit",
+                        "input": { "file_path": r"C:\work\Discodex\src\dashboard\live.rs" }
+                    }
+                ]
+            }
+        })
+        .to_string();
+        let events = parse_line_for(Provider::ClaudeCode, &todo_and_edit);
+        assert!(events.contains(&ParsedEvent::StepsUpdated {
+            steps: vec![
+                StepItem {
+                    title: "Read codebase".to_string(),
+                    status: StepStatus::Done,
+                },
+                StepItem {
+                    title: "Edit live view".to_string(),
+                    status: StepStatus::InProgress,
+                },
+            ],
+        }));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ParsedEvent::ToolStarted { activity }
+                if activity.label == "Editing files" && activity.file.as_deref() == Some("live.rs")
+        )));
+
+        let task_create = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "name": "TaskCreate",
+                    "input": { "subject": "Audit handlers", "activeForm": "Auditing handlers" }
+                }]
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::ClaudeCode, &task_create),
+            vec![ParsedEvent::StepCreated {
+                title: "Audit handlers".to_string(),
+            }]
+        );
+
+        let task_update = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "name": "TaskUpdate",
+                    "input": { "taskId": "1", "status": "completed" }
+                }]
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::ClaudeCode, &task_update),
+            vec![ParsedEvent::StepStatusChanged {
+                task_id: "1".to_string(),
+                title: None,
+                status: Some(StepStatus::Done),
+                deleted: false,
+            }]
+        );
     }
 }

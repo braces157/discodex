@@ -31,8 +31,27 @@ pub struct AppConfig {
     pub provider_priority: Vec<String>,
     pub privacy: PrivacySettings,
     pub notifications: NotificationSettings,
+    pub hud: HudSettings,
     pub budgets: BudgetSettings,
     pub subscriptions: Vec<SubscriptionPlan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HudSettings {
+    pub enabled: bool,
+    pub hover_delay_ms: u64,
+    pub auto_peek: bool,
+}
+
+impl Default for HudSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hover_delay_ms: 480,
+            auto_peek: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -96,6 +115,7 @@ impl Default for AppConfig {
             provider_priority: Vec::new(),
             privacy: PrivacySettings::default(),
             notifications: NotificationSettings::default(),
+            hud: HudSettings::default(),
             budgets: BudgetSettings::default(),
             subscriptions: Vec::new(),
         }
@@ -134,7 +154,7 @@ impl AppConfig {
         let updates: toml::Table = toml::from_str(text)?;
         let mut merged = toml::Table::try_from(self)?;
         for (key, value) in updates {
-            if matches!(key.as_str(), "privacy" | "notifications")
+            if matches!(key.as_str(), "privacy" | "notifications" | "hud")
                 && let Some(updates) = value.as_table()
                 && let Some(existing) = merged.get_mut(&key).and_then(toml::Value::as_table_mut)
             {
@@ -399,6 +419,22 @@ mod tests {
         assert!(!config.privacy.share_reasoning);
         assert!(config.privacy.show_project_names);
         assert!(config.privacy.show_file_names);
+        assert!(config.hud.enabled);
+        assert_eq!(config.hud.hover_delay_ms, 480);
+        assert!(config.hud.auto_peek);
+    }
+
+    #[test]
+    fn hud_settings_round_trip_and_partial_reload_preserves_values() {
+        let config: AppConfig = toml::from_str("[hud]\nhover_delay_ms = 600").unwrap();
+        assert!(config.hud.enabled);
+        assert_eq!(config.hud.hover_delay_ms, 600);
+        assert!(config.hud.auto_peek);
+
+        let updated = config.with_updates("[hud]\nauto_peek = false").unwrap();
+        assert!(updated.hud.enabled);
+        assert_eq!(updated.hud.hover_delay_ms, 600);
+        assert!(!updated.hud.auto_peek);
     }
 
     #[test]

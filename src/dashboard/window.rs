@@ -10,8 +10,9 @@ use windows::{
         Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, POINT, RECT},
         Graphics::{
             Dwm::{
-                DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
-                DWMWCP_ROUND, DwmSetWindowAttribute,
+                DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+                DwmSetWindowAttribute,
             },
             Gdi::{
                 GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
@@ -21,9 +22,12 @@ use windows::{
         System::Threading::CreateMutexW,
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
             WindowsAndMessaging::{
-                FindWindowW, GetCursorPos, GetWindowRect, HWND_TOPMOST, SW_RESTORE, SWP_SHOWWINDOW,
-                SetForegroundWindow, SetWindowPos, ShowWindow,
+                FindWindowW, GWL_EXSTYLE, GetCursorPos, GetWindowLongW, GetWindowRect,
+                HWND_TOPMOST, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
+                WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
             },
         },
     },
@@ -48,6 +52,207 @@ pub fn show_workbench() -> io::Result<()> {
         .creation_flags(0x08000000)
         .spawn()?;
     Ok(())
+}
+
+pub fn is_hud_open() -> bool {
+    // SAFETY: Static null-terminated UTF-16 title passed to Win32 `FindWindowW`.
+    unsafe { FindWindowW(None, w!("Discodex HUD")).is_ok() }
+}
+
+pub fn show_hud(peek: bool) -> io::Result<()> {
+    if is_hud_open() {
+        return Ok(());
+    }
+    let mut cmd = ProcessCommand::new(std::env::current_exe()?);
+    cmd.arg("--hud");
+    if peek {
+        cmd.arg("--peek");
+    }
+    cmd.creation_flags(0x08000000).spawn()?;
+    Ok(())
+}
+
+pub fn acquire_hud_mutex() -> windows::core::Result<Option<UsageMutex>> {
+    // SAFETY: `CreateMutexW` takes a static null-terminated UTF-16 name and returns an owned handle.
+    unsafe {
+        let handle = CreateMutexW(None, false, w!("Local\\Discodex.Hud"))?;
+        let guard = UsageMutex(handle);
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return Ok(None);
+        }
+        Ok(Some(guard))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HudMonitor {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub scale: f32,
+}
+
+impl HudMonitor {
+    /// Captures monitor bounds and DPI scale for the monitor currently under the cursor.
+    pub fn for_cursor() -> Self {
+        unsafe {
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return Self {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    scale: 1.0,
+                };
+            }
+            let (mut dx, mut dy) = (96, 96);
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            let scale = dx.max(96) as f32 / 96.0;
+            let rc = info.rcMonitor;
+            Self {
+                left: rc.left,
+                top: rc.top,
+                right: rc.right,
+                scale,
+            }
+        }
+    }
+
+    pub fn top_center_rect(
+        &self,
+        logical_w: f32,
+        logical_h: f32,
+        top_offset_y: f32,
+    ) -> (i32, i32, i32, i32) {
+        let w = (logical_w * self.scale).round().max(1.0) as i32;
+        let h = (logical_h * self.scale).round().max(1.0) as i32;
+        let x = self.left + ((self.right - self.left) - w) / 2;
+        let y = self.top + (top_offset_y * self.scale).round() as i32;
+        (x, y, w, h)
+    }
+}
+
+/// Applies non-activating, topmost, tool-window styles and borderless transparent DWM attributes
+/// to the `Discodex HUD` window so hovering or auto-peeking never steals focus or taskbar slots.
+pub fn configure_hud_window(
+    monitor: &HudMonitor,
+    logical_w: f32,
+    logical_h: f32,
+    top_offset_y: f32,
+) {
+    unsafe {
+        let Ok(hwnd) = FindWindowW(None, w!("Discodex HUD")) else {
+            return;
+        };
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let desired = (ex_style | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0)
+            & !WS_EX_APPWINDOW.0;
+        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, desired as i32);
+
+        let no_round: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
+        let no_border: u32 = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&no_round as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&no_border as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        let (x, y, w, h) = monitor.top_center_rect(logical_w, logical_h, top_offset_y);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// Repositions and resizes the HUD window without activating or stealing keyboard focus.
+pub fn position_hud_window(
+    monitor: &HudMonitor,
+    logical_w: f32,
+    logical_h: f32,
+    top_offset_y: f32,
+) {
+    unsafe {
+        let Ok(hwnd) = FindWindowW(None, w!("Discodex HUD")) else {
+            return;
+        };
+        let (x, y, w, h) = monitor.top_center_rect(logical_w, logical_h, top_offset_y);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+/// Ensures the HUD remains topmost without stealing focus.
+#[allow(dead_code)]
+pub fn keep_hud_topmost() {
+    unsafe {
+        let Ok(hwnd) = FindWindowW(None, w!("Discodex HUD")) else {
+            return;
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+}
+
+/// Returns true if the cursor is inside the HUD window rect (with generous bottom/side cushion)
+/// or resting inside the top-center bezel strip above it.
+pub fn is_cursor_near_hud(monitor: &HudMonitor, pad_logical: f32) -> bool {
+    unsafe {
+        let Ok(hwnd) = FindWindowW(None, w!("Discodex HUD")) else {
+            return false;
+        };
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_err() {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return false;
+        }
+        let pad = (pad_logical * monitor.scale).round() as i32;
+        cursor.x >= rect.left - pad
+            && cursor.x <= rect.right + pad
+            && cursor.y >= monitor.top
+            && cursor.y <= rect.bottom + pad
+    }
+}
+
+/// Returns true if the left mouse button is currently pressed (used to dismiss an expanded
+/// non-activating HUD when the user clicks outside it).
+pub fn is_primary_mouse_down() -> bool {
+    unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
 }
 
 fn show_with_args(args: &[&str]) -> io::Result<()> {

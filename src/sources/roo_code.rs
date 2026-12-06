@@ -156,7 +156,9 @@ fn parse_message(
                     language: None,
                 },
             }),
-            Some("followup") => events.push(ParsedEvent::Thinking { reasoning: None }),
+            Some("followup") => events.push(ParsedEvent::WaitingForInput {
+                activity: "Waiting for input".to_string(),
+            }),
             Some("completion_result") => events.push(ParsedEvent::Completed),
             _ => {}
         },

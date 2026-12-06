@@ -10,6 +10,7 @@ mod diagnostics;
 mod discord;
 mod events;
 mod foreground;
+mod hud_sensor;
 mod ingestion;
 mod instance;
 mod live_agents;
@@ -44,6 +45,7 @@ enum WorkerEvent {
     Paths(Vec<PathBuf>),
     ToggleEnabled,
     ToggleDualPresence,
+    ToggleTopHud,
     ToggleForegroundDetection,
     ToggleStartup,
     ToggleReasoning,
@@ -119,6 +121,7 @@ enum CliAction {
     Run { replace: bool },
     Quit,
     Usage,
+    Hud { peek: bool },
     Stats(cli_stats::StatsCliOptions),
     Diagnostics,
 }
@@ -165,17 +168,23 @@ where
 
     let mut replace = false;
     let mut quit = false;
+    let mut hud = false;
+    let mut peek = false;
     for arg in &items {
         match arg.as_str() {
             "--usage" | "--presence" | "--projects" | "--sessions" | "--live" | "--budgets"
             | "--workbench" => return CliAction::Usage,
+            "--hud" => hud = true,
+            "--peek" => peek = true,
             "--diagnostics" => return CliAction::Diagnostics,
             "--quit" | "--stop" => quit = true,
             "--replace" | "--restart" => replace = true,
             _ => {}
         }
     }
-    if quit {
+    if hud {
+        CliAction::Hud { peek }
+    } else if quit {
         CliAction::Quit
     } else {
         CliAction::Run { replace }
@@ -213,6 +222,10 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     match action {
         CliAction::Usage => {
             dashboard::run_standalone()?;
+            return Ok(std::process::ExitCode::SUCCESS);
+        }
+        CliAction::Hud { peek } => {
+            dashboard::run_hud(peek)?;
             return Ok(std::process::ExitCode::SUCCESS);
         }
         CliAction::Stats(opts) => {
@@ -317,6 +330,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         enabled: config.enabled,
         foreground_detection: config.foreground_detection,
         dual_presence: config.dual_presence,
+        hud_enabled: config.hud.enabled,
         start_with_windows: config.start_with_windows,
         privacy: config.privacy.clone(),
         text: "Starting...".to_string(),
@@ -462,6 +476,7 @@ fn worker_loop(
         }
     }
     let mut last_desired: Vec<PresenceSnapshot> = Vec::new();
+    let hud_sensor = hud_sensor::HudSensor::start(&config.hud);
 
     loop {
         let now = now_ms();
@@ -534,18 +549,26 @@ fn worker_loop(
                 Err(error) => log_line(&format!("Could not save live-agents.json: {error}")),
             }
         }
+        let newly_waiting = live_tracker.take_newly_waiting();
+        let should_auto_peek = !newly_completed.is_empty() || !newly_waiting.is_empty();
         if config.notifications.notify_on_complete {
             for done in newly_completed {
                 let dur = live_agents::format_duration_short(done.duration_ms);
+                let step_suffix = events::StepSummary::from_steps(&done.steps)
+                    .map(|summary| format!(" · {}", summary.count_label()))
+                    .unwrap_or_default();
                 let title = format!("{} finished", done.provider_name);
                 let body = match &done.agent {
                     Some(agent) if !agent.is_empty() => {
-                        format!("{} ({agent}) · {dur}", done.project)
+                        format!("{} ({agent}) · {dur}{step_suffix}", done.project)
                     }
-                    _ => format!("{} · {dur}", done.project),
+                    _ => format!("{} · {dur}{step_suffix}", done.project),
                 };
                 tray::post_notification(title, body);
             }
+        }
+        if should_auto_peek {
+            hud_sensor.trigger_auto_peek();
         }
 
         let has_presence = !desired.is_empty();
@@ -625,6 +648,7 @@ fn worker_loop(
                         publisher = DiscordPublisher::new(effective_application_ids.clone());
                     }
                     sync_start_with_windows(config.start_with_windows);
+                    hud_sensor.update(&config.hud);
                 }
             }
             WorkerEvent::ToggleEnabled => {
@@ -640,6 +664,13 @@ fn worker_loop(
                         effective_application_ids = updated_ids;
                         publisher = DiscordPublisher::new(effective_application_ids.clone());
                     }
+                }
+            }
+            WorkerEvent::ToggleTopHud => {
+                config.hud.enabled = !config.hud.enabled;
+                hud_sensor.update(&config.hud);
+                if let Err(error) = config.save(&config_path) {
+                    log_line(&format!("Could not save HUD setting: {error}"));
                 }
             }
             WorkerEvent::ToggleForegroundDetection => {
@@ -729,6 +760,7 @@ fn build_test_presences(
         started_at_ms,
         agent: Some("DeepCoder".to_string()),
         reasoning: Some("Evaluating test presence".to_string()),
+        step_summary: None,
     }];
     if max_slots >= 2 {
         let second = priority
@@ -751,6 +783,7 @@ fn build_test_presences(
             started_at_ms,
             agent: None,
             reasoning: None,
+            step_summary: None,
         });
     }
     snapshots
@@ -828,6 +861,7 @@ fn update_status(
         status.enabled = config.enabled;
         status.foreground_detection = config.foreground_detection;
         status.dual_presence = config.dual_presence;
+        status.hud_enabled = config.hud.enabled;
         status.start_with_windows = config.start_with_windows;
         status.privacy = config.privacy.clone();
         status.text = text;

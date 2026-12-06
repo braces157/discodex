@@ -1,6 +1,6 @@
 use discord_rich_presence::{DiscordIpc, DiscordIpcClient, activity};
 
-use crate::{config::PrivacySettings, provider::Provider, state::Phase};
+use crate::{config::PrivacySettings, events::StepSummary, provider::Provider, state::Phase};
 
 const DISCODEX_LOGO_URL: &str =
     "https://raw.githubusercontent.com/braces157/discodex/main/assets/brand/discodex-512.png";
@@ -17,6 +17,7 @@ pub struct PresenceSnapshot {
     pub started_at_ms: i64,
     pub agent: Option<String>,
     pub reasoning: Option<String>,
+    pub step_summary: Option<StepSummary>,
 }
 
 impl PresenceSnapshot {
@@ -30,6 +31,9 @@ impl PresenceSnapshot {
         }
         if !privacy.share_reasoning || !privacy.show_project_names || !privacy.show_file_names {
             snapshot.reasoning = None;
+            if let Some(steps) = snapshot.step_summary.as_mut() {
+                steps.current = None;
+            }
             if snapshot.activity.starts_with("Reasoning:") {
                 snapshot.activity = "Thinking through changes".to_string();
             }
@@ -281,23 +285,48 @@ pub(crate) fn build_activity_with_type(
     };
     truncate_in_place(&mut details, 128);
 
+    let step_badge = snapshot.step_summary.as_ref().map(StepSummary::count_label);
+    let step_current = snapshot
+        .step_summary
+        .as_ref()
+        .and_then(|s| s.current.as_deref())
+        .filter(|s| !s.trim().is_empty());
+
     let mut state = if snapshot.phase == Phase::Thinking {
-        let reasoning_label = match &snapshot.reasoning {
-            Some(r) if !r.trim().is_empty() => r.clone(),
-            _ => snapshot.activity.clone(),
+        let label = step_current
+            .or_else(|| {
+                snapshot
+                    .reasoning
+                    .as_deref()
+                    .filter(|r| !r.trim().is_empty())
+            })
+            .unwrap_or(snapshot.activity.as_str());
+        let body = match snapshot.current_file.as_deref() {
+            Some(file) => format!("{file} • {label}"),
+            None => label.to_string(),
         };
-        match snapshot.current_file.as_deref() {
-            Some(file) => format!("{file} • {reasoning_label}"),
-            None => reasoning_label,
+        match step_badge {
+            Some(badge) => format!("{badge} • {body}"),
+            None => body,
         }
     } else {
         let tool_state = match snapshot.current_file.as_deref() {
             Some(file) => format!("{file} • {}", snapshot.activity),
             None => snapshot.activity.clone(),
         };
-        match &snapshot.reasoning {
-            Some(r) if !r.trim().is_empty() => format!("{tool_state} • {r}"),
-            _ => tool_state,
+        let extra = step_current.or_else(|| {
+            snapshot
+                .reasoning
+                .as_deref()
+                .filter(|r| !r.trim().is_empty())
+        });
+        let body = match extra {
+            Some(text) => format!("{tool_state} • {text}"),
+            None => tool_state,
+        };
+        match step_badge {
+            Some(badge) => format!("{badge} • {body}"),
+            None => body,
         }
     };
     truncate_in_place(&mut state, 128);
@@ -367,7 +396,7 @@ mod tests {
         );
         snapshot.project = "SECRET_PROJECT".to_string();
         snapshot.current_file = Some("SECRET_FILE.rs".to_string());
-        for phase in [Phase::Thinking, Phase::RunningTools] {
+        for phase in [Phase::Thinking, Phase::RunningTools, Phase::WaitingForInput] {
             snapshot.phase = phase;
             for share_reasoning in [false, true] {
                 for show_project_names in [false, true] {
@@ -407,6 +436,7 @@ mod tests {
             started_at_ms: 1234,
             agent: Some("DeepCoder".to_string()),
             reasoning: None,
+            step_summary: None,
         };
         assert_eq!(snapshot.project, "Discodex");
         assert_eq!(snapshot.activity, "Editing files");
@@ -427,6 +457,7 @@ mod tests {
             started_at_ms: 1_789_187_508_000,
             agent: None,
             reasoning: None,
+            step_summary: None,
         };
         let value =
             serde_json::to_value(build_activity(&snapshot, &PrivacySettings::default())).unwrap();
@@ -454,6 +485,7 @@ mod tests {
             started_at_ms: 1_789_187_508_000,
             agent: None,
             reasoning: None,
+            step_summary: None,
         };
         let value =
             serde_json::to_value(build_activity(&snapshot, &PrivacySettings::default())).unwrap();
@@ -480,6 +512,7 @@ mod tests {
                 started_at_ms: 1_789_187_508_000,
                 agent: None,
                 reasoning: None,
+                step_summary: None,
             };
             let value =
                 serde_json::to_value(build_activity(&snapshot, &PrivacySettings::default()))
@@ -522,6 +555,7 @@ mod tests {
             started_at_ms: 1_789_187_508_000,
             agent: Some("DeepCoder".to_string()),
             reasoning: Some("Evaluating Request and Identity".to_string()),
+            step_summary: None,
         };
         let value = serde_json::to_value(build_activity(
             &snapshot,
@@ -554,6 +588,7 @@ mod tests {
             started_at_ms: 1_789_187_508_000,
             agent: Some("DeepCoder".to_string()),
             reasoning: Some("Evaluating Request and Identity".to_string()),
+            step_summary: None,
         };
         let tool_value = serde_json::to_value(build_activity(
             &tool_snapshot,
@@ -620,6 +655,7 @@ mod tests {
             started_at_ms: 1_789_187_508_000,
             agent: None,
             reasoning: None,
+            step_summary: None,
         };
         let primary = serde_json::to_value(build_activity_with_type(
             &snapshot,
@@ -637,5 +673,74 @@ mod tests {
         .unwrap();
         assert_eq!(secondary["type"], 3);
         assert_eq!(secondary["name"], "Claude Code");
+    }
+
+    #[test]
+    fn discord_presence_shows_step_counts_always_and_gates_step_titles_behind_privacy() {
+        let mut snapshot = PresenceSnapshot {
+            provider: Provider::T3Code,
+            project: "Discodex".to_string(),
+            project_stack: Some("Rust".to_string()),
+            current_file: Some("t3_code.rs".to_string()),
+            current_language: Some("Rust".to_string()),
+            activity: "Editing files".to_string(),
+            phase: Phase::RunningTools,
+            started_at_ms: 1_789_187_508_000,
+            agent: Some("gemini-4-neon (high)".to_string()),
+            reasoning: None,
+            step_summary: Some(StepSummary {
+                done: 2,
+                total: 4,
+                current: Some("Fix Witch Supply and Trading House".to_string()),
+            }),
+        };
+
+        // Default privacy: share_reasoning=false -> keeps count, hides title.
+        let default_payload =
+            serde_json::to_value(build_activity(&snapshot, &PrivacySettings::default())).unwrap();
+        assert_eq!(
+            default_payload["state"],
+            "2/4 steps • t3_code.rs • Editing files"
+        );
+        assert!(!default_payload.to_string().contains("Witch Supply"));
+
+        // Opt-in share_reasoning=true -> shows count + active step title.
+        let open = PrivacySettings {
+            share_reasoning: true,
+            show_project_names: true,
+            show_file_names: true,
+        };
+        let open_tools = serde_json::to_value(build_activity(&snapshot, &open)).unwrap();
+        assert_eq!(
+            open_tools["state"],
+            "2/4 steps • t3_code.rs • Editing files • Fix Witch Supply and Trading House"
+        );
+
+        snapshot.phase = Phase::Thinking;
+        snapshot.current_file = None;
+        let open_thinking = serde_json::to_value(build_activity(&snapshot, &open)).unwrap();
+        assert_eq!(
+            open_thinking["state"],
+            "2/4 steps • Fix Witch Supply and Trading House"
+        );
+
+        // Hiding project or file names also suppresses step titles even when share_reasoning=true.
+        for privacy in [
+            PrivacySettings {
+                share_reasoning: true,
+                show_project_names: false,
+                show_file_names: true,
+            },
+            PrivacySettings {
+                share_reasoning: true,
+                show_project_names: true,
+                show_file_names: false,
+            },
+        ] {
+            let payload = serde_json::to_value(build_activity(&snapshot, &privacy)).unwrap();
+            let text = payload["state"].as_str().unwrap();
+            assert!(text.starts_with("2/4 steps • "), "got {text}");
+            assert!(!text.contains("Witch Supply"), "leaked title: {text}");
+        }
     }
 }

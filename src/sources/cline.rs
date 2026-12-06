@@ -479,9 +479,10 @@ fn parse_legacy_message(
                 .and_then(timestamp_ms)
                 .unwrap_or_else(current_time_ms),
         }),
-        ("say", "reasoning") | ("say", "text") | ("ask", "followup") => {
-            Some(ParsedEvent::Thinking { reasoning: None })
-        }
+        ("say", "reasoning") | ("say", "text") => Some(ParsedEvent::Thinking { reasoning: None }),
+        ("ask", "followup") => Some(ParsedEvent::WaitingForInput {
+            activity: "Waiting for input".to_string(),
+        }),
         ("say", "tool") | ("ask", "tool") => Some(ParsedEvent::ToolStarted {
             activity: legacy_tool_activity(text),
         }),

@@ -70,6 +70,7 @@ const ID_RESTART: usize = 1013;
 const ID_DUAL_PRESENCE: usize = 1014;
 const ID_PRESENCE_PRIORITY: usize = 1015;
 const ID_WORKBENCH: usize = 1016;
+const ID_TOP_HUD: usize = 1017;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayExitAction {
@@ -82,6 +83,7 @@ pub struct TrayStatus {
     pub enabled: bool,
     pub foreground_detection: bool,
     pub dual_presence: bool,
+    pub hud_enabled: bool,
     pub start_with_windows: bool,
     pub text: String,
     pub privacy: PrivacySettings,
@@ -545,6 +547,9 @@ unsafe extern "system" fn window_proc(
                     ID_DUAL_PRESENCE => {
                         let _ = globals.tx.send(WorkerEvent::ToggleDualPresence);
                     }
+                    ID_TOP_HUD => {
+                        let _ = globals.tx.send(WorkerEvent::ToggleTopHud);
+                    }
                     ID_TOGGLE_ENABLED => {
                         let _ = globals.tx.send(WorkerEvent::ToggleEnabled);
                     }
@@ -640,6 +645,7 @@ unsafe fn show_menu(hwnd: HWND) {
             enabled: false,
             foreground_detection: false,
             dual_presence: false,
+            hud_enabled: false,
             start_with_windows: false,
             text: "Unavailable".to_string(),
             privacy: PrivacySettings::default(),
@@ -677,6 +683,7 @@ unsafe fn show_menu(hwnd: HWND) {
             false,
         );
         append_item(menu, ID_TEST, "Test Presence", false, false);
+        append_item(menu, ID_TOP_HUD, "Top-Edge HUD", status.hud_enabled, false);
         append_item(
             menu,
             ID_DUAL_PRESENCE,

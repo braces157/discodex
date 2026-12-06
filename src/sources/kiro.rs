@@ -190,7 +190,10 @@ fn parse_ide_payload(payload: &Map<String, Value>, root: &Value) -> Vec<ParsedEv
             vec![ParsedEvent::TaskStarted { started_at_ms }]
         }
         "turn_end" => vec![ParsedEvent::Completed],
-        "assistant" => vec![ParsedEvent::Thinking { reasoning: None }],
+        "assistant" | "interaction_resolved" => vec![ParsedEvent::Thinking { reasoning: None }],
+        "pending_interaction" => vec![ParsedEvent::WaitingForInput {
+            activity: "Needs approval".to_string(),
+        }],
         "tool_call" => parse_ide_tool_call(payload),
         "tool_result" => match payload.get("toolCallId").and_then(Value::as_str) {
             Some(call_id) => vec![ParsedEvent::TrackedToolFinished {
@@ -209,6 +212,11 @@ fn parse_ide_payload(payload: &Map<String, Value>, root: &Value) -> Vec<ParsedEv
 /// are published, otherwise every tool would be announced twice.
 fn parse_ide_tool_call(payload: &Map<String, Value>) -> Vec<ParsedEvent> {
     let failed = match payload.get("status").and_then(Value::as_str) {
+        Some("awaiting_approval") => {
+            return vec![ParsedEvent::WaitingForInput {
+                activity: "Needs approval".to_string(),
+            }];
+        }
         Some("completed") => false,
         Some("failed") => true,
         _ => return Vec::new(),
@@ -485,6 +493,20 @@ mod tests {
                 call_id: "fs_write_call".to_string(),
             }]
         );
+
+        let approval = r#"{"id":"approval-1","timestamp":"2026-10-08T20:32:45.000Z","payload":{"type":"tool_call","toolCallId":"call-2","toolName":"execute_bash","args":{"command":"rm -rf tmp"},"status":"awaiting_approval"}}"#;
+        assert_eq!(
+            parse_line(approval),
+            vec![ParsedEvent::WaitingForInput {
+                activity: "Needs approval".to_string(),
+            }]
+        );
+
+        let resolved = r#"{"id":"resolved-1","timestamp":"2026-10-08T20:32:46.000Z","payload":{"type":"interaction_resolved"}}"#;
+        assert_eq!(
+            parse_line(resolved),
+            vec![ParsedEvent::Thinking { reasoning: None }]
+        );
     }
 
     #[test]
@@ -495,6 +517,9 @@ mod tests {
             r#"{"timestamp":"2026-10-08T20:32:42.000Z","payload":{"type":"assistant","operationType":"Reasoning","content":"PRIVATE_THOUGHT","reasoningSignature":"PRIVATE_SIGNATURE","reasoningModelId":"qdev::auto"}}"#,
             r#"{"timestamp":"2026-10-08T20:32:46.927Z","payload":{"type":"tool_call","toolCallId":"call_1","toolName":"fs_write","args":{"path":"C:\\Users\\PC\\Documents\\SecretProject\\src\\main.rs","text":"PRIVATE_SOURCE"},"status":"completed"}}"#,
             r#"{"timestamp":"2026-10-08T20:32:48.100Z","payload":{"type":"tool_result","toolCallId":"call_1","content":"PRIVATE_TOOL_RESULT","success":true}}"#,
+            r#"{"payload":{"type":"pending_interaction","content":"PRIVATE_PROMPT"}}"#,
+            r#"{"payload":{"type":"interaction_resolved","content":"PRIVATE_ANSWER"}}"#,
+            r#"{"payload":{"type":"tool_call","toolName":"execute_bash","args":{"command":"echo PRIVATE_SOURCE"},"status":"awaiting_approval"}}"#,
             r#"{"version":"v1","kind":"AssistantMessage","data":{"message_id":"m1","content":[{"kind":"text","data":"PRIVATE_CLI_ANSWER"}],"meta":{"timestamp":1785600018.11}}}"#,
             r#"{"version":"v1","kind":"ToolResults","data":{"message_id":"m2","content":[{"kind":"toolResult","data":{"toolUseId":"t1","content":[{"kind":"json","data":{"stdout":"PRIVATE_STDOUT"}}],"status":"success"}}]}}"#,
         ];
@@ -532,14 +557,11 @@ mod tests {
             "{}",
             r#"{"payload":{"type":"unknown_kind"}}"#,
             r#"{"payload":{"type":"session_start","content":"PRIVATE_SYSTEM_PROMPT"}}"#,
-            r#"{"payload":{"type":"pending_interaction","content":"PRIVATE_APPROVAL"}}"#,
-            r#"{"payload":{"type":"interaction_resolved","content":"PRIVATE_APPROVAL"}}"#,
             r#"{"payload":{"type":"session_metadata","contextUsage":{"PRIVATE":1}}}"#,
             r#"{"payload":{"type":"usage_summary","elapsedTime":39305,"status":"PRIVATE"}}"#,
             r#"{"payload":{"type":"session_event","category":"session_pause"}}"#,
             r#"{"kind":"UnknownKind","data":{"content":"PRIVATE"}}"#,
             r#"{"role":"system","content":"PRIVATE"}"#,
-            r#"{"payload":{"type":"tool_call","toolName":"execute_bash","args":{"command":"echo PRIVATE"},"status":"awaiting_approval"}}"#,
             r#"{"payload":{"type":"tool_call","toolName":"execute_bash","args":{"command":"echo PRIVATE"},"status":"executing"}}"#,
             r#"{"payload":{"type":"tool_call","toolName":"execute_bash","args":{"command":"echo PRIVATE"},"status":"denied"}}"#,
             r#"{"payload":{"type":"tool_call","args":{"path":"C:\\Users\\PC\\Documents\\SecretProject\\src\\main.rs"},"status":"completed"}}"#,

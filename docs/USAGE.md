@@ -6,13 +6,15 @@ Click the Discodex tray icon to open the GPUI usage cockpit in Compact or Wide v
 cargo run --release -- --usage
 cargo run --release -- --usage --wide
 cargo run --release -- --workbench
+cargo run --release -- --hud
 ```
 
 The popup closes with Escape, its close button, or a click outside it. Pin (`p`) keeps it open while you use other windows, `w` toggles Compact and Wide layout, `c` switches between Stacked Bar and Area charts, `1`–`4` switch periods, and `r` refreshes. Use the top navigation bar (or `--live` / `--projects` / `--sessions` / `--budgets` / `--presence`) to switch between **Live**, **Overview**, **Projects**, **Sessions**, **Budgets**, and **Presence**. Click the Workbench icon in the header (or run `--workbench` / tray **Open Workbench**) to open a movable, resizable, minimizable desktop window that stays open alongside your editor. Closing either window leaves Discord presence running.
 
 ## Live Agents, Budgets &amp; Headless CLI
 
-- **Live Agents (`--live`):** Shows active rich-session agents observed by the running tray worker (`%APPDATA%\Discodex\live-agents.json`, metadata-only with opaque IDs) alongside a ring buffer of recently completed runs. When `notifications.notify_on_complete = true` in `config.toml`, Discodex posts a native Windows tray balloon notification whenever a run lasting at least `notifications.min_duration_secs` finishes.
+- **Top-Edge Dynamic Island HUD (`--hud` / `--hud --peek`):** When enabled (`hud.enabled = true`, toggleable from the tray menu **Top-Edge HUD**), dwelling on the top-center monitor bezel (`hud.hover_delay_ms`, default `480ms`) glides down a non-activating pure-black island showing active agents (`Needs input`, `Running`, `Planning`, `Done`) and collapsible step checklists when reported by the harness. Automatically suppressed during fullscreen apps and mouse drags, with optional `auto_peek` on completion or approval waits.
+- **Live Agents (`--live`):** Shows active rich-session agents observed by the running tray worker (`%APPDATA%\Discodex\live-agents.json`, metadata-only with opaque IDs) alongside step progress and a ring buffer of recently completed runs. When `notifications.notify_on_complete = true` in `config.toml`, Discodex posts a native Windows tray balloon notification whenever a run lasting at least `notifications.min_duration_secs` finishes.
 - **Budgets &amp; Plan ROI (`--budgets`):** Set local Daily, Weekly, and Monthly soft spend caps, view a 30-day burn-rate projection based on recent 7-day spend, and add flat-rate subscriptions (`[[subscriptions]]` in `config.toml`) to compare monthly plan cost against 30-day Standard API base-rate value.
 - **Headless CLI (`--stats`, `--json`):** Query local cached or scanned usage and live agents directly from PowerShell or scripts without launching the GUI:
 

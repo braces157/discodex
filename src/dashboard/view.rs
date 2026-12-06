@@ -352,6 +352,7 @@ impl Dashboard {
                                     .notifications
                                     .min_duration_secs,
                                 now_ms: live_now,
+                                expanded_completed: &self.expanded_completed_steps,
                             },
                             cx,
                         )),
