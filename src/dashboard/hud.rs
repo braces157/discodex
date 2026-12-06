@@ -2225,8 +2225,10 @@ mod tests {
         assert!(data_len > 10_000);
         // Ensure audible non-zero samples without clipping.
         let peak = wav[44..]
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c).unsigned_abs())
             .max()
             .unwrap_or(0);
         assert!(peak > 1_000 && peak < 25_000);
