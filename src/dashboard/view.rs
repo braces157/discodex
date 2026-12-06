@@ -318,6 +318,11 @@ impl Dashboard {
                 .rates_message
                 .clone()
                 .map(|msg| render_rates_banner(msg).into_any_element());
+            let config_error_banner = self
+                .presence
+                .error
+                .clone()
+                .map(|err| render_config_error_banner(err).into_any_element());
             let body = div()
                 .id("live-scroll")
                 .flex_1()
@@ -330,6 +335,7 @@ impl Dashboard {
                         .flex()
                         .flex_col()
                         .gap(px(10.))
+                        .children(config_error_banner)
                         .children(rates_banner)
                         .child(render_live_view(
                             LiveViewParams {
@@ -373,6 +379,39 @@ impl Dashboard {
                 .rates_message
                 .clone()
                 .map(|msg| render_rates_banner(msg).into_any_element());
+            let config_error_banner = self
+                .presence
+                .error
+                .clone()
+                .map(|err| render_config_error_banner(err).into_any_element());
+            let scan_error_banner = self
+                .error
+                .clone()
+                .map(|err| render_error_banner(err, cx).into_any_element());
+            let content = if self.bundle.is_some() {
+                render_budgets_view(
+                    BudgetsViewParams {
+                        bundle: self.bundle.as_ref(),
+                        budgets: &self.presence.config.budgets,
+                        subscriptions: &self.presence.config.subscriptions,
+                        assets: &self.assets,
+                    },
+                    cx,
+                )
+                .into_any_element()
+            } else if self.error.is_some() {
+                render_budgets_placeholder(
+                    "Usage scan failed",
+                    "Budget gauges and subscription ROI require local usage data. Retry the scan above.",
+                )
+                .into_any_element()
+            } else {
+                render_budgets_placeholder(
+                    "Scanning local usage...",
+                    "Loading recent spend and 30-day API equivalents for your budget gauges.",
+                )
+                .into_any_element()
+            };
             let body = div()
                 .id("budgets-scroll")
                 .flex_1()
@@ -385,16 +424,10 @@ impl Dashboard {
                         .flex()
                         .flex_col()
                         .gap(px(10.))
+                        .children(scan_error_banner)
+                        .children(config_error_banner)
                         .children(rates_banner)
-                        .child(render_budgets_view(
-                            BudgetsViewParams {
-                                bundle: self.bundle.as_ref(),
-                                budgets: &self.presence.config.budgets,
-                                subscriptions: &self.presence.config.subscriptions,
-                                assets: &self.assets,
-                            },
-                            cx,
-                        )),
+                        .child(content),
                 )
                 .into_any_element();
             let footer =
@@ -919,6 +952,45 @@ fn render_error_banner(error: String, cx: &mut Context<Dashboard>) -> impl IntoE
                 .child(error),
         )
         .child(chip_button("retry", "Retry", false, Action::Refresh, cx))
+}
+
+fn render_budgets_placeholder(title: &'static str, detail: &'static str) -> impl IntoElement {
+    div()
+        .bg(rgb(BG_SURFACE))
+        .border_1()
+        .border_color(rgba(BORDER_SUBTLE))
+        .rounded(px(10.))
+        .p(px(24.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(5.))
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(TEXT_PRIMARY))
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(TEXT_MUTED))
+                .child(detail),
+        )
+}
+
+fn render_config_error_banner(error: String) -> impl IntoElement {
+    div()
+        .bg(rgba(ACCENT_ERR_SOFT))
+        .border_1()
+        .border_color(rgba(ACCENT_ERR_BORDER))
+        .rounded(px(9.))
+        .px(px(11.))
+        .py(px(8.))
+        .text_size(px(11.5))
+        .text_color(rgb(ACCENT_ERR))
+        .child(error)
 }
 
 fn render_rates_banner(message: String) -> impl IntoElement {

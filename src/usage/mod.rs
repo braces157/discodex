@@ -40,6 +40,28 @@ pub use self::{
     },
 };
 
+/// Returns true if any supported usage source file (or SQLite WAL / auxiliary metadata file)
+/// has a modification time strictly newer than `since_ms` (Unix epoch milliseconds).
+pub fn any_source_modified_since(sources: &[SessionSource], since_ms: i64) -> bool {
+    let expanded = expand_sources(sources.to_vec());
+    let mut files = BTreeMap::new();
+    let mut entries = 0usize;
+    let mut warnings = BTreeSet::new();
+    for source in &expanded {
+        let Some(provider) = supported(source.provider) else {
+            continue;
+        };
+        collect_source(source, provider, &mut files, &mut entries, &mut warnings);
+    }
+    let since_secs = (since_ms / 1_000).max(0) as u64;
+    let since_nanos = ((since_ms % 1_000).max(0) as u32) * 1_000_000;
+    let cutoff = UNIX_EPOCH + std::time::Duration::new(since_secs, since_nanos);
+    files.values().any(|d| {
+        d.fingerprint.modified.is_some_and(|m| m > cutoff)
+            || d.fingerprint.extra_modified.is_some_and(|m| m > cutoff)
+    })
+}
+
 #[cfg(test)]
 use self::{
     discovery::{extra_usage_watch_roots_with_base, usage_scope_key_with_base},

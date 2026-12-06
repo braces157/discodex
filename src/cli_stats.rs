@@ -35,8 +35,9 @@ struct StatsOverviewJson<'a> {
     total_cached_input_tokens: u64,
     total_output_tokens: u64,
     total_requests: u64,
-    estimated_cost_usd: f64,
-    cache_savings_usd: f64,
+    estimated_cost_usd: Option<f64>,
+    cost_partial: bool,
+    cache_savings_usd: Option<f64>,
     projects: &'a [ProjectSummary],
     top_sessions: &'a [SessionSummary],
 }
@@ -63,7 +64,7 @@ fn period_label(period: UsagePeriod) -> &'static str {
 pub fn run_stats_cli(opts: StatsCliOptions) -> Result<String, Box<dyn std::error::Error>> {
     if opts.target == StatsTarget::Live {
         let path = live_agents::resolve_default_live_path()?;
-        let snapshot = live_agents::load_live_snapshot_checked(&path).unwrap_or_default();
+        let snapshot = live_agents::try_load_live_snapshot_checked(&path)?;
         if opts.json {
             return Ok(serde_json::to_string_pretty(&snapshot)?);
         }
@@ -80,11 +81,24 @@ pub fn run_stats_cli(opts: StatsCliOptions) -> Result<String, Box<dyn std::error
     let (rates_path, cache_path) = usage_cache::resolve_default_paths()?;
     let sources = session_sources();
     let scope_key = usage_scope_key(&sources, &rates_path);
-    let bundle = match usage_cache::load_cache(&cache_path, &scope_key) {
+    let now_ms = crate::now_ms();
+    let rates_fp = usage_cache::rates_fingerprint(&rates_path);
+    let cached = usage_cache::load_cache(&cache_path, &scope_key).filter(|c| {
+        c.rates_fingerprint == rates_fp
+            && crate::usage::current_hour_start_ms(c.bundle.refreshed_at_ms())
+                == crate::usage::current_hour_start_ms(now_ms)
+            && now_ms.saturating_sub(c.bundle.refreshed_at_ms())
+                <= usage_cache::FRESH_CACHE_MAX_AGE_MS
+            && !crate::usage::any_source_modified_since(&sources, c.bundle.refreshed_at_ms())
+    });
+    let bundle = match cached {
         Some(cached) => cached.bundle,
         None => {
             let mut scanner = UsageScanner::new(sources, rates_path);
-            scanner.scan_all_periods()
+            let scanned = scanner.scan_all_periods();
+            let _ =
+                usage_cache::publish_cache(&cache_path, &scope_key, rates_fp, scanned.clone(), 0);
+            scanned
         }
     };
     let snap = bundle.for_period(opts.period);
@@ -163,8 +177,40 @@ fn format_snapshot_output(
                 .iter()
                 .map(|r| r.requests)
                 .fold(0u64, u64::saturating_add);
-            let total_cost: f64 = snap.rows.iter().filter_map(|r| r.estimated_cost_usd).sum();
-            let total_saved: f64 = snap.rows.iter().filter_map(|r| r.cache_savings_usd).sum();
+            let (total_cost, cost_partial) = if snap.rows.is_empty() {
+                (Some(0.0), false)
+            } else {
+                let mut sum = 0.0f64;
+                let mut any_priced = false;
+                let mut any_unpriced = false;
+                for row in &snap.rows {
+                    match row.estimated_cost_usd {
+                        Some(cost) => {
+                            sum += cost;
+                            any_priced = true;
+                        }
+                        None => any_unpriced = true,
+                    }
+                }
+                if any_priced {
+                    (Some(sum), any_unpriced)
+                } else {
+                    (None, true)
+                }
+            };
+            let total_saved = if snap.rows.is_empty() {
+                Some(0.0)
+            } else {
+                let mut sum = 0.0f64;
+                let mut any = false;
+                for row in &snap.rows {
+                    if let Some(saved) = row.cache_savings_usd {
+                        sum += saved;
+                        any = true;
+                    }
+                }
+                any.then_some(sum)
+            };
             if opts.json {
                 let payload = StatsOverviewJson {
                     period: period_label(opts.period),
@@ -174,22 +220,32 @@ fn format_snapshot_output(
                     total_cached_input_tokens: total_cached,
                     total_output_tokens: total_out,
                     total_requests: total_reqs,
-                    estimated_cost_usd: (total_cost * 100.0).round() / 100.0,
-                    cache_savings_usd: (total_saved * 100.0).round() / 100.0,
+                    estimated_cost_usd: total_cost.map(|c| (c * 100.0).round() / 100.0),
+                    cost_partial,
+                    cache_savings_usd: total_saved.map(|s| (s * 100.0).round() / 100.0),
                     projects: &snap.projects,
                     top_sessions: &snap.sessions[..snap.sessions.len().min(20)],
                 };
                 return Ok(serde_json::to_string_pretty(&payload)?);
             }
+            let cost_label = match (total_cost, cost_partial) {
+                (Some(cost), true) => format!("${cost:.2}*"),
+                (Some(cost), false) => format!("${cost:.2}"),
+                (None, _) => "Unpriced".to_owned(),
+            };
+            let saved_label = match total_saved {
+                Some(saved) => format!("${saved:.2}"),
+                None => "Unknown".to_owned(),
+            };
             Ok(format!(
-                "Discodex usage ({})\n  Tokens: {} in ({} cached) / {} out\n  Calls: {}\n  Est. API Cost: ${:.2} (Cache Saved: ${:.2})\n  Projects: {} | Sessions: {}\n",
+                "Discodex usage ({})\n  Tokens: {} in ({} cached) / {} out\n  Calls: {}\n  Est. API Cost: {} (Cache Saved: {})\n  Projects: {} | Sessions: {}\n",
                 period_label(opts.period),
                 total_in,
                 total_cached,
                 total_out,
                 total_reqs,
-                total_cost,
-                total_saved,
+                cost_label,
+                saved_label,
                 snap.projects.len(),
                 snap.sessions.len()
             ))
@@ -226,5 +282,67 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid json");
         assert_eq!(parsed["period"], "7d");
         assert_eq!(parsed["total_requests"], 0);
+        assert_eq!(parsed["estimated_cost_usd"], 0.0);
+        assert_eq!(parsed["cost_partial"], false);
+    }
+
+    #[test]
+    fn overview_preserves_unknown_and_partial_costs_and_unreadable_live_errors() {
+        let mut unpriced = UsageSnapshot::default();
+        unpriced.rows.push(crate::usage::UsageRow {
+            provider: "codex".to_owned(),
+            model: "unknown-model".to_owned(),
+            effort: String::new(),
+            input_tokens: Some(1_000),
+            cached_input_tokens: Some(0),
+            cache_write_tokens: None,
+            output_tokens: Some(500),
+            reasoning_tokens: None,
+            requests: 1,
+            sessions: 1,
+            task_time_ms: None,
+            estimated_cost_usd: None,
+            cache_savings_usd: None,
+            last_seen_ms: 1_000,
+        });
+        let json_out = format_snapshot_output(
+            &unpriced,
+            StatsCliOptions {
+                target: StatsTarget::Overview,
+                period: UsagePeriod::Week,
+                json: true,
+            },
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert!(parsed["estimated_cost_usd"].is_null());
+        assert_eq!(parsed["cost_partial"], true);
+
+        let text_out = format_snapshot_output(
+            &unpriced,
+            StatsCliOptions {
+                target: StatsTarget::Overview,
+                period: UsagePeriod::Week,
+                json: false,
+            },
+        )
+        .unwrap();
+        assert!(text_out.contains("Est. API Cost: Unpriced"));
+
+        let dir =
+            std::env::temp_dir().join(format!("discodex-cli-live-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.json");
+        assert!(
+            live_agents::try_load_live_snapshot_checked(&missing)
+                .unwrap()
+                .active
+                .is_empty()
+        );
+        let corrupt = dir.join("corrupt.json");
+        std::fs::write(&corrupt, "{not valid json").unwrap();
+        assert!(live_agents::try_load_live_snapshot_checked(&corrupt).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

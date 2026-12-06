@@ -102,6 +102,7 @@ struct SubagentMeta {
 pub struct ActivityState {
     sessions: HashMap<PathBuf, SessionState>,
     subagents: HashMap<String, SubagentMeta>,
+    completed_runs: Vec<crate::live_agents::CompletedAgentEntry>,
 }
 
 fn is_default_project(project: &str, provider: Provider) -> bool {
@@ -264,26 +265,34 @@ impl ActivityState {
                 }
             }
             ParsedEvent::Completed => {
+                let was_active = session.active;
+                let completed = was_active.then(|| build_completed_entry(path, session, now_ms));
                 session.active_tools.clear();
                 session.active = false;
                 session.terminal_deadline_ms = None;
                 session.last_activity_ms = now_ms;
                 session.reasoning = None;
+                if let Some(entry) = completed {
+                    self.completed_runs.push(entry);
+                }
             }
         }
     }
 
     pub fn expire_terminal_candidates(&mut self, now_ms: i64) {
-        for session in self.sessions.values_mut() {
+        let mut completed = Vec::new();
+        for (path, session) in &mut self.sessions {
             if session.active
                 && session
                     .terminal_deadline_ms
                     .is_some_and(|deadline| now_ms >= deadline)
             {
+                completed.push(build_completed_entry(path, session, now_ms));
                 session.active = false;
                 session.terminal_deadline_ms = None;
             }
         }
+        self.completed_runs.extend(completed);
     }
 
     pub fn discard_stale_active(&mut self, now_ms: i64, max_age_ms: i64) {
@@ -412,6 +421,36 @@ impl ActivityState {
                 .then_with(|| a.provider_slug.cmp(&b.provider_slug))
         });
         entries
+    }
+
+    /// Drains explicit session completions recorded since the previous call
+    /// (excluding inactivity expirations from `discard_stale_active`).
+    pub fn take_completed_live_agents(&mut self) -> Vec<crate::live_agents::CompletedAgentEntry> {
+        std::mem::take(&mut self.completed_runs)
+    }
+}
+
+fn build_completed_entry(
+    path: &Path,
+    session: &SessionState,
+    completed_at_ms: i64,
+) -> crate::live_agents::CompletedAgentEntry {
+    let slug = session.provider.logo_slug();
+    let start = if session.started_at_ms > 0 {
+        session.started_at_ms
+    } else {
+        session.last_activity_ms
+    };
+    let duration_ms = completed_at_ms.saturating_sub(start).max(0) as u64;
+    crate::live_agents::CompletedAgentEntry {
+        id: crate::live_agents::opaque_live_id(slug, &path.to_string_lossy()),
+        provider_slug: slug.to_owned(),
+        provider_name: session.provider.display_name().to_owned(),
+        project: session.project.clone(),
+        agent: session.agent.clone(),
+        started_at_ms: start,
+        completed_at_ms,
+        duration_ms,
     }
 }
 
@@ -1038,5 +1077,49 @@ mod tests {
             combined.iter().map(|p| p.provider).collect::<Vec<_>>(),
             vec![Provider::Codex, Provider::ChatGpt]
         );
+    }
+
+    #[test]
+    fn explicit_completion_and_back_to_back_run_are_recorded_while_stale_expiry_is_not() {
+        let mut state = ActivityState::default();
+        let path = Path::new("codex/session-1.jsonl");
+        state.apply(
+            path,
+            Provider::Codex,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 1_000,
+            },
+            1_000,
+        );
+        // Stale expiry must NOT produce a completed run.
+        state.discard_stale_active(200_000, 180_000);
+        assert!(state.all_active_live_agents().is_empty());
+        assert!(state.take_completed_live_agents().is_empty());
+
+        // Start run A, finish run A, and immediately start run B on the same session path.
+        state.apply(
+            path,
+            Provider::Codex,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 300_000,
+            },
+            300_000,
+        );
+        state.apply(path, Provider::Codex, ParsedEvent::Completed, 345_000);
+        state.apply(
+            path,
+            Provider::Codex,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 346_000,
+            },
+            346_000,
+        );
+
+        let completed = state.take_completed_live_agents();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].duration_ms, 45_000);
+        let active = state.all_active_live_agents();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].started_at_ms, 346_000);
     }
 }

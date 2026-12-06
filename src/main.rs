@@ -393,6 +393,7 @@ fn worker_loop(
     let startup_now = now_ms();
     activity.expire_terminal_candidates(startup_now);
     activity.discard_stale_active(startup_now, SESSION_ACTIVE_TIMEOUT_MS);
+    let _ = activity.take_completed_live_agents();
     log_line(&format!(
         "read historical logs. Initial presence: {:?}",
         activity
@@ -518,17 +519,20 @@ fn worker_loop(
             last_desired = desired.clone();
         }
 
-        let live_entries: Vec<_> = activity
-            .all_active_live_agents()
-            .into_iter()
-            .map(|e| e.redacted(&config.privacy))
-            .collect();
-        let (live_snapshot, newly_completed) =
-            live_tracker.sync(live_entries, now, config.notifications.min_duration_secs);
-        if let Some(snapshot) = live_snapshot
-            && let Err(error) = live_agents::save_live_snapshot(&live_path, &snapshot)
-        {
-            log_line(&format!("Could not save live-agents.json: {error}"));
+        let live_entries = activity.all_active_live_agents();
+        let completed_entries = activity.take_completed_live_agents();
+        let (live_snapshot, newly_completed) = live_tracker.sync(
+            live_entries,
+            completed_entries,
+            now,
+            config.notifications.min_duration_secs,
+            &config.privacy,
+        );
+        if let Some(snapshot) = live_snapshot {
+            match live_agents::save_live_snapshot(&live_path, &snapshot) {
+                Ok(()) => live_tracker.mark_published(&snapshot),
+                Err(error) => log_line(&format!("Could not save live-agents.json: {error}")),
+            }
         }
         if config.notifications.notify_on_complete {
             for done in newly_completed {

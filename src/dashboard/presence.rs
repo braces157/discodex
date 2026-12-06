@@ -250,11 +250,13 @@ impl PresenceSettingsState {
         });
     }
 
-    pub fn remove_subscription(&mut self, idx: usize) {
+    pub fn remove_subscription(&mut self, target: &SubscriptionPlan) {
         self.patch_and_persist(|table, current| {
-            if idx >= current.subscriptions.len() {
-                return None;
-            }
+            let idx = current.subscriptions.iter().position(|s| {
+                s.name == target.name
+                    && s.provider == target.provider
+                    && (s.monthly_usd - target.monthly_usd).abs() < 0.01
+            })?;
             let mut subs = current.subscriptions.clone();
             let removed = subs.remove(idx);
             let value =

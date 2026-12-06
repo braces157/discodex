@@ -121,21 +121,21 @@ pub fn post_notification(title: impl Into<String>, body: impl Into<String>) {
     }
 }
 
-fn flush_pending_notification(hwnd: HWND) {
-    let Some(queue) = PENDING_NOTIFICATIONS.get() else {
-        return;
-    };
-    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-    let Some((title, body)) = next else {
-        return;
-    };
+fn flush_pending_notification(hwnd: HWND) -> bool {
     let target = TRAY_WINDOW.with(|cell| {
         let borrow = cell.borrow();
         let state = (*borrow)?;
         (state.tray_added && state.nid.hWnd == hwnd).then_some(state.nid)
     });
     let Some(mut nid) = target else {
-        return;
+        return false;
+    };
+    let Some(queue) = PENDING_NOTIFICATIONS.get() else {
+        return false;
+    };
+    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+    let Some((title, body)) = next else {
+        return false;
     };
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
@@ -145,6 +145,7 @@ fn flush_pending_notification(hwnd: HWND) {
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -446,6 +447,9 @@ fn re_add_tray_icon(hwnd: HWND, only_if_missing: bool) {
         } else {
             let _ = SetTimer(Some(hwnd), RETRY_TIMER_ID, RETRY_TIMER_MS, None);
         }
+    }
+    if added {
+        while flush_pending_notification(hwnd) {}
     }
 }
 

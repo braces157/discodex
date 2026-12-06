@@ -168,16 +168,33 @@ fn render_budget_card(
                     ))
                 })
                 .when_some(cap, |row, cur| {
-                    let dec = (cur - step).max(step);
+                    let can_dec = cur > step;
+                    let dec = cur - step;
                     let inc = cur + step;
+                    let row = if can_dec {
+                        row.child(chip_button(
+                            ("budget-dec", slot_id),
+                            format!("-${}", step as u64),
+                            false,
+                            Action::SetBudget(slot, Some(dec)),
+                            cx,
+                        ))
+                    } else {
+                        row.child(
+                            div()
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .bg(rgb(BG_RECESSED))
+                                .border_1()
+                                .border_color(rgba(BORDER_SUBTLE))
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(format!("-${}", step as u64)),
+                        )
+                    };
                     row.child(chip_button(
-                        ("budget-dec", slot_id),
-                        format!("-${}", step as u64),
-                        false,
-                        Action::SetBudget(slot, Some(dec)),
-                        cx,
-                    ))
-                    .child(chip_button(
                         ("budget-inc", slot_id),
                         format!("+${}", step as u64),
                         false,
@@ -205,9 +222,11 @@ pub fn render_budgets_view(
 
     let projected_30d = (week_spend / 7.0) * 30.0;
     let total_sub_cost: f64 = params.subscriptions.iter().map(|s| s.monthly_usd).sum();
+    let mut counted_providers = std::collections::HashSet::new();
     let total_sub_value: f64 = params
         .subscriptions
         .iter()
+        .filter(|s| counted_providers.insert(s.provider.as_str()))
         .map(|s| provider_month_value(params.bundle, &s.provider))
         .sum();
     let portfolio_roi = if total_sub_cost > 0.0 {
@@ -441,7 +460,8 @@ pub fn render_budgets_view(
                                         .child(net_label),
                                 ),
                         )
-                        .child(
+                        .child({
+                            let remove_plan = sub.clone();
                             div()
                                 .id(("remove-sub", idx))
                                 .size(px(24.))
@@ -455,10 +475,10 @@ pub fn render_budgets_view(
                                 .text_color(rgb(TEXT_MUTED))
                                 .hover(|s| s.bg(rgba(BG_HOVER)).text_color(rgb(ACCENT_ERR)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.act(Action::RemoveSubscription(idx), cx);
+                                    this.act(Action::RemoveSubscription(remove_plan.clone()), cx);
                                 }))
-                                .child("\u{E711}"),
-                        ),
+                                .child("\u{E711}")
+                        }),
                 ),
         );
     }

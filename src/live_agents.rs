@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -59,6 +59,19 @@ pub struct CompletedAgentEntry {
     pub duration_ms: u64,
 }
 
+impl CompletedAgentEntry {
+    pub fn redacted(&self, privacy: &PrivacySettings) -> Self {
+        Self {
+            project: if privacy.show_project_names {
+                self.project.clone()
+            } else {
+                "Private workspace".to_owned()
+            },
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveAgentSnapshot {
     pub updated_at_ms: i64,
@@ -68,57 +81,46 @@ pub struct LiveAgentSnapshot {
     pub recent_completed: Vec<CompletedAgentEntry>,
 }
 
-/// Tracks active local AI agent sessions across ticks, detects long-run completions
-/// for desktop notifications, and produces privacy-filtered snapshots for the UI & CLI.
+/// Tracks active local AI agent sessions across ticks, records explicit completions
+/// for desktop notifications under current privacy rules, and retries failed snapshot saves
+/// without duplicating completion alerts.
 #[derive(Default)]
 pub struct LiveAgentTracker {
-    prev_active: HashMap<String, LiveAgentEntry>,
     recent_completed: Vec<CompletedAgentEntry>,
     last_published_active: Vec<LiveAgentEntry>,
     has_published: bool,
+    pending_publish: bool,
 }
 
 impl LiveAgentTracker {
-    /// Updates tracker state from the current active session list.
+    /// Updates tracker state from the current active list and explicit completion transitions.
     ///
-    /// Returns `(snapshot_if_changed, newly_completed_notifiable_runs)`.
+    /// Callers must call [`Self::mark_published`] after persisting the returned snapshot so
+    /// failed writes are retried on the next tick without re-sending completion alerts.
     pub fn sync(
         &mut self,
         active: Vec<LiveAgentEntry>,
+        completed: Vec<CompletedAgentEntry>,
         now_ms: i64,
         min_notify_secs: u64,
+        privacy: &PrivacySettings,
     ) -> (Option<LiveAgentSnapshot>, Vec<CompletedAgentEntry>) {
         let mut current_map: BTreeMap<String, LiveAgentEntry> = BTreeMap::new();
         for entry in active {
-            current_map.insert(entry.id.clone(), entry);
+            let redacted = entry.redacted(privacy);
+            current_map.insert(redacted.id.clone(), redacted);
         }
 
         let min_notify_ms = min_notify_secs.saturating_mul(1_000);
         let mut notify = Vec::new();
-        let mut newly_completed = Vec::new();
+        let mut newly_completed: Vec<CompletedAgentEntry> = completed
+            .into_iter()
+            .map(|entry| entry.redacted(privacy))
+            .collect();
 
-        for (id, prev) in &self.prev_active {
-            if !current_map.contains_key(id) {
-                let start = if prev.started_at_ms > 0 {
-                    prev.started_at_ms
-                } else {
-                    prev.last_activity_ms
-                };
-                let duration_ms = now_ms.saturating_sub(start).max(0) as u64;
-                let completed = CompletedAgentEntry {
-                    id: prev.id.clone(),
-                    provider_slug: prev.provider_slug.clone(),
-                    provider_name: prev.provider_name.clone(),
-                    project: prev.project.clone(),
-                    agent: prev.agent.clone(),
-                    started_at_ms: start,
-                    completed_at_ms: now_ms,
-                    duration_ms,
-                };
-                if duration_ms >= min_notify_ms {
-                    notify.push(completed.clone());
-                }
-                newly_completed.push(completed);
+        for item in &newly_completed {
+            if item.duration_ms >= min_notify_ms {
+                notify.push(item.clone());
             }
         }
 
@@ -131,7 +133,7 @@ impl LiveAgentTracker {
             self.recent_completed.truncate(MAX_RECENT_COMPLETED);
         }
 
-        let mut next_active: Vec<LiveAgentEntry> = current_map.values().cloned().collect();
+        let mut next_active: Vec<LiveAgentEntry> = current_map.into_values().collect();
         next_active.sort_by(|a, b| {
             let a_running = a.phase == "Running tools";
             let b_running = b.phase == "Running tools";
@@ -142,14 +144,13 @@ impl LiveAgentTracker {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        self.prev_active = current_map.into_iter().collect();
-
-        let changed =
-            !self.has_published || next_active != self.last_published_active || completed_changed;
+        let changed = !self.has_published
+            || self.pending_publish
+            || next_active != self.last_published_active
+            || completed_changed;
 
         let snapshot = if changed {
-            self.has_published = true;
-            self.last_published_active = next_active.clone();
+            self.pending_publish = true;
             Some(LiveAgentSnapshot {
                 updated_at_ms: now_ms,
                 active: next_active,
@@ -160,6 +161,12 @@ impl LiveAgentTracker {
         };
 
         (snapshot, notify)
+    }
+
+    pub fn mark_published(&mut self, snapshot: &LiveAgentSnapshot) {
+        self.has_published = true;
+        self.pending_publish = false;
+        self.last_published_active = snapshot.active.clone();
     }
 
     pub fn cleared_snapshot(&self, now_ms: i64) -> LiveAgentSnapshot {
@@ -227,6 +234,25 @@ pub fn load_live_snapshot_checked(path: &Path) -> Option<LiveAgentSnapshot> {
     Some(snapshot)
 }
 
+/// Loads `live-agents.json` for CLI callers, treating a missing file as an empty snapshot while
+/// propagating read and JSON parse errors so automation can detect corrupt or unreadable files.
+pub fn try_load_live_snapshot_checked(
+    path: &Path,
+) -> Result<LiveAgentSnapshot, Box<dyn std::error::Error>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(LiveAgentSnapshot::default());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let mut snapshot: LiveAgentSnapshot = serde_json::from_slice(&bytes)?;
+    if !crate::instance::is_running() {
+        snapshot.active.clear();
+    }
+    Ok(snapshot)
+}
+
 pub fn format_duration_short(ms: u64) -> String {
     let total_secs = ms / 1_000;
     let hours = total_secs / 3_600;
@@ -279,19 +305,41 @@ mod tests {
         }
     }
 
+    fn sample_completed(
+        id: &str,
+        project: &str,
+        started: i64,
+        completed: i64,
+    ) -> CompletedAgentEntry {
+        CompletedAgentEntry {
+            id: id.to_owned(),
+            provider_slug: "codex".to_owned(),
+            provider_name: "Codex".to_owned(),
+            project: project.to_owned(),
+            agent: Some("gpt-5.4".to_owned()),
+            started_at_ms: started,
+            completed_at_ms: completed,
+            duration_ms: completed.saturating_sub(started).max(0) as u64,
+        }
+    }
+
     #[test]
-    fn tracker_detects_long_run_completion_and_ignores_short_blips() {
+    fn tracker_detects_long_run_completion_retries_failed_save_and_redacts_privacy() {
         let mut tracker = LiveAgentTracker::default();
+        let open_privacy = PrivacySettings::default();
         let (snap1, notify1) = tracker.sync(
             vec![
                 sample("a-long", 1_000, 2_000),
                 sample("a-short", 35_000, 36_000),
             ],
+            Vec::new(),
             40_000,
             30,
+            &open_privacy,
         );
-        assert!(snap1.is_some());
+        let snap1 = snap1.expect("initial snapshot");
         assert!(notify1.is_empty());
+        tracker.mark_published(&snap1);
 
         // Same active state -> no duplicate write.
         let (snap_same, notify_same) = tracker.sync(
@@ -299,20 +347,74 @@ mod tests {
                 sample("a-long", 1_000, 2_000),
                 sample("a-short", 35_000, 36_000),
             ],
+            Vec::new(),
             41_000,
             30,
+            &open_privacy,
         );
         assert!(snap_same.is_none());
         assert!(notify_same.is_empty());
 
-        // Both complete at 45_000: a-long ran 44s (>=30s -> notify), a-short ran 10s (<30s -> no notify).
-        let (snap2, notify2) = tracker.sync(Vec::new(), 45_000, 30);
+        // Inactivity expiry (active drops without explicit completion) records no completion or alert.
+        let (snap_stale, notify_stale) = tracker.sync(
+            vec![sample("a-long", 1_000, 2_000)],
+            Vec::new(),
+            42_000,
+            30,
+            &open_privacy,
+        );
+        let snap_stale = snap_stale.expect("active change emits snapshot");
+        assert!(notify_stale.is_empty());
+        assert!(snap_stale.recent_completed.is_empty());
+        tracker.mark_published(&snap_stale);
+
+        // Privacy opt-out applies immediately to completions, and a same-ID back-to-back run
+        // preserves run A's completion while keeping run B active.
+        let private = PrivacySettings {
+            show_project_names: false,
+            ..PrivacySettings::default()
+        };
+        let (snap2, notify2) = tracker.sync(
+            vec![sample("a-long", 45_000, 45_000)],
+            vec![
+                sample_completed("a-long", "SecretRepo", 1_000, 45_000),
+                sample_completed("a-short", "SecretRepo", 35_000, 45_000),
+            ],
+            45_000,
+            30,
+            &private,
+        );
         let snap2 = snap2.expect("completion produces snapshot");
-        assert!(snap2.active.is_empty());
+        assert_eq!(snap2.active.len(), 1);
+        assert_eq!(snap2.active[0].project, "Private workspace");
         assert_eq!(snap2.recent_completed.len(), 2);
+        assert_eq!(snap2.recent_completed[0].project, "Private workspace");
         assert_eq!(notify2.len(), 1);
         assert_eq!(notify2[0].id, "a-long");
+        assert_eq!(notify2[0].project, "Private workspace");
         assert_eq!(notify2[0].duration_ms, 44_000);
+
+        // Simulate save failure (no mark_published): next sync retries persistence WITHOUT duplicate alerts.
+        let (snap_retry, notify_retry) = tracker.sync(
+            vec![sample("a-long", 45_000, 45_000)],
+            Vec::new(),
+            46_000,
+            30,
+            &private,
+        );
+        let snap_retry = snap_retry.expect("failed save retries snapshot");
+        assert!(notify_retry.is_empty());
+        tracker.mark_published(&snap_retry);
+
+        // After acknowledging publication, identical state returns None.
+        let (snap_done, _) = tracker.sync(
+            vec![sample("a-long", 45_000, 45_000)],
+            Vec::new(),
+            47_000,
+            30,
+            &private,
+        );
+        assert!(snap_done.is_none());
     }
 
     #[test]

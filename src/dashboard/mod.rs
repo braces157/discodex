@@ -204,7 +204,7 @@ pub enum Action {
     ToggleNotifyOnComplete,
     SetBudget(BudgetSlot, Option<f64>),
     AddSubscription(SubscriptionPlan),
-    RemoveSubscription(usize),
+    RemoveSubscription(SubscriptionPlan),
     OpenWorkbench,
     ToggleLayout,
     Refresh,
@@ -576,15 +576,21 @@ impl Dashboard {
                 changed = true;
             }
         }
-        if self.tab == DashboardTab::Live
-            && self
-                .live_snapshot
-                .as_ref()
-                .is_some_and(|s| !s.active.is_empty())
+        if self
+            .live_snapshot
+            .as_ref()
+            .is_some_and(|s| !s.active.is_empty())
             && self.live_last_tick.elapsed() >= Duration::from_secs(1)
         {
             self.live_last_tick = Instant::now();
-            changed = true;
+            if !crate::instance::is_running() {
+                if let Some(snapshot) = self.live_snapshot.as_mut() {
+                    snapshot.active.clear();
+                }
+                changed = true;
+            } else if self.tab == DashboardTab::Live {
+                changed = true;
+            }
         }
         if let Some(cache_path) = &self.cache_path {
             let stamp = usage_cache::cache_file_stamp(cache_path);
@@ -899,8 +905,8 @@ impl Dashboard {
             Action::AddSubscription(plan) => {
                 self.presence.add_subscription(plan);
             }
-            Action::RemoveSubscription(idx) => {
-                self.presence.remove_subscription(idx);
+            Action::RemoveSubscription(plan) => {
+                self.presence.remove_subscription(&plan);
             }
             Action::OpenWorkbench => {
                 if let Err(err) = show_workbench() {
