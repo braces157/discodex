@@ -15,7 +15,7 @@ use super::{
 };
 
 pub const DB_FILE_NAME: &str = "discodex.db";
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 const MAX_BLOB_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 
@@ -76,7 +76,20 @@ impl UsageStore {
             .optional()
             .unwrap_or(None);
 
-        if existing_version.as_deref() != Some(SCHEMA_VERSION) {
+        if existing_version.as_deref() == Some("1") {
+            // Schema v1 -> v2: clear live parsed cache so updated project extractors re-index,
+            // while preserving any user-saved archived_sessions intact.
+            conn.execute_batch(
+                "DELETE FROM source_files;
+                 DELETE FROM session_summaries WHERE origin = 'live';",
+            )
+            .map_err(sqlite_io_err)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
+                params![SCHEMA_VERSION],
+            )
+            .map_err(sqlite_io_err)?;
+        } else if existing_version.as_deref() != Some(SCHEMA_VERSION) {
             conn.execute_batch(
                 "DROP TABLE IF EXISTS source_files;
                  DROP TABLE IF EXISTS archived_sessions;

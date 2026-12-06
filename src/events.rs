@@ -296,6 +296,35 @@ fn parse_claude_line(line: &str) -> Vec<ParsedEvent> {
     events
 }
 
+/// Extracts the workspace/project root path from an Antigravity transcript JSON line,
+/// reusing the same metadata rules as live presence detection.
+pub(crate) fn extract_antigravity_cwd_from_value(value: &Value) -> Option<String> {
+    match value.get("type").and_then(Value::as_str).unwrap_or("") {
+        "PLANNER_RESPONSE" => {
+            let tool_calls = value.get("tool_calls").and_then(Value::as_array)?;
+            for tool in tool_calls {
+                let arguments = tool_arguments(tool);
+                if let Some(ParsedEvent::SessionMetadata { cwd, .. }) =
+                    extract_antigravity_metadata(arguments.as_ref())
+                {
+                    return Some(cwd);
+                }
+            }
+            None
+        }
+        "GENERIC" => {
+            let content = value.get("content").and_then(Value::as_str)?;
+            if let Some(ParsedEvent::SessionMetadata { cwd, .. }) =
+                extract_metadata_from_workspace_uris(content)
+            {
+                return Some(cwd);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn parse_antigravity_line(line: &str) -> Vec<ParsedEvent> {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return Vec::new();

@@ -294,21 +294,24 @@ pub(super) fn parse_antigravity_file(path: &Path, root: &Path) -> io::Result<Par
         "antigravity",
         &mut warnings,
         |sequence, value, warnings| {
-            if !parsed.session_projects.contains_key(&session)
-                && let Some(proj) = extract_project_from_fields(
-                    &value,
-                    &[
-                        "cwd",
-                        "workspace",
-                        "workspace_path",
-                        "project_root",
-                        "/metadata/cwd",
-                        "/metadata/workspace",
-                    ],
-                    &mut resolver,
-                )
-            {
-                parsed.record_project_label(&session, Some(proj));
+            if !parsed.session_projects.contains_key(&session) {
+                let proj = crate::events::extract_antigravity_cwd_from_value(&value)
+                    .and_then(|cwd| resolver.resolve(&cwd))
+                    .or_else(|| {
+                        extract_project_from_fields(
+                            &value,
+                            &[
+                                "cwd",
+                                "workspace",
+                                "workspace_path",
+                                "project_root",
+                                "/metadata/cwd",
+                                "/metadata/workspace",
+                            ],
+                            &mut resolver,
+                        )
+                    });
+                parsed.record_project_label(&session, proj);
             }
             let kind_str = value["type"].as_str().unwrap_or("");
             if !matches!(kind_str, "PLANNER_RESPONSE" | "CHECKPOINT") {
@@ -393,27 +396,20 @@ fn parse_deepseek_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::R
         &mut warnings,
         |sequence, value, warnings| {
             let time = value.get("time").and_then(timestamp_ms).unwrap_or(0);
-            if let Some(sess) = &session
-                && !parsed.session_projects.contains_key(sess)
-                && let Some(proj) = extract_project_from_fields(
-                    &value,
-                    &[
-                        "cwd",
-                        "workspace",
-                        "/data/cwd",
-                        "/data/workspace",
-                        "/data/workingDir",
-                        "/data/header/cwd",
-                    ],
-                    &mut resolver,
-                )
-            {
-                parsed.record_project_label(sess, Some(proj));
-            }
             match value["type"].as_str().unwrap_or("") {
                 "session" => {
                     if let Some(id) = identity(&value["id"]) {
                         session = Some(id);
+                    }
+                    if let Some(sess) = &session
+                        && !parsed.session_projects.contains_key(sess)
+                        && let Some(proj) = extract_project_from_fields(
+                            &value,
+                            &["cwd", "workspace", "/data/cwd", "/data/workspace"],
+                            &mut resolver,
+                        )
+                    {
+                        parsed.record_project_label(sess, Some(proj));
                     }
                     in_seed = value["isSeeded"].as_bool() == Some(true);
                 }

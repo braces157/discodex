@@ -198,8 +198,9 @@ pub fn render_projects_view(
                         .text_color(rgb(TEXT_SECONDARY))
                         .truncate()
                         .child(format!(
-                            "{} repos · {} sessions{}",
+                            "{} {} · {} sessions{}",
                             sorted.len(),
+                            if sorted.len() == 1 { "repo" } else { "repos" },
                             compact(total_sessions as u64),
                             total_saved
                                 .filter(|v| *v > 0.005)
@@ -336,7 +337,7 @@ pub fn render_projects_view(
                         .bottom_0()
                         .left_0()
                         .w(relative(share.clamp(0.0, 1.0)))
-                        .bg(rgba((TRACK_BG << 8) | 0x55)),
+                        .bg(rgba((TRACK_BG & 0xFFFF_FF00) | 0x55)),
                 )
                 .child(
                     div()

@@ -2208,3 +2208,52 @@ fn corrupt_sqlite_db_auto_recovers_cleanly() {
         snap.warnings
     );
 }
+
+#[test]
+fn antigravity_and_deepseek_extract_project_labels_from_real_schemas() {
+    let fixture = Fixture::new();
+    let repo_a = fixture.0.join("PBAVN");
+    let repo_b = fixture.0.join("Discodex");
+    fs::create_dir_all(repo_a.join(".git")).unwrap();
+    fs::create_dir_all(repo_b.join(".git")).unwrap();
+
+    let now = now_ms();
+    let uri = format!("file:///{}", repo_a.to_string_lossy().replace('\\', "/"));
+    fixture.write(
+        "conv-ag/transcript.jsonl",
+        &[
+            json!({
+                "type": "GENERIC",
+                "content": format!("{{\"workspaceUris\": [\"{uri}\"]}}"),
+                "created_at": now - 3_000
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-high",
+                "created_at": now - 2_000,
+                "input_tokens": 1000,
+                "cache_read_tokens": 500,
+                "output_tokens": 200
+            }),
+        ],
+    );
+    let ag_snap = fixture.scanner(Provider::Antigravity).scan();
+    assert_eq!(ag_snap.projects.len(), 1);
+    assert_eq!(ag_snap.projects[0].project, "PBAVN");
+    assert_eq!(ag_snap.sessions[0].project, "PBAVN");
+
+    let ds_fixture = Fixture::new();
+    ds_fixture.write(
+        "sess-ds/session.v4.jsonl",
+        &[
+            json!({"type": "session", "version": 4, "id": "ds-1", "cwd": repo_b.to_string_lossy(), "time": now - 3_000}),
+            json!({"type": "request/header", "time": now - 2_500, "data": {"header": {"config": {"model": "deepseek-flash"}}}}),
+            json!({"type": "assistant/message", "seq": 1, "time": now - 2_000, "data": {"message": {"id": "m-1", "source": {"model": "deepseek-flash"}}, "usage": {"inputTokens": 400, "cacheReadTokens": 400, "outputTokens": 150}}}),
+        ],
+    );
+    let ds_snap = ds_fixture.scanner(Provider::DeepSeekHarness).scan();
+    assert_eq!(ds_snap.projects.len(), 1);
+    assert_eq!(ds_snap.projects[0].project, "Discodex");
+    assert_eq!(ds_snap.sessions[0].project, "Discodex");
+}
