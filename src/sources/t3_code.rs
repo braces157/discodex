@@ -33,6 +33,15 @@ const EVENT_TABLES: &[&str] = &["orchestration_events", "orchestration_v2_events
 /// crashed or force-closed run never surfaces as live presence.
 const STALE_BOOTSTRAP_MS: i64 = 900_000;
 
+/// Maximum age since the latest PR watch sync before treating a persisted
+/// `watch` object as stale (e.g. T3 Code exited without clearing it).
+/// T3 Code refreshes watched PR snapshots roughly every 1-15 minutes.
+const PR_WATCH_STALE_MS: i64 = 2_700_000;
+
+/// Re-emit a passive PR watch event once per minute so `ActivityState`'s
+/// 3-minute inactivity timeout does not expire an actively watched PR.
+const PR_WATCH_HEARTBEAT_MS: i64 = 60_000;
+
 /// Candidate SQLite database paths relative to the T3 Code userdata root.
 const DATABASE_PATHS: &[&str] = &[
     "statev2.sqlite",
@@ -45,6 +54,12 @@ const DATABASE_PATHS: &[&str] = &[
 struct ThreadContext {
     cwd: Option<String>,
     model: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ActivePrWatch {
+    activity: String,
+    started_at_ms: Option<i64>,
 }
 
 struct EventRow {
@@ -232,6 +247,8 @@ impl<'a> PollContext<'a> {
         initial_poll: bool,
         now_ms: i64,
         cursor_seq: &mut i64,
+        active_pr_watches: &HashMap<String, ActivePrWatch>,
+        active_run_threads: Option<&HashSet<String>>,
     ) {
         for row in rows {
             *cursor_seq = (*cursor_seq).max(row.sequence);
@@ -268,6 +285,22 @@ impl<'a> PollContext<'a> {
                 continue;
             }
 
+            if matches!(row.event_type.as_str(), "run.created" | "run.updated") {
+                let status = payload
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(status.as_str(), "preparing" | "starting" | "running") {
+                    self.seen.insert(format!("run_active:{thread_id}"));
+                } else if matches!(
+                    status.as_str(),
+                    "completed" | "failed" | "cancelled" | "interrupted" | "errored" | "stopped"
+                ) {
+                    self.seen.remove(&format!("run_active:{thread_id}"));
+                }
+            }
+
             let ctx = resolve_thread_context(
                 self.connection,
                 &thread_id,
@@ -276,8 +309,23 @@ impl<'a> PollContext<'a> {
             );
             emit_thread_context(&thread_id, &ctx, payload, self.seen, &mut self.out);
 
-            let translated =
+            let mut translated =
                 translate_event(&row.event_type, payload, occurred_ms, now_ms, self.seen);
+            let thread_has_active_run = active_run_threads.map_or_else(
+                || self.seen.contains(&format!("run_active:{thread_id}")),
+                |runs| runs.contains(&thread_id),
+            );
+            // When a turn ends and hands off to an active PR watch, keep the session
+            // alive and let `poll_pr_watches` transition it into `Phase::Waiting`
+            // without firing a false completion toast.
+            if active_pr_watches.contains_key(&thread_id) && !thread_has_active_run {
+                translated.retain(|event| {
+                    !matches!(
+                        event,
+                        ParsedEvent::Completed | ParsedEvent::TerminalCandidate
+                    )
+                });
+            }
             let emitted_completed = translated
                 .iter()
                 .any(|event| matches!(event, ParsedEvent::Completed));
@@ -318,6 +366,8 @@ fn poll_at(db: &Path, seen: &mut HashSet<String>, now_ms: i64) -> Vec<StoreEvent
 
     let existing_cursor = parse_cursor(seen);
     let initial_poll = existing_cursor.is_none() && seen.is_empty();
+    let active_pr_watches = load_active_pr_watches(&connection, now_ms);
+    let active_run_threads = load_active_run_threads(&connection);
     let mut ctx = PollContext {
         connection: &connection,
         seen,
@@ -333,7 +383,14 @@ fn poll_at(db: &Path, seen: &mut HashSet<String>, now_ms: i64) -> Vec<StoreEvent
             };
             rows.reverse();
             let mut max_seq = -1_i64;
-            ctx.process_rows(rows, initial_poll, now_ms, &mut max_seq);
+            ctx.process_rows(
+                rows,
+                initial_poll,
+                now_ms,
+                &mut max_seq,
+                &active_pr_watches,
+                active_run_threads.as_ref(),
+            );
             store_cursor(ctx.seen, table, max_seq);
         }
         Some((mut table, mut cursor_seq)) => {
@@ -360,7 +417,14 @@ fn poll_at(db: &Path, seen: &mut HashSet<String>, now_ms: i64) -> Vec<StoreEvent
                     break;
                 }
                 let batch_len = rows.len() as i64;
-                ctx.process_rows(rows, false, now_ms, &mut cursor_seq);
+                ctx.process_rows(
+                    rows,
+                    false,
+                    now_ms,
+                    &mut cursor_seq,
+                    &active_pr_watches,
+                    active_run_threads.as_ref(),
+                );
                 store_cursor(ctx.seen, table, cursor_seq);
                 if batch_len < ROW_LIMIT {
                     break;
@@ -370,6 +434,7 @@ fn poll_at(db: &Path, seen: &mut HashSet<String>, now_ms: i64) -> Vec<StoreEvent
     }
 
     ctx.poll_runtime_requests(initial_poll, now_ms);
+    ctx.poll_pr_watches(&active_pr_watches, active_run_threads.as_ref(), now_ms);
     ctx.out
 }
 
@@ -475,6 +540,262 @@ impl<'a> PollContext<'a> {
         self.seen
             .retain(|k| !k.starts_with("req_stale:") || active_stale_keys.contains(k));
     }
+
+    fn poll_pr_watches(
+        &mut self,
+        active_watches: &HashMap<String, ActivePrWatch>,
+        active_run_threads: Option<&HashSet<String>>,
+        now_ms: i64,
+    ) {
+        let has_active_run = |seen: &HashSet<String>, thread_id: &str| {
+            active_run_threads.map_or_else(
+                || seen.contains(&format!("run_active:{thread_id}")),
+                |runs| runs.contains(thread_id),
+            )
+        };
+        let has_pending_request = |seen: &HashSet<String>, thread_id: &str| {
+            let suffix = format!(":{thread_id}");
+            seen.iter()
+                .any(|k| k.starts_with("req_pending:") && k.ends_with(&suffix))
+        };
+
+        for (thread_id, watch) in active_watches {
+            let active_prefix = format!("pr_watch_active:{thread_id}:");
+            let hb_prefix = format!("pr_watch_hb:{thread_id}:");
+            if has_active_run(self.seen, thread_id) || has_pending_request(self.seen, thread_id) {
+                self.seen
+                    .retain(|k| !k.starts_with(&active_prefix) && !k.starts_with(&hb_prefix));
+                continue;
+            }
+
+            let exact_active = format!("{active_prefix}{}", watch.activity);
+            let already_active = self.seen.contains(&exact_active);
+            let last_hb_ms = self.seen.iter().find_map(|k| {
+                k.strip_prefix(&hb_prefix)
+                    .and_then(|raw| raw.parse::<i64>().ok())
+            });
+            let heartbeat_due = !already_active
+                || last_hb_ms.is_none_or(|ts| now_ms.saturating_sub(ts) >= PR_WATCH_HEARTBEAT_MS);
+
+            if heartbeat_due {
+                let ctx = resolve_thread_context(
+                    self.connection,
+                    thread_id,
+                    &mut self.thread_cache,
+                    &mut self.project_cache,
+                );
+                emit_thread_context(thread_id, &ctx, &Value::Null, self.seen, &mut self.out);
+                update_thread_state(self.seen, &active_prefix, &watch.activity);
+                update_thread_state(self.seen, &hb_prefix, &now_ms.to_string());
+                self.out.push(StoreEvent {
+                    session: thread_id.clone(),
+                    event: ParsedEvent::Waiting {
+                        activity: watch.activity.clone(),
+                        started_at_ms: watch.started_at_ms,
+                    },
+                });
+            }
+        }
+
+        let ended_threads: Vec<String> = self
+            .seen
+            .iter()
+            .filter_map(|k| {
+                let rest = k.strip_prefix("pr_watch_active:")?;
+                let (thread_id, _) = rest.rsplit_once(':')?;
+                (!active_watches.contains_key(thread_id)).then(|| thread_id.to_string())
+            })
+            .collect();
+
+        for thread_id in ended_threads {
+            let active_prefix = format!("pr_watch_active:{thread_id}:");
+            let hb_prefix = format!("pr_watch_hb:{thread_id}:");
+            self.seen
+                .retain(|k| !k.starts_with(&active_prefix) && !k.starts_with(&hb_prefix));
+            if has_active_run(self.seen, &thread_id) || has_pending_request(self.seen, &thread_id) {
+                continue;
+            }
+            let already_updated = self.out.iter().any(|ev| {
+                ev.session == thread_id
+                    && matches!(
+                        ev.event,
+                        ParsedEvent::TaskStarted { .. }
+                            | ParsedEvent::Thinking { .. }
+                            | ParsedEvent::ToolStarted { .. }
+                            | ParsedEvent::TrackedToolStarted { .. }
+                            | ParsedEvent::WaitingForInput { .. }
+                            | ParsedEvent::Waiting { .. }
+                            | ParsedEvent::Completed
+                    )
+            });
+            if !already_updated {
+                self.out.push(StoreEvent {
+                    session: thread_id,
+                    event: ParsedEvent::WaitEnded,
+                });
+            }
+        }
+    }
+}
+
+fn load_active_run_threads(connection: &Connection) -> Option<HashSet<String>> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT DISTINCT thread_id FROM orchestration_v2_projection_runs \
+             WHERE status IN ('preparing', 'starting', 'running')",
+        )
+        .ok()?;
+    let mut rows = stmt.query([]).ok()?;
+    let mut active = HashSet::new();
+    while let Ok(Some(row)) = rows.next() {
+        if let Some(thread_id) = column_text_opt(row, "thread_id").filter(|s| !s.is_empty()) {
+            active.insert(thread_id);
+        }
+    }
+    Some(active)
+}
+
+fn load_active_pr_watches(connection: &Connection, now_ms: i64) -> HashMap<String, ActivePrWatch> {
+    let queries = [
+        "SELECT thread_id, updated_at, payload_json \
+         FROM orchestration_v2_projection_threads \
+         WHERE archived_at IS NULL AND deleted_at IS NULL",
+        "SELECT thread_id, payload_json FROM orchestration_v2_projection_threads",
+    ];
+    let mut raw_rows: Vec<(String, Option<String>, String)> = Vec::new();
+    for query in queries {
+        let Ok(mut stmt) = connection.prepare(query) else {
+            continue;
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            continue;
+        };
+        while let Ok(Some(row)) = rows.next() {
+            let Some(thread_id) = column_text_opt(row, "thread_id").filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(payload_json) = column_text_opt(row, "payload_json") else {
+                continue;
+            };
+            if !payload_json.contains("\"watch\"") {
+                continue;
+            }
+            let updated_at = column_text_opt(row, "updated_at");
+            raw_rows.push((thread_id, updated_at, payload_json));
+        }
+        break;
+    }
+
+    let mut out = HashMap::new();
+    for (thread_id, updated_at, payload_json) in raw_rows {
+        let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
+            continue;
+        };
+        if payload.get("archivedAt").is_some_and(|v| !v.is_null())
+            || payload.get("deletedAt").is_some_and(|v| !v.is_null())
+        {
+            continue;
+        }
+        if let Some(watch) = extract_active_pr_watch(&payload, updated_at.as_deref(), now_ms) {
+            out.insert(thread_id, watch);
+        }
+    }
+    out
+}
+
+fn extract_active_pr_watch(
+    thread_payload: &Value,
+    updated_at: Option<&str>,
+    now_ms: i64,
+) -> Option<ActivePrWatch> {
+    let mut candidates: Vec<&Value> = Vec::new();
+    if let Some(prs) = thread_payload.get("pullRequests").and_then(Value::as_array) {
+        candidates.extend(prs.iter());
+    }
+    if let Some(linked) = thread_payload
+        .get("linkedPullRequest")
+        .filter(|v| v.is_object())
+    {
+        let linked_num = linked.get("number").and_then(Value::as_u64);
+        let duplicate = linked_num.is_some_and(|num| {
+            candidates
+                .iter()
+                .any(|pr| pr.get("number").and_then(Value::as_u64) == Some(num))
+        });
+        if !duplicate {
+            candidates.push(linked);
+        }
+    }
+
+    let mut numbers: Vec<u64> = Vec::new();
+    let mut watched_count: usize = 0;
+    let mut earliest_start_ms: Option<i64> = None;
+    let mut latest_activity_ms: Option<i64> = None;
+
+    for pr in candidates {
+        let Some(watch) = pr.get("watch").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let snapshot = pr.get("snapshot").filter(|v| v.is_object());
+        if let Some(state) = snapshot
+            .and_then(|s| s.get("state"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            && !state.eq_ignore_ascii_case("open")
+        {
+            continue;
+        }
+
+        watched_count += 1;
+        if let Some(num) = pr.get("number").and_then(Value::as_u64) {
+            numbers.push(num);
+        }
+        let started_ms = watch.get("startedAt").and_then(timestamp_ms);
+        if let Some(ts) = started_ms {
+            earliest_start_ms = Some(earliest_start_ms.map_or(ts, |cur| cur.min(ts)));
+            latest_activity_ms = Some(latest_activity_ms.map_or(ts, |cur| cur.max(ts)));
+        }
+        for ts in [
+            snapshot
+                .and_then(|s| s.get("syncedAt"))
+                .and_then(timestamp_ms),
+            snapshot
+                .and_then(|s| s.get("updatedAt"))
+                .and_then(timestamp_ms),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            latest_activity_ms = Some(latest_activity_ms.map_or(ts, |cur| cur.max(ts)));
+        }
+    }
+
+    if watched_count == 0 {
+        return None;
+    }
+
+    let freshness_ms = latest_activity_ms
+        .or_else(|| updated_at.and_then(parse_timestamp_str))
+        .or_else(|| thread_payload.get("updatedAt").and_then(timestamp_ms));
+    if freshness_ms.is_some_and(|ts| now_ms.saturating_sub(ts) > PR_WATCH_STALE_MS) {
+        return None;
+    }
+
+    numbers.sort_unstable();
+    numbers.dedup();
+    let activity = if watched_count > 1 || numbers.len() > 1 {
+        format!("Watching {} PRs", watched_count.max(numbers.len()))
+    } else if let Some(&num) = numbers.first() {
+        format!("Watching PR #{num}")
+    } else {
+        "Watching pull request".to_string()
+    };
+
+    Some(ActivePrWatch {
+        activity,
+        started_at_ms: earliest_start_ms.or(freshness_ms),
+    })
 }
 
 fn parse_cursor(seen: &HashSet<String>) -> Option<(&'static str, i64)> {
@@ -780,6 +1101,9 @@ fn translate_event(
             ) {
                 if !run_id.is_empty() {
                     seen.remove(&format!("run_waiting:{run_id}"));
+                    if !seen.insert(format!("run_completed:{run_id}")) {
+                        return Vec::new();
+                    }
                 }
                 vec![ParsedEvent::Completed]
             } else {
@@ -1841,5 +2165,255 @@ mod tests {
             &mut seen,
         );
         assert!(duplicate.is_empty());
+
+        // Duplicate post-checkpoint completed updates for the same run emit Completed once.
+        let done_first = translate_event(
+            "run.updated",
+            &serde_json::json!({"id": "run-1", "status": "completed"}),
+            Some(5_000),
+            5_000,
+            &mut seen,
+        );
+        assert_eq!(done_first, vec![ParsedEvent::Completed]);
+        let done_dup = translate_event(
+            "run.updated",
+            &serde_json::json!({"id": "run-1", "status": "completed"}),
+            Some(5_020),
+            5_020,
+            &mut seen,
+        );
+        assert!(done_dup.is_empty());
+    }
+
+    #[test]
+    fn polls_pr_watch_lifecycle_heartbeat_wake_and_stop() {
+        let tmp = TempDb::new("pr-watch-lifecycle");
+        let conn = tmp.conn();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                status TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES (?1, ?2)",
+            rusqlite::params!["proj-1", r"C:\Users\Alice\Documents\Discodex"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                "thread-1",
+                "proj-1",
+                r#"{"id":"thread-1","modelSelection":{"model":"gemini-4-neon"},"pullRequests":[{"number":16,"snapshot":{"state":"open","syncedAt":"2026-12-06T14:01:09.000Z"},"watch":{"startedAt":"2026-12-06T14:01:06.000Z","until":"merged"}}]}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, status) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["run-1", "thread-1", "running"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "evt-1",
+                "thread",
+                "thread-1",
+                "run.created",
+                "2026-12-06T14:00:00.000Z",
+                r#"{"id":"run-1","threadId":"thread-1","status":"running","startedAt":"2026-12-06T14:00:00.000Z"}"#
+            ],
+        )
+        .unwrap();
+
+        let t0 = parse_timestamp_str("2026-12-06T14:01:10.000Z").unwrap();
+        let watch_start = parse_timestamp_str("2026-12-06T14:01:06.000Z").unwrap();
+        let mut seen = HashSet::new();
+
+        // While the run is active, PR watch does not override running state.
+        let initial = poll_at(&tmp.path, &mut seen, t0);
+        assert!(
+            initial
+                .iter()
+                .any(|e| matches!(e.event, ParsedEvent::TaskStarted { .. }))
+        );
+        assert!(
+            !initial
+                .iter()
+                .any(|e| matches!(e.event, ParsedEvent::Waiting { .. }))
+        );
+
+        // Turn finishes while PR watch is active -> transitions to Waiting without Completed.
+        conn.execute(
+            "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run-1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "evt-2",
+                "thread",
+                "thread-1",
+                "run.updated",
+                "2026-12-06T14:01:14.000Z",
+                r#"{"id":"run-1","threadId":"thread-1","status":"completed"}"#
+            ],
+        )
+        .unwrap();
+        let waiting = poll_at(&tmp.path, &mut seen, t0 + 5_000);
+        assert!(
+            !waiting
+                .iter()
+                .any(|e| matches!(e.event, ParsedEvent::Completed))
+        );
+        assert!(waiting.iter().any(|e| matches!(
+            &e.event,
+            ParsedEvent::Waiting { activity, started_at_ms }
+                if activity == "Watching PR #16" && *started_at_ms == Some(watch_start)
+        )));
+
+        // Next 2s poll stays quiet; 60s later emits a keepalive heartbeat.
+        assert!(poll_at(&tmp.path, &mut seen, t0 + 7_000).is_empty());
+        let heartbeat = poll_at(&tmp.path, &mut seen, t0 + 66_000);
+        assert!(heartbeat.iter().any(|e| matches!(
+            &e.event,
+            ParsedEvent::Waiting { activity, .. } if activity == "Watching PR #16"
+        )));
+
+        // PR watch wakes a new run -> transitions to TaskStarted without WaitEnded.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, status) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["run-2", "thread-1", "running"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "evt-3",
+                "thread",
+                "thread-1",
+                "run.created",
+                "2026-12-06T14:03:00.000Z",
+                r#"{"id":"run-2","threadId":"thread-1","status":"starting","requestedAt":"2026-12-06T14:03:00.000Z"}"#
+            ],
+        )
+        .unwrap();
+        let woke = poll_at(&tmp.path, &mut seen, t0 + 110_000);
+        assert!(
+            woke.iter()
+                .any(|e| matches!(e.event, ParsedEvent::TaskStarted { .. }))
+        );
+        assert!(
+            !woke
+                .iter()
+                .any(|e| matches!(e.event, ParsedEvent::WaitEnded))
+        );
+
+        // Wake run completes and watch is still active -> returns to Waiting.
+        conn.execute(
+            "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run-2'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "evt-4",
+                "thread",
+                "thread-1",
+                "run.updated",
+                "2026-12-06T14:04:00.000Z",
+                r#"{"id":"run-2","threadId":"thread-1","status":"completed"}"#
+            ],
+        )
+        .unwrap();
+        let back_to_wait = poll_at(&tmp.path, &mut seen, t0 + 170_000);
+        assert!(
+            !back_to_wait
+                .iter()
+                .any(|e| matches!(e.event, ParsedEvent::Completed))
+        );
+        assert!(back_to_wait.iter().any(|e| matches!(
+            &e.event,
+            ParsedEvent::Waiting { activity, .. } if activity == "Watching PR #16"
+        )));
+
+        // Stopping the watch while idle emits WaitEnded (not Completed).
+        conn.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = ?1 WHERE thread_id = 'thread-1'",
+            rusqlite::params![
+                r#"{"id":"thread-1","modelSelection":{"model":"gemini-4-neon"},"pullRequests":[{"number":16,"snapshot":{"state":"open"},"watch":null}]}"#
+            ],
+        )
+        .unwrap();
+        let stopped = poll_at(&tmp.path, &mut seen, t0 + 175_000);
+        assert!(
+            stopped
+                .iter()
+                .any(|e| matches!(e.event, ParsedEvent::WaitEnded))
+        );
+        assert!(
+            !stopped
+                .iter()
+                .any(|e| matches!(e.event, ParsedEvent::Completed))
+        );
+    }
+
+    #[test]
+    fn cold_start_picks_up_fresh_pr_watch_and_ignores_stale_or_merged() {
+        let tmp = TempDb::new("pr-watch-cold-start");
+        let conn = tmp.conn();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES (?1, ?2)",
+            rusqlite::params!["proj-1", r"C:\Users\Alice\Documents\Discodex"],
+        )
+        .unwrap();
+        // Active watch started 25m ago but synced 4m ago -> picked up on cold start.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                "thread-live",
+                "proj-1",
+                r#"{"id":"thread-live","pullRequests":[{"number":16,"snapshot":{"state":"open","syncedAt":"2026-12-06T14:26:00.000Z"},"watch":{"startedAt":"2026-12-06T14:05:00.000Z"}}]}"#
+            ],
+        )
+        .unwrap();
+        // Stale watch synced 2 hours ago -> ignored.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                "thread-stale",
+                "proj-1",
+                r#"{"id":"thread-stale","pullRequests":[{"number":15,"snapshot":{"state":"open","syncedAt":"2026-12-06T12:00:00.000Z"},"watch":{"startedAt":"2026-12-06T11:55:00.000Z"}}]}"#
+            ],
+        )
+        .unwrap();
+        // Merged PR -> ignored even if watch object lingers.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                "thread-merged",
+                "proj-1",
+                r#"{"id":"thread-merged","pullRequests":[{"number":14,"snapshot":{"state":"merged","syncedAt":"2026-12-06T14:29:00.000Z"},"watch":{"startedAt":"2026-12-06T14:00:00.000Z"}}]}"#
+            ],
+        )
+        .unwrap();
+
+        let now = parse_timestamp_str("2026-12-06T14:30:00.000Z").unwrap();
+        let mut seen = HashSet::new();
+        let polled = poll_at(&tmp.path, &mut seen, now);
+        assert!(polled.iter().any(|e| {
+            e.session == "thread-live"
+                && matches!(
+                    &e.event,
+                    ParsedEvent::Waiting { activity, .. } if activity == "Watching PR #16"
+                )
+        }));
+        assert!(!polled.iter().any(|e| e.session == "thread-stale"));
+        assert!(!polled.iter().any(|e| e.session == "thread-merged"));
     }
 }

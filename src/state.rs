@@ -10,9 +10,19 @@ use crate::{
 };
 
 const TERMINAL_DEBOUNCE_MS: i64 = 4_000;
+const WAITING_STALE_MULTIPLIER: i64 = 10;
+
+fn session_max_age_ms(phase: Phase, base_max_age_ms: i64) -> i64 {
+    if phase == Phase::Waiting {
+        base_max_age_ms.saturating_mul(WAITING_STALE_MULTIPLIER)
+    } else {
+        base_max_age_ms
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
+    Waiting,
     Thinking,
     RunningTools,
     WaitingForInput,
@@ -21,6 +31,7 @@ pub enum Phase {
 impl Phase {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Waiting => "Waiting",
             Self::Thinking => "Thinking",
             Self::RunningTools => "Running tools",
             Self::WaitingForInput => "Needs input",
@@ -29,9 +40,10 @@ impl Phase {
 
     pub fn priority_rank(self) -> u8 {
         match self {
-            Self::WaitingForInput => 2,
-            Self::RunningTools => 1,
-            Self::Thinking => 0,
+            Self::WaitingForInput => 3,
+            Self::RunningTools => 2,
+            Self::Thinking => 1,
+            Self::Waiting => 0,
         }
     }
 }
@@ -54,6 +66,8 @@ struct SessionState {
     agent: Option<String>,
     reasoning: Option<String>,
     active_tools: HashMap<String, ToolActivity>,
+    background_tasks: HashMap<String, String>,
+    pending_daemon_tasks: usize,
     steps: Vec<StepItem>,
     step_ids: Vec<Option<String>>,
     next_task_id: usize,
@@ -78,6 +92,8 @@ impl Default for SessionState {
             agent: None,
             reasoning: None,
             active_tools: HashMap::new(),
+            background_tasks: HashMap::new(),
+            pending_daemon_tasks: 0,
             steps: Vec::new(),
             step_ids: Vec::new(),
             next_task_id: 0,
@@ -105,6 +121,29 @@ impl SessionState {
         self.active_tools
             .values()
             .find(|activity| activity.label == "Waiting for input")
+    }
+
+    fn background_wait_label(&self) -> Option<String> {
+        let count = self.background_tasks.len();
+        if count == 0 {
+            return None;
+        }
+        if count == 1 {
+            return self.background_tasks.values().next().cloned();
+        }
+        let mut unique = self.background_tasks.values();
+        let first = unique.next().map(String::as_str).unwrap_or("");
+        if unique.all(|label| label == first) {
+            let plural = match first {
+                "Waiting on timer" => format!("Waiting on {count} timers"),
+                "Waiting on subagent" => format!("Waiting on {count} subagents"),
+                "Waiting on background task" => format!("Waiting on {count} background tasks"),
+                _ => first.to_string(),
+            };
+            Some(plural)
+        } else {
+            Some(format!("Waiting on {count} background tasks"))
+        }
     }
     fn start_tool(&mut self, activity: ToolActivity, now_ms: i64) {
         self.active = true;
@@ -258,6 +297,7 @@ impl ActivityState {
             }
             ParsedEvent::TaskStarted { started_at_ms } => {
                 session.active_tools.clear();
+                session.pending_daemon_tasks = 0;
                 session.clear_steps();
                 session.active = true;
                 session.stale_expired = false;
@@ -287,6 +327,66 @@ impl ActivityState {
                 session.touch_active(now_ms);
                 session.phase = Phase::WaitingForInput;
                 session.activity = activity;
+            }
+            ParsedEvent::Waiting {
+                activity,
+                started_at_ms,
+            } => {
+                session.active_tools.clear();
+                session.current_file = None;
+                session.current_language = None;
+                session.reasoning = None;
+                session.active = true;
+                session.stale_expired = false;
+                session.phase = Phase::Waiting;
+                session.activity = activity;
+                if let Some(started) = started_at_ms {
+                    session.started_at_ms = started;
+                } else if session.started_at_ms == 0 {
+                    session.started_at_ms = now_ms;
+                }
+                session.last_activity_ms = now_ms;
+                session.terminal_deadline_ms = None;
+            }
+            ParsedEvent::WaitEnded => {
+                if session.active && session.phase == Phase::Waiting {
+                    session.active_tools.clear();
+                    session.background_tasks.clear();
+                    session.pending_daemon_tasks = 0;
+                    session.clear_steps();
+                    session.active = false;
+                    session.stale_expired = false;
+                    session.terminal_deadline_ms = None;
+                    session.last_activity_ms = now_ms;
+                    session.reasoning = None;
+                }
+            }
+            ParsedEvent::DaemonToolStarted => {
+                session.pending_daemon_tasks = session.pending_daemon_tasks.saturating_add(1);
+            }
+            ParsedEvent::BackgroundTaskStarted { task_id, activity } => {
+                if session.pending_daemon_tasks > 0 {
+                    session.pending_daemon_tasks -= 1;
+                } else {
+                    session.touch_active(now_ms);
+                    session.background_tasks.insert(task_id, activity);
+                }
+            }
+            ParsedEvent::BackgroundTaskFinished { task_id } => {
+                session.background_tasks.remove(&task_id);
+            }
+            ParsedEvent::BackgroundTasksCleared => {
+                session.background_tasks.clear();
+                session.pending_daemon_tasks = 0;
+                if session.active && session.phase == Phase::Waiting {
+                    session.active_tools.clear();
+                    session.clear_steps();
+                    session.active = false;
+                    session.stale_expired = false;
+                    session.terminal_deadline_ms = None;
+                    session.last_activity_ms = now_ms;
+                    session.reasoning = None;
+                }
             }
             ParsedEvent::ToolStarted { activity } => {
                 session.start_tool(activity, now_ms);
@@ -377,17 +477,31 @@ impl ActivityState {
                 }
             }
             ParsedEvent::TerminalCandidate => {
+                session.pending_daemon_tasks = 0;
                 if session.active {
-                    session.phase = Phase::Thinking;
-                    session.activity = "Wrapping up".to_string();
-                    session.last_activity_ms = now_ms;
-                    session.terminal_deadline_ms = Some(now_ms + TERMINAL_DEBOUNCE_MS);
+                    if let Some(wait_activity) = session.background_wait_label() {
+                        session.active_tools.clear();
+                        session.current_file = None;
+                        session.current_language = None;
+                        session.reasoning = None;
+                        session.phase = Phase::Waiting;
+                        session.activity = wait_activity;
+                        session.last_activity_ms = now_ms;
+                        session.terminal_deadline_ms = None;
+                    } else {
+                        session.phase = Phase::Thinking;
+                        session.activity = "Wrapping up".to_string();
+                        session.last_activity_ms = now_ms;
+                        session.terminal_deadline_ms = Some(now_ms + TERMINAL_DEBOUNCE_MS);
+                    }
                 }
             }
             ParsedEvent::Completed => {
                 let can_complete = session.active || session.stale_expired;
                 let completed = can_complete.then(|| build_completed_entry(path, session, now_ms));
                 session.active_tools.clear();
+                session.background_tasks.clear();
+                session.pending_daemon_tasks = 0;
                 session.clear_steps();
                 session.active = false;
                 session.stale_expired = false;
@@ -421,9 +535,13 @@ impl ActivityState {
 
     pub fn discard_stale_active(&mut self, now_ms: i64, max_age_ms: i64) {
         for session in self.sessions.values_mut() {
-            if session.active && now_ms.saturating_sub(session.last_activity_ms) > max_age_ms {
+            let effective_max_age = session_max_age_ms(session.phase, max_age_ms);
+            if session.active && now_ms.saturating_sub(session.last_activity_ms) > effective_max_age
+            {
                 session.active = false;
                 session.stale_expired = true;
+                session.background_tasks.clear();
+                session.pending_daemon_tasks = 0;
                 session.terminal_deadline_ms = None;
             }
         }
@@ -450,7 +568,10 @@ impl ActivityState {
         self.sessions
             .values()
             .filter(|session| session.active)
-            .map(|session| session.last_activity_ms.saturating_add(max_age_ms))
+            .map(|session| {
+                let effective_max_age = session_max_age_ms(session.phase, max_age_ms);
+                session.last_activity_ms.saturating_add(effective_max_age)
+            })
             .min()
     }
 
@@ -1568,5 +1689,172 @@ mod tests {
         assert_eq!(next_turn[0].steps.len(), 1);
         assert_eq!(next_turn[0].steps[0].title, "Task C");
         assert_eq!(next_turn[0].steps[0].status, StepStatus::InProgress);
+    }
+
+    #[test]
+    fn passive_waiting_phase_ranks_below_active_work_and_ends_without_completion() {
+        let mut state = ActivityState::default();
+        let watch_path = Path::new("t3#thread-watch");
+        let work_path = Path::new("t3#thread-work");
+
+        state.apply(
+            watch_path,
+            Provider::T3Code,
+            ParsedEvent::SessionMetadata {
+                project: "Discodex".to_string(),
+                cwd: "C:\\work\\Discodex".to_string(),
+            },
+            1_000,
+        );
+        state.apply(
+            watch_path,
+            Provider::T3Code,
+            ParsedEvent::Waiting {
+                activity: "Watching PR #16".to_string(),
+                started_at_ms: Some(900),
+            },
+            1_000,
+        );
+
+        let presence = state.selected_presence().expect("waiting presence");
+        assert_eq!(presence.phase, Phase::Waiting);
+        assert_eq!(presence.activity, "Watching PR #16");
+        assert_eq!(presence.started_at_ms, 900);
+
+        // An actively thinking thread outranks a passive waiting thread.
+        state.apply(
+            work_path,
+            Provider::T3Code,
+            ParsedEvent::SessionMetadata {
+                project: "Discodex".to_string(),
+                cwd: "C:\\work\\Discodex".to_string(),
+            },
+            1_100,
+        );
+        state.apply(
+            work_path,
+            Provider::T3Code,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 1_100,
+            },
+            1_100,
+        );
+        let live = state.all_active_live_agents();
+        assert_eq!(live.len(), 2);
+        assert_eq!(live[0].phase, "Thinking");
+        assert_eq!(live[1].phase, "Waiting");
+        assert_eq!(state.selected_presence().unwrap().phase, Phase::Thinking);
+
+        // Ending the passive wait removes it without recording a completed run.
+        state.apply(watch_path, Provider::T3Code, ParsedEvent::WaitEnded, 2_000);
+        let live_after = state.all_active_live_agents();
+        assert_eq!(live_after.len(), 1);
+        assert_eq!(live_after[0].phase, "Thinking");
+        assert!(state.take_completed_live_agents().is_empty());
+    }
+
+    #[test]
+    fn antigravity_background_tasks_hold_session_in_waiting_across_turn_end_and_3m_timeout() {
+        let mut state = ActivityState::default();
+        let path = Path::new("agy/transcript.jsonl");
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 1_000,
+            },
+            1_000,
+        );
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::BackgroundTaskStarted {
+                task_id: "conv-1/task-94".to_string(),
+                activity: "Waiting on background task".to_string(),
+            },
+            2_000,
+        );
+        // Ending the turn while a background task is active enters Phase::Waiting
+        // instead of expiring in 4 seconds as Completed.
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::TerminalCandidate,
+            3_000,
+        );
+        state.expire_terminal_candidates(10_000);
+        let presence = state.selected_presence().expect("still waiting");
+        assert_eq!(presence.phase, Phase::Waiting);
+        assert_eq!(presence.activity, "Waiting on background task");
+        assert!(state.take_completed_live_agents().is_empty());
+
+        // Stays alive past the normal 3-minute timeout while waiting (up to 30m).
+        state.discard_stale_active(3_000 + 300_000, 180_000);
+        assert_eq!(state.selected_presence().unwrap().phase, Phase::Waiting);
+
+        // Background task finishes and wakes agent to Thinking; subsequent turn end completes.
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::BackgroundTaskFinished {
+                task_id: "conv-1/task-94".to_string(),
+            },
+            310_000,
+        );
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::Thinking { reasoning: None },
+            310_000,
+        );
+        assert_eq!(state.selected_presence().unwrap().phase, Phase::Thinking);
+
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::TerminalCandidate,
+            315_000,
+        );
+        state.expire_terminal_candidates(319_000);
+        assert!(state.selected_presence().is_none());
+        assert_eq!(state.take_completed_live_agents().len(), 1);
+    }
+
+    #[test]
+    fn daemon_background_task_does_not_block_normal_turn_completion() {
+        let mut state = ActivityState::default();
+        let path = Path::new("agy/daemon.jsonl");
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 1_000,
+            },
+            1_000,
+        );
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::DaemonToolStarted,
+            1_500,
+        );
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::BackgroundTaskStarted {
+                task_id: "conv-1/task-daemon".to_string(),
+                activity: "Waiting on background task".to_string(),
+            },
+            2_000,
+        );
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::TerminalCandidate,
+            3_000,
+        );
+        state.expire_terminal_candidates(7_000);
+        assert!(state.selected_presence().is_none());
+        assert_eq!(state.take_completed_live_agents().len(), 1);
     }
 }

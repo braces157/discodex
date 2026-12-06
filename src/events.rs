@@ -83,6 +83,20 @@ pub enum ParsedEvent {
     WaitingForInput {
         activity: String,
     },
+    Waiting {
+        activity: String,
+        started_at_ms: Option<i64>,
+    },
+    WaitEnded,
+    DaemonToolStarted,
+    BackgroundTaskStarted {
+        task_id: String,
+        activity: String,
+    },
+    BackgroundTaskFinished {
+        task_id: String,
+    },
+    BackgroundTasksCleared,
     ToolStarted {
         activity: ToolActivity,
     },
@@ -471,6 +485,10 @@ fn parse_antigravity_line(line: &str) -> Vec<ParsedEvent> {
             }
         }
         "PLANNER_RESPONSE" => {
+            if value.get("status").and_then(Value::as_str) == Some("CANCELED") {
+                events.push(ParsedEvent::Completed);
+                return events;
+            }
             let thinking = value.get("thinking").and_then(Value::as_str);
             let reasoning = thinking.and_then(extract_reasoning_summary);
 
@@ -484,9 +502,10 @@ fn parse_antigravity_line(line: &str) -> Vec<ParsedEvent> {
 
                 for tool in tool_calls {
                     let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+                    let lower_name = name.to_ascii_lowercase();
                     let arguments = tool_arguments(tool);
 
-                    if name.eq_ignore_ascii_case("update_steps")
+                    if lower_name == "update_steps"
                         && let Some(steps) = arguments
                             .as_ref()
                             .and_then(|args| args.get("steps"))
@@ -494,6 +513,52 @@ fn parse_antigravity_line(line: &str) -> Vec<ParsedEvent> {
                     {
                         events.push(ParsedEvent::StepsUpdated { steps });
                         continue;
+                    }
+
+                    if lower_name == "notify_user"
+                        && arguments
+                            .as_ref()
+                            .is_some_and(|args| arg_is_true(args, "BlockedOnUser"))
+                    {
+                        events.push(ParsedEvent::WaitingForInput {
+                            activity: "Waiting for input".to_string(),
+                        });
+                        continue;
+                    }
+
+                    if matches!(lower_name.as_str(), "run_command" | "schedule")
+                        && arguments
+                            .as_ref()
+                            .is_some_and(|args| arg_is_true(args, "IsDaemon"))
+                    {
+                        events.push(ParsedEvent::DaemonToolStarted);
+                    }
+
+                    if lower_name == "manage_task"
+                        && let Some(args) = arguments.as_ref()
+                        && args
+                            .get("Action")
+                            .and_then(clean_arg_str)
+                            .is_some_and(|a| a.eq_ignore_ascii_case("kill"))
+                        && let Some(task_id) = args
+                            .get("TaskId")
+                            .and_then(clean_arg_str)
+                            .filter(|s| !s.is_empty())
+                    {
+                        events.push(ParsedEvent::BackgroundTaskFinished { task_id });
+                    }
+
+                    if lower_name == "manage_subagents"
+                        && let Some(args) = arguments.as_ref()
+                        && let Some(action) = args.get("Action").and_then(clean_arg_str)
+                    {
+                        if action.eq_ignore_ascii_case("kill_all") {
+                            events.push(ParsedEvent::BackgroundTasksCleared);
+                        } else if action.eq_ignore_ascii_case("kill") {
+                            for id in extract_string_list_arg(args.get("ConversationIds")) {
+                                events.push(ParsedEvent::BackgroundTaskFinished { task_id: id });
+                            }
+                        }
                     }
 
                     if let Some(metadata) = extract_antigravity_metadata(arguments.as_ref())
@@ -522,11 +587,45 @@ fn parse_antigravity_line(line: &str) -> Vec<ParsedEvent> {
             }
         }
         "GENERIC" => {
-            if value.get("status").and_then(Value::as_str) == Some("DONE") {
+            let status = value.get("status").and_then(Value::as_str).unwrap_or("");
+            let content = value.get("content").and_then(Value::as_str).unwrap_or("");
+            let created_at_ms = value.get("created_at").and_then(timestamp_ms);
+
+            if status == "RUNNING" {
+                if let Some(task_id) = extract_background_task_id(content) {
+                    let activity = if content.contains("Task Description: Timer:")
+                        || content.contains("Task Description: Cron:")
+                    {
+                        "Waiting on timer"
+                    } else {
+                        "Waiting on background task"
+                    };
+                    events.push(ParsedEvent::BackgroundTaskStarted {
+                        task_id,
+                        activity: activity.to_string(),
+                    });
+                }
+            } else if status == "DONE" {
+                if content.contains("Waiting for a message that calls on you") {
+                    events.push(ParsedEvent::Waiting {
+                        activity: "Waiting on swarm".to_string(),
+                        started_at_ms: created_at_ms,
+                    });
+                } else {
+                    events.push(ParsedEvent::ToolFinished);
+                }
+            } else if status == "ERROR" {
                 events.push(ParsedEvent::ToolFinished);
             }
-            if let Some(content) = value.get("content").and_then(Value::as_str) {
+
+            if !content.is_empty() {
                 if let Some(conv_id) = extract_conversation_id_from_generic(content) {
+                    if content.contains("Created the following subagent") {
+                        events.push(ParsedEvent::BackgroundTaskStarted {
+                            task_id: conv_id.clone(),
+                            activity: "Waiting on subagent".to_string(),
+                        });
+                    }
                     events.push(ParsedEvent::SubagentSpawned {
                         conversation_id: conv_id,
                         agent: String::new(),
@@ -539,10 +638,106 @@ fn parse_antigravity_line(line: &str) -> Vec<ParsedEvent> {
                 }
             }
         }
+        "SYSTEM_MESSAGE" => {
+            let content = value.get("content").and_then(Value::as_str).unwrap_or("");
+            parse_antigravity_system_message(content, &mut events);
+        }
         _ => {}
     }
 
     events
+}
+
+fn arg_is_true(args: &Value, key: &str) -> bool {
+    match args.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s.trim().trim_matches('"').eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn extract_string_list_arg(raw: Option<&Value>) -> Vec<String> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let parsed_owned;
+    let arr = match raw {
+        Value::Array(items) => items,
+        Value::String(text) => {
+            let Ok(Value::Array(items)) = serde_json::from_str::<Value>(text) else {
+                return Vec::new();
+            };
+            parsed_owned = items;
+            &parsed_owned
+        }
+        _ => return Vec::new(),
+    };
+    arr.iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn extract_background_task_id(content: &str) -> Option<String> {
+    const MARKER: &str = "running as a background task with task id:";
+    let lower = content.to_ascii_lowercase();
+    let start = lower.find(MARKER)? + MARKER.len();
+    let rest = content.get(start..)?.trim_start();
+    let token = rest
+        .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        .next()
+        .filter(|s| !s.is_empty() && s.len() <= 128)?;
+    Some(token.to_string())
+}
+
+fn parse_antigravity_system_message(content: &str, events: &mut Vec<ParsedEvent>) {
+    if content.contains("All your subagents and background tasks have been stopped") {
+        events.push(ParsedEvent::BackgroundTasksCleared);
+        return;
+    }
+
+    let mut woke = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("[Message]") {
+            continue;
+        }
+        let Some(sender_pos) = trimmed.find("sender=") else {
+            continue;
+        };
+        let after_sender = &trimmed[sender_pos + "sender=".len()..];
+        let sender = after_sender.split_whitespace().next().unwrap_or("").trim();
+        if sender.is_empty() || sender.eq_ignore_ascii_case("system") {
+            continue;
+        }
+        let msg_body = trimmed
+            .find("content=")
+            .map(|idx| &trimmed[idx + "content=".len()..])
+            .unwrap_or("");
+        if sender.contains("/task-") {
+            let recurring_tick = msg_body.contains("(iteration ")
+                && !msg_body.contains("finished with result:")
+                && !msg_body.contains("stopped")
+                && !msg_body.contains("cancelled");
+            if !recurring_tick {
+                events.push(ParsedEvent::BackgroundTaskFinished {
+                    task_id: sender.to_string(),
+                });
+            }
+            woke = true;
+        } else {
+            events.push(ParsedEvent::BackgroundTaskFinished {
+                task_id: sender.to_string(),
+            });
+            woke = true;
+        }
+    }
+
+    if woke {
+        events.push(ParsedEvent::Thinking { reasoning: None });
+    }
 }
 
 fn is_internal_path(path_str: &str) -> bool {
@@ -764,6 +959,9 @@ pub(crate) fn classify_tool(name: &str, command: &str) -> &'static str {
         || name.contains("list")
     {
         return "Reading project files";
+    }
+    if name == "swarm_wait" {
+        return "Waiting on swarm";
     }
     if name == "task"
         || name.contains("agent")
@@ -2376,6 +2574,119 @@ mod tests {
         assert_eq!(
             parse_line_for(Provider::ClaudeCode, &clear_todos),
             vec![ParsedEvent::StepsUpdated { steps: Vec::new() }]
+        );
+    }
+
+    #[test]
+    fn parses_antigravity_background_tasks_timers_swarm_wait_and_wakeups() {
+        let bg_running = serde_json::json!({
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": "2026-12-06T14:23:01Z",
+            "content": "Created At: 2026-12-06T21:23:01+07:00\nTool is running as a background task with task id: conv-1/task-94\nLog output:\nPRIVATE_LOG"
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::Antigravity, &bg_running),
+            vec![ParsedEvent::BackgroundTaskStarted {
+                task_id: "conv-1/task-94".to_string(),
+                activity: "Waiting on background task".to_string(),
+            }]
+        );
+
+        let timer_running = serde_json::json!({
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": "2026-12-06T04:36:59Z",
+            "content": "Tool is running as a background task with task id: conv-1/task-62\nTask Description: Timer: 1m, Prompt: PRIVATE_PROMPT"
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::Antigravity, &timer_running),
+            vec![ParsedEvent::BackgroundTaskStarted {
+                task_id: "conv-1/task-62".to_string(),
+                activity: "Waiting on timer".to_string(),
+            }]
+        );
+
+        let swarm_wait_done = serde_json::json!({
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-06T01:21:01Z",
+            "content": "Waiting for a message that calls on you by name, or on @all posted after #5."
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::Antigravity, &swarm_wait_done),
+            vec![ParsedEvent::Waiting {
+                activity: "Waiting on swarm".to_string(),
+                started_at_ms: Some(1_796_520_061_000),
+            }]
+        );
+
+        let bg_done_msg = serde_json::json!({
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T14:23:50Z sender=conv-1/task-94 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv-1/task-94\" finished with result: ok\n</SYSTEM_MESSAGE>"
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::Antigravity, &bg_done_msg),
+            vec![
+                ParsedEvent::BackgroundTaskFinished {
+                    task_id: "conv-1/task-94".to_string(),
+                },
+                ParsedEvent::Thinking { reasoning: None },
+            ]
+        );
+
+        let server_restart = serde_json::json!({
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "[Message] timestamp=2026-12-06T14:58:59Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart."
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::Antigravity, &server_restart),
+            vec![ParsedEvent::BackgroundTasksCleared]
+        );
+
+        let daemon_call = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{
+                "name": "run_command",
+                "arguments": { "CommandLine": "npm run dev", "IsDaemon": "true" }
+            }]
+        })
+        .to_string();
+        let daemon_events = parse_line_for(Provider::Antigravity, &daemon_call);
+        assert!(daemon_events.contains(&ParsedEvent::DaemonToolStarted));
+
+        let blocked_notify = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{
+                "name": "notify_user",
+                "arguments": { "BlockedOnUser": true, "Message": "PRIVATE_MSG" }
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::Antigravity, &blocked_notify),
+            vec![ParsedEvent::WaitingForInput {
+                activity: "Waiting for input".to_string(),
+            }]
+        );
+
+        let canceled = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "CANCELED"
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::Antigravity, &canceled),
+            vec![ParsedEvent::Completed]
         );
     }
 }
