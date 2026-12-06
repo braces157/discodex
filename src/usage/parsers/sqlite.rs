@@ -23,6 +23,7 @@ pub(super) fn parse_opencode_db(path: &Path, provider: &str) -> io::Result<Parse
     let mut sequence = 0usize;
     let mut resolver = ProjectResolver::default();
     for sql in [
+        "SELECT id, directory FROM session_v2",
         "SELECT id, directory FROM session",
         "SELECT id, cwd FROM session",
     ] {
@@ -37,7 +38,6 @@ pub(super) fn parse_opencode_db(path: &Path, provider: &str) -> io::Result<Parse
                     parsed.record_project_label(sid.trim(), resolver.resolve(&dir));
                 }
             }
-            break;
         }
     }
 
@@ -466,6 +466,8 @@ pub(super) fn parse_zcode_db(path: &Path) -> io::Result<ParsedFile> {
     let mut session_context = HashMap::<String, Context>::new();
     let mut resolver = ProjectResolver::default();
     for sql in [
+        "SELECT id, directory FROM session",
+        "SELECT id, cwd FROM session",
         "SELECT id, cwd FROM sessions",
         "SELECT id, workspace_path FROM sessions",
         "SELECT id, directory FROM sessions",
@@ -475,14 +477,13 @@ pub(super) fn parse_zcode_db(path: &Path) -> io::Result<ParsedFile> {
         {
             while let Ok(Some(row)) = rows.next() {
                 if let Some(sid) = crate::sources::column_text_opt(row, "id")
-                    && let Some(dir) = crate::sources::column_text_opt(row, "cwd")
+                    && let Some(dir) = crate::sources::column_text_opt(row, "directory")
+                        .or_else(|| crate::sources::column_text_opt(row, "cwd"))
                         .or_else(|| crate::sources::column_text_opt(row, "workspace_path"))
-                        .or_else(|| crate::sources::column_text_opt(row, "directory"))
                 {
                     parsed.record_project_label(sid.trim(), resolver.resolve(&dir));
                 }
             }
-            break;
         }
     }
 

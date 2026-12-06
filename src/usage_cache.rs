@@ -127,15 +127,21 @@ pub fn cache_file_stamp(cache_path: &Path) -> Option<CacheStamp> {
         .map(|meta| (meta.len(), meta.modified().ok()))
 }
 
-/// Returns true if `candidate` represents a newer observation than `(current_refreshed_at_ms, current_generation)`.
+/// Returns true if `candidate` represents a newer observation than the currently displayed bundle.
 pub fn is_newer_bundle(
+    current_archive_revision: u64,
     current_refreshed_at_ms: i64,
     current_generation: u64,
     candidate: &CachedUsage,
 ) -> bool {
+    let candidate_rev = candidate.bundle.all.archive.archive_revision;
     let candidate_ms = candidate.bundle.refreshed_at_ms();
-    candidate_ms > current_refreshed_at_ms
-        || (candidate_ms == current_refreshed_at_ms && candidate.generation > current_generation)
+    (candidate_rev, candidate_ms, candidate.generation)
+        > (
+            current_archive_revision,
+            current_refreshed_at_ms,
+            current_generation,
+        )
 }
 
 /// Loads and validates `cache_path` against schema version, `expected_scope_key`, and today's local date.
@@ -202,12 +208,20 @@ pub fn publish_cache(
     let local_date = local_date_for_ms(bundle.refreshed_at_ms()).unwrap_or_else(current_local_date);
     let _guard = CacheMutexGuard::acquire(scope_key)?;
     let existing = load_cache_any_date(cache_path, scope_key);
-    if let Some(existing) = &existing
-        && (existing.local_date > local_date
-            || (existing.local_date == local_date
-                && existing.bundle.refreshed_at_ms() > bundle.refreshed_at_ms()))
-    {
-        return Ok(PublishOutcome::Superseded(existing.clone()));
+    if let Some(existing) = &existing {
+        let existing_key = (
+            existing.local_date.as_str(),
+            existing.bundle.all.archive.archive_revision,
+            existing.bundle.refreshed_at_ms(),
+        );
+        let candidate_key = (
+            local_date.as_str(),
+            bundle.all.archive.archive_revision,
+            bundle.refreshed_at_ms(),
+        );
+        if existing_key > candidate_key {
+            return Ok(PublishOutcome::Superseded(existing.clone()));
+        }
     }
     let generation = existing
         .as_ref()

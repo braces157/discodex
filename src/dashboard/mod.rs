@@ -424,7 +424,12 @@ impl Dashboard {
 
     fn apply_cached_bundle(&mut self, cached: CachedUsage) -> bool {
         let is_newer = self.bundle.as_ref().is_none_or(|current| {
-            usage_cache::is_newer_bundle(current.refreshed_at_ms(), self.cache_generation, &cached)
+            usage_cache::is_newer_bundle(
+                current.all.archive.archive_revision,
+                current.refreshed_at_ms(),
+                self.cache_generation,
+                &cached,
+            )
         });
         if !is_newer {
             return false;

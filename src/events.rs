@@ -302,6 +302,22 @@ pub(crate) fn extract_antigravity_cwd_from_value(value: &Value) -> Option<String
     match value.get("type").and_then(Value::as_str).unwrap_or("") {
         "PLANNER_RESPONSE" => {
             let tool_calls = value.get("tool_calls").and_then(Value::as_array)?;
+            // Prefer explicit `Cwd`/`cwd` across all tool calls before falling back to
+            // inferring a project root from file arguments (e.g. a scratch file read).
+            for tool in tool_calls {
+                let arguments = tool_arguments(tool);
+                if let Some(obj) = arguments.as_ref() {
+                    for key in ["Cwd", "cwd"] {
+                        if let Some(cwd_str) = obj.get(key).and_then(clean_arg_str)
+                            && is_absolute_like(&cwd_str)
+                            && !is_internal_path(&cwd_str)
+                            && project_name(&cwd_str).is_some()
+                        {
+                            return Some(cwd_str);
+                        }
+                    }
+                }
+            }
             for tool in tool_calls {
                 let arguments = tool_arguments(tool);
                 if let Some(ParsedEvent::SessionMetadata { cwd, .. }) =

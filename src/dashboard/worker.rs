@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     io,
     path::PathBuf,
     process::Command as ProcessCommand,
@@ -12,11 +13,16 @@ use crate::{
     usage_cache::{self, CACHE_SCHEMA_VERSION, CachedUsage, PublishOutcome},
 };
 
+#[derive(Clone, Copy)]
+enum ArchiveOp {
+    Save,
+    Purge,
+}
+
 #[derive(Default)]
 struct PendingWork {
     scan: bool,
-    save_snapshot: bool,
-    purge_archive: bool,
+    archive_ops: VecDeque<ArchiveOp>,
     edit_rates: bool,
 }
 
@@ -50,14 +56,11 @@ impl Worker {
                 let mut generation =
                     usage_cache::load_cache(&cache_path, &scope_key).map_or(0, |c| c.generation);
                 loop {
-                    let (scan, save_snapshot, purge_archive, edit) = {
+                    let (scan, archive_ops, edit) = {
                         let (lock, ready) = &*work;
                         let mut pending =
                             lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        while !pending.scan
-                            && !pending.save_snapshot
-                            && !pending.purge_archive
-                            && !pending.edit_rates
+                        while !pending.scan && pending.archive_ops.is_empty() && !pending.edit_rates
                         {
                             pending = ready
                                 .wait(pending)
@@ -65,8 +68,7 @@ impl Worker {
                         }
                         (
                             std::mem::take(&mut pending.scan),
-                            std::mem::take(&mut pending.save_snapshot),
-                            std::mem::take(&mut pending.purge_archive),
+                            std::mem::take(&mut pending.archive_ops),
                             std::mem::take(&mut pending.edit_rates),
                         )
                     };
@@ -83,16 +85,16 @@ impl Worker {
                             break;
                         }
                     }
-                    if save_snapshot || purge_archive {
-                        let op_result = if purge_archive {
-                            scanner
+                    let mut disconnected = false;
+                    for op in archive_ops {
+                        let op_result = match op {
+                            ArchiveOp::Purge => scanner
                                 .purge_archive()
                                 .map(|bundle| {
                                     ("Cleared saved snapshot archive.".to_owned(), bundle)
                                 })
-                                .map_err(|err| format!("Could not purge archive: {err}"))
-                        } else {
-                            scanner
+                                .map_err(|err| format!("Could not purge archive: {err}")),
+                            ArchiveOp::Save => scanner
                                 .save_snapshot()
                                 .map(|bundle| {
                                     let count = bundle.all.archive.saved_sessions;
@@ -105,7 +107,7 @@ impl Worker {
                                         bundle,
                                     )
                                 })
-                                .map_err(|err| format!("Could not save snapshot: {err}"))
+                                .map_err(|err| format!("Could not save snapshot: {err}")),
                         };
                         match op_result {
                             Ok((notice, bundle)) => {
@@ -143,15 +145,20 @@ impl Worker {
                                 if send.send(Update::Bundle(Box::new(cached))).is_err()
                                     || send.send(Update::ArchiveNotice(Ok(notice))).is_err()
                                 {
+                                    disconnected = true;
                                     break;
                                 }
                             }
                             Err(err) => {
                                 if send.send(Update::ArchiveNotice(Err(err))).is_err() {
+                                    disconnected = true;
                                     break;
                                 }
                             }
                         }
+                    }
+                    if disconnected {
+                        break;
                     }
                     if scan {
                         let rates_fp = usage_cache::rates_fingerprint(&rates_path);
@@ -225,7 +232,8 @@ impl Worker {
         let (lock, ready) = &*self.pending;
         lock.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .save_snapshot = true;
+            .archive_ops
+            .push_back(ArchiveOp::Save);
         ready.notify_one();
     }
 
@@ -233,7 +241,8 @@ impl Worker {
         let (lock, ready) = &*self.pending;
         lock.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .purge_archive = true;
+            .archive_ops
+            .push_back(ArchiveOp::Purge);
         ready.notify_one();
     }
 }

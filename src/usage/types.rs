@@ -84,6 +84,8 @@ pub struct ArchiveStatus {
     pub saved_sessions: usize,
     pub saved_only_sessions: usize,
     pub last_saved_at_ms: Option<i64>,
+    #[serde(default)]
+    pub archive_revision: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

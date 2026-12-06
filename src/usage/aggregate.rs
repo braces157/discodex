@@ -9,7 +9,7 @@ use chrono::{Datelike, Local, TimeZone, Timelike};
 use super::{
     pricing::{RateIndex, estimate_cache_savings, estimate_usage},
     project::UNASSIGNED_PROJECT,
-    store::{ArchivedSession, opaque_session_id},
+    store::ArchivedSession,
     types::{
         ArchiveStatus, CachedFile, ClaudeResponse, ClaudeResponseId, Context, HOUR_MS,
         ProjectSummary, Record, RecordKind, SessionSummary, TokenUsage, UsageDay, UsageHour,
@@ -26,10 +26,33 @@ pub(crate) struct CollectedSession<'a> {
     pub(crate) records: Vec<(&'a str, &'a Record)>,
 }
 
-pub(crate) fn reconcile_claude(cache: &BTreeMap<(String, PathBuf), CachedFile>) -> Vec<Record> {
+pub(crate) fn reconcile_claude(
+    cache: &BTreeMap<(String, PathBuf), CachedFile>,
+    archived_sessions: &[ArchivedSession],
+) -> Vec<Record> {
     let mut claude = BTreeMap::<ClaudeResponseId<'_>, ClaudeResponse<'_>>::new();
     for cached in cache.values() {
         for record in &cached.parsed.records {
+            if let RecordKind::ClaudeUsage { id, request_id, .. } = &record.kind {
+                let identity = match request_id {
+                    Some(request) => ClaudeResponseId::Request(id, request),
+                    None => ClaudeResponseId::Session(&record.session, id),
+                };
+                claude
+                    .entry(identity)
+                    .or_insert(ClaudeResponse {
+                        first: record,
+                        revision: record,
+                    })
+                    .observe(record);
+            }
+        }
+    }
+    for archived in archived_sessions {
+        if archived.provider != "claude-code" {
+            continue;
+        }
+        for record in &archived.records {
             if let RecordKind::ClaudeUsage { id, request_id, .. } = &record.kind {
                 let identity = match request_id {
                     Some(request) => ClaudeResponseId::Request(id, request),
@@ -58,6 +81,7 @@ pub(crate) fn collect_sorted_sessions<'a>(
 ) -> (Vec<CollectedSession<'a>>, usize) {
     let mut records = BTreeMap::<(String, String), Vec<(&'a str, &'a Record)>>::new();
     let mut projects = BTreeMap::<(String, String), String>::new();
+    let mut live_claude_sessions = BTreeSet::<String>::new();
 
     for ((provider, _), cached) in cache {
         for (sess_id, proj) in &cached.parsed.session_projects {
@@ -67,6 +91,7 @@ pub(crate) fn collect_sorted_sessions<'a>(
         }
         for record in &cached.parsed.records {
             if matches!(record.kind, RecordKind::ClaudeUsage { .. }) {
+                live_claude_sessions.insert(record.session.clone());
                 continue;
             }
             records
@@ -75,6 +100,22 @@ pub(crate) fn collect_sorted_sessions<'a>(
                 .push((provider.as_str(), record));
         }
     }
+    for archived in archived_sessions {
+        projects
+            .entry((archived.provider.clone(), archived.session_id.clone()))
+            .or_insert_with(|| archived.project.clone());
+    }
+
+    let mut live_keys = BTreeSet::new();
+    for (provider_key, session_id_key) in records.keys() {
+        live_keys.insert((provider_key.clone(), session_id_key.clone()));
+    }
+    for sess_id in &live_claude_sessions {
+        live_keys.insert(("claude-code".to_owned(), sess_id.clone()));
+    }
+
+    // Reconciled Claude records span both live and archived sources, so deduplicated
+    // `(message_id, request_id)` pairs are never double-counted across rotation/resume.
     for record in claude_records {
         records
             .entry(("claude-code".to_owned(), record.session.clone()))
@@ -82,31 +123,32 @@ pub(crate) fn collect_sorted_sessions<'a>(
             .push(("claude-code", record));
     }
 
-    let mut live_keys = BTreeSet::new();
     let mut collected = Vec::with_capacity(records.len() + archived_sessions.len());
+    let mut saved_only = 0usize;
     for ((provider_key, session_id_key), mut recs) in records {
         recs.sort_by_key(|(_, r)| (r.time, r.sequence));
         let Some(&(provider, first_rec)) = recs.first() else {
             continue;
         };
-        let session_id = first_rec.session.as_str();
-        let opaque_id = opaque_session_id(provider, session_id);
+        let opaque_id = first_rec.session.clone();
+        let is_archived_only = !live_keys.contains(&(provider_key.clone(), session_id_key.clone()));
+        if is_archived_only {
+            saved_only += 1;
+        }
         let project = projects
             .get(&(provider_key.clone(), session_id_key.clone()))
             .cloned()
             .unwrap_or_else(|| UNASSIGNED_PROJECT.to_owned());
-        live_keys.insert((provider_key.clone(), opaque_id.clone()));
         collected.push(CollectedSession {
             provider,
             opaque_id,
             session_key: format!("{provider_key}/{session_id_key}"),
             project,
-            archived: false,
+            archived: is_archived_only,
             records: recs,
         });
     }
 
-    let mut saved_only = 0usize;
     for archived in archived_sessions {
         let key = (archived.provider.clone(), archived.session_id.clone());
         if live_keys.contains(&key) {
@@ -115,6 +157,7 @@ pub(crate) fn collect_sorted_sessions<'a>(
         let mut recs: Vec<(&'a str, &'a Record)> = archived
             .records
             .iter()
+            .filter(|r| !matches!(r.kind, RecordKind::ClaudeUsage { .. }))
             .map(|r| (archived.provider.as_str(), r))
             .collect();
         if recs.is_empty() {
@@ -229,8 +272,14 @@ pub(crate) fn aggregate_period(
             .partial_cmp(&a_cost)
             .unwrap_or(Ordering::Equal)
             .then_with(|| {
-                let a_tok = a.input_tokens.unwrap_or(0) + a.output_tokens.unwrap_or(0);
-                let b_tok = b.input_tokens.unwrap_or(0) + b.output_tokens.unwrap_or(0);
+                let a_tok = a
+                    .input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(a.output_tokens.unwrap_or(0));
+                let b_tok = b
+                    .input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(b.output_tokens.unwrap_or(0));
                 b_tok.cmp(&a_tok)
             })
             .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
@@ -361,7 +410,15 @@ impl SessionAccum {
         }
     }
 
-    fn finish(self) -> SessionSummary {
+    fn finish(self) -> (SessionSummary, BTreeMap<String, (u64, u64)>) {
+        let mut collapsed_models = BTreeMap::<String, (u64, u64)>::new();
+        for ((model, _), (tok, reqs)) in &self.model_weights {
+            if !model.is_empty() {
+                let entry = collapsed_models.entry(model.clone()).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(*tok);
+                entry.1 = entry.1.saturating_add(*reqs);
+            }
+        }
         let (primary_model, effort) = self
             .model_weights
             .iter()
@@ -370,35 +427,31 @@ impl SessionAccum {
             })
             .map(|((m, e), _)| (m.clone(), e.clone()))
             .unwrap_or_default();
-        let models: Vec<String> = self
-            .model_weights
-            .keys()
-            .map(|(m, _)| m.clone())
-            .filter(|m| !m.is_empty())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        SessionSummary {
-            provider: self.provider,
-            session_id: self.session_id,
-            project: self.project,
-            primary_model,
-            effort,
-            models,
-            started_at_ms: self.started_at_ms,
-            last_seen_ms: self.last_seen_ms,
-            task_time_ms: self.task_time_ms,
-            requests: self.requests,
-            input_tokens: self.input_tokens,
-            cached_input_tokens: self.cached_input_tokens,
-            cache_write_tokens: self.cache_write_tokens,
-            output_tokens: self.output_tokens,
-            reasoning_tokens: self.reasoning_tokens,
-            estimated_cost_usd: self.estimated_cost_usd,
-            cache_savings_usd: self.cache_savings_usd,
-            cost_partial: self.cost_partial,
-            archived: self.archived,
-        }
+        let models: Vec<String> = collapsed_models.keys().cloned().collect();
+        (
+            SessionSummary {
+                provider: self.provider,
+                session_id: self.session_id,
+                project: self.project,
+                primary_model,
+                effort,
+                models,
+                started_at_ms: self.started_at_ms,
+                last_seen_ms: self.last_seen_ms,
+                task_time_ms: self.task_time_ms,
+                requests: self.requests,
+                input_tokens: self.input_tokens,
+                cached_input_tokens: self.cached_input_tokens,
+                cache_write_tokens: self.cache_write_tokens,
+                output_tokens: self.output_tokens,
+                reasoning_tokens: self.reasoning_tokens,
+                estimated_cost_usd: self.estimated_cost_usd,
+                cache_savings_usd: self.cache_savings_usd,
+                cost_partial: self.cost_partial,
+                archived: self.archived,
+            },
+            collapsed_models,
+        )
     }
 }
 
@@ -423,7 +476,7 @@ struct ProjectAccum {
 }
 
 impl ProjectAccum {
-    fn absorb(&mut self, s: &SessionSummary) {
+    fn absorb(&mut self, s: &SessionSummary, model_weights: Option<&BTreeMap<String, (u64, u64)>>) {
         self.providers.insert(s.provider.clone());
         self.sessions = self.sessions.saturating_add(1);
         self.requests = self.requests.saturating_add(s.requests);
@@ -461,7 +514,13 @@ impl ProjectAccum {
                 }
             }
             self.has_usage = true;
-            if !s.primary_model.is_empty() {
+            if let Some(weights) = model_weights {
+                for (model, (tok, reqs)) in weights {
+                    let entry = self.model_weights.entry(model.clone()).or_insert((0, 0));
+                    entry.0 = entry.0.saturating_add(*tok);
+                    entry.1 = entry.1.saturating_add(*reqs);
+                }
+            } else if !s.primary_model.is_empty() {
                 let tok = s
                     .input_tokens
                     .unwrap_or(0)
@@ -501,6 +560,43 @@ impl ProjectAccum {
             last_seen_ms: self.last_seen_ms,
         }
     }
+}
+
+/// Builds project rollups directly from a filtered subset of sessions (e.g. when a single
+/// provider chip is active in the dashboard so Projects totals match Sessions drill-down).
+pub fn projects_from_sessions(sessions: &[SessionSummary]) -> Vec<ProjectSummary> {
+    let mut projects = BTreeMap::<String, ProjectAccum>::new();
+    for s in sessions {
+        projects
+            .entry(s.project.clone())
+            .or_insert_with(|| ProjectAccum {
+                project: s.project.clone(),
+                ..ProjectAccum::default()
+            })
+            .absorb(s, None);
+    }
+    let mut out: Vec<ProjectSummary> = projects.into_values().map(ProjectAccum::finish).collect();
+    out.sort_by(|a, b| {
+        let a_cost = a.estimated_cost_usd.unwrap_or(-1.0);
+        let b_cost = b.estimated_cost_usd.unwrap_or(-1.0);
+        b_cost
+            .partial_cmp(&a_cost)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                let a_tok = a
+                    .input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(a.output_tokens.unwrap_or(0));
+                let b_tok = b
+                    .input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(b.output_tokens.unwrap_or(0));
+                b_tok.cmp(&a_tok)
+            })
+            .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
+            .then_with(|| a.project.cmp(&b.project))
+    });
+    out
 }
 
 type Rows = BTreeMap<(String, String, String), Aggregate>;
@@ -650,7 +746,7 @@ fn aggregate_session(
     }
 
     if sess_accum.requests > 0 || sess_accum.task_time_ms.is_some() {
-        let summary = sess_accum.finish();
+        let (summary, model_weights) = sess_accum.finish();
         totals
             .projects
             .entry(summary.project.clone())
@@ -658,7 +754,7 @@ fn aggregate_session(
                 project: summary.project.clone(),
                 ..ProjectAccum::default()
             })
-            .absorb(&summary);
+            .absorb(&summary, Some(&model_weights));
         totals.sessions.push(summary);
     }
 }

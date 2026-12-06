@@ -2257,3 +2257,111 @@ fn antigravity_and_deepseek_extract_project_labels_from_real_schemas() {
     assert_eq!(ds_snap.projects[0].project, "Discodex");
     assert_eq!(ds_snap.sessions[0].project, "Discodex");
 }
+
+#[test]
+fn persisted_sqlite_blobs_contain_zero_raw_conversation_ids() {
+    let fixture = Fixture::new();
+    let now = now_ms();
+    fixture.write(
+        "rollout-privacy.jsonl",
+        &[
+            json!({"timestamp": now - 2_000, "type": "session_meta", "payload": {"id": "raw-secret-conv-id-999"}}),
+            json!({"timestamp": now - 1_500, "type": "turn_context", "payload": {"model": "gpt-5.4"}}),
+            json!({"timestamp": now - 1_000, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 500, "cached_input_tokens": 100, "output_tokens": 100}}}}),
+        ],
+    );
+    let mut scanner = fixture.scanner(Provider::Codex);
+    scanner.save_snapshot().expect("save snapshot");
+
+    let conn = rusqlite::Connection::open(scanner.db_path()).expect("open db");
+    let mut stmt = conn
+        .prepare("SELECT parsed_blob FROM source_files")
+        .unwrap();
+    let blobs: Vec<Vec<u8>> = stmt
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(blobs.len(), 1);
+    let decoded = zstd::stream::decode_all(std::io::Cursor::new(&blobs[0])).unwrap();
+    let text = String::from_utf8_lossy(&decoded);
+    assert!(
+        !text.contains("raw-secret-conv-id-999"),
+        "raw conversation ID leaked into decompressed parsed_blob: {text}"
+    );
+}
+
+#[test]
+fn claude_resumed_session_deduplicates_against_archived_original_and_zcode_singular_session_table()
+{
+    let fixture = Fixture::new();
+    let now = now_ms();
+    fixture.write(
+        "orig.jsonl",
+        &[json!({
+            "type": "assistant",
+            "sessionId": "claude-orig",
+            "requestId": "req-shared-1",
+            "timestamp": now - 3_000,
+            "message": {
+                "id": "msg-shared-1",
+                "model": "claude-sonnet-4-6",
+                "usage": {"input_tokens": 100, "cache_read_input_tokens": 200, "cache_creation_input_tokens": 0, "output_tokens": 50}
+            }
+        })],
+    );
+    let mut scanner = fixture.scanner(Provider::ClaudeCode);
+    scanner.save_snapshot().expect("save original claude");
+
+    // Rotate original and create a resumed session containing the exact same (msg, req) ID.
+    fs::remove_file(fixture.0.join("orig.jsonl")).unwrap();
+    fixture.write(
+        "resumed.jsonl",
+        &[json!({
+            "type": "assistant",
+            "sessionId": "claude-resumed",
+            "requestId": "req-shared-1",
+            "timestamp": now - 1_000,
+            "message": {
+                "id": "msg-shared-1",
+                "model": "claude-sonnet-4-6",
+                "usage": {"input_tokens": 100, "cache_read_input_tokens": 200, "cache_creation_input_tokens": 0, "output_tokens": 50}
+            }
+        })],
+    );
+    let snap = scanner.scan();
+    assert_eq!(snap.rows.len(), 1);
+    assert_eq!(
+        snap.rows[0].requests, 1,
+        "shared Claude request must not double-count across archived original and live resumed log"
+    );
+    assert_eq!(snap.rows[0].input_tokens, Some(300));
+
+    // ZCode singular `session` table project attribution.
+    let zf = Fixture::new();
+    let repo = zf.0.join("ZRepo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let db_path = zf.0.join("db.sqlite");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT);
+         INSERT INTO session VALUES ('z-1', '{}');
+         CREATE TABLE model_usage (
+             id TEXT, session_id TEXT, model_id TEXT, variant TEXT,
+             started_at INTEGER, completed_at INTEGER,
+             input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER,
+             cache_creation_input_tokens INTEGER, cache_read_input_tokens INTEGER
+         );
+         INSERT INTO model_usage VALUES ('u-1', 'z-1', 'glm-5', '', {}, {}, 500, 100, 0, 0, 200);",
+        repo.to_string_lossy().replace('\'', "''"),
+        now - 2_000,
+        now - 1_000
+    ))
+    .unwrap();
+    drop(conn);
+    let zsnap = zf
+        .scanner_store(Provider::ZCode, SessionStore::Sqlite)
+        .scan();
+    assert_eq!(zsnap.projects.len(), 1);
+    assert_eq!(zsnap.projects[0].project, "ZRepo");
+}

@@ -26,11 +26,12 @@ use self::{
     discovery::{collect_source, expand_sources, supported},
     parsers::parse_source,
     pricing::{RateIndex, load_rates},
-    store::{UsageStore, db_path_from_rates, opaque_source_key},
+    store::{UsageStore, anonymize_parsed_file, db_path_from_rates, opaque_source_key},
     types::{CachedFile, MAX_FILE_BYTES, MAX_FILES, MAX_SCAN_BYTES, MAX_SCAN_RECORDS},
 };
 
 pub use self::{
+    aggregate::projects_from_sessions,
     discovery::{extra_usage_watch_roots, usage_scope_key},
     pricing::ensure_rates_file,
     types::{
@@ -118,21 +119,22 @@ impl UsageScanner {
         let prepared = self
             .prepare_scan(None)
             .expect("uncancelled usage scan must prepare");
-        let claude_records = reconcile_claude(&self.cache);
-        let (live_only, _) = collect_sorted_sessions(&self.cache, &claude_records, &[]);
+        let claude_live = reconcile_claude(&self.cache, &[]);
+        let (live_only, _) = collect_sorted_sessions(&self.cache, &claude_live, &[]);
         let to_archive = snapshot_live_sessions(&live_only, refreshed_at_ms);
 
         let store = self.ensure_store()?;
         store.save_snapshot(&to_archive, refreshed_at_ms)?;
 
-        let archived = store.load_archived_sessions();
-        let last_saved_at_ms = store.last_saved_at_ms();
+        let (archived, last_saved_at_ms, archive_revision) = store.load_archive_snapshot();
+        let claude_records = reconcile_claude(&self.cache, &archived);
         let (sessions, saved_only_sessions) =
             collect_sorted_sessions(&self.cache, &claude_records, &archived);
         let archive = ArchiveStatus {
             saved_sessions: archived.len(),
             saved_only_sessions,
             last_saved_at_ms,
+            archive_revision,
         };
         let bundle = build_bundle(&sessions, refreshed_at_ms, &prepared, &archive, None)
             .expect("uncancelled bundle build must succeed");
@@ -162,14 +164,15 @@ impl UsageScanner {
         let prepared = self
             .prepare_scan(None)
             .expect("uncancelled usage scan must prepare");
-        let claude_records = reconcile_claude(&self.cache);
-        let (archived, last_saved_at_ms) = self.load_archive_state();
+        let (archived, last_saved_at_ms, archive_revision) = self.load_archive_state();
+        let claude_records = reconcile_claude(&self.cache, &archived);
         let (sessions, saved_only_sessions) =
             collect_sorted_sessions(&self.cache, &claude_records, &archived);
         let archive = ArchiveStatus {
             saved_sessions: archived.len(),
             saved_only_sessions,
             last_saved_at_ms,
+            archive_revision,
         };
         aggregate_period(
             &sessions,
@@ -192,14 +195,15 @@ impl UsageScanner {
         if is_cancelled(cancel) {
             return None;
         }
-        let claude_records = reconcile_claude(&self.cache);
-        let (archived, last_saved_at_ms) = self.load_archive_state();
+        let (archived, last_saved_at_ms, archive_revision) = self.load_archive_state();
+        let claude_records = reconcile_claude(&self.cache, &archived);
         let (sessions, saved_only_sessions) =
             collect_sorted_sessions(&self.cache, &claude_records, &archived);
         let archive = ArchiveStatus {
             saved_sessions: archived.len(),
             saved_only_sessions,
             last_saved_at_ms,
+            archive_revision,
         };
         let bundle = build_bundle(&sessions, refreshed_at_ms, &prepared, &archive, cancel)?;
         if let Some(store) = self.store.as_mut() {
@@ -208,10 +212,10 @@ impl UsageScanner {
         Some(bundle)
     }
 
-    fn load_archive_state(&self) -> (Vec<store::ArchivedSession>, Option<i64>) {
+    fn load_archive_state(&self) -> (Vec<store::ArchivedSession>, Option<i64>, u64) {
         match self.store.as_ref() {
-            Some(store) => (store.load_archived_sessions(), store.last_saved_at_ms()),
-            None => (Vec::new(), None),
+            Some(store) => store.load_archive_snapshot(),
+            None => (Vec::new(), None, 0),
         }
     }
 
@@ -254,29 +258,9 @@ impl UsageScanner {
             ));
         }
 
-        // Pre-hydrate unchanged sources from `discodex.db` in one batch query.
+        // Hydrate matching sources lazily in candidate order after byte/cancellation checks
+        // so scan limits and cancellation stop SQLite decoding immediately.
         let candidates: Vec<_> = files.into_iter().take(MAX_FILES).collect();
-        let mut wanted_for_db = BTreeMap::new();
-        for (key, discovered) in &candidates {
-            let in_ram = self.cache.get(key).is_some_and(|cached| {
-                discovered.fingerprint.modified.is_some()
-                    && cached.fingerprint == discovered.fingerprint
-            });
-            if !in_ram && discovered.fingerprint.modified.is_some() {
-                wanted_for_db.insert(
-                    opaque_source_key(&key.0, &key.1),
-                    discovered.fingerprint.clone(),
-                );
-            }
-        }
-        let mut hydrated = if !wanted_for_db.is_empty() {
-            self.store
-                .as_ref()
-                .map(|store| store.hydrate_matching_sources(&self.scope_key, &wanted_for_db))
-                .unwrap_or_default()
-        } else {
-            BTreeMap::new()
-        };
 
         let mut used_bytes = 0u64;
         let mut retained = BTreeSet::new();
@@ -311,7 +295,10 @@ impl UsageScanner {
             if !self.cache.get(&key).is_some_and(|cached| {
                 fingerprint.modified.is_some() && cached.fingerprint == fingerprint
             }) {
-                if let Some(parsed) = hydrated.remove(&opaque_key) {
+                let hydrated = self.store.as_ref().and_then(|store| {
+                    store.load_matching_source(&self.scope_key, &opaque_key, &fingerprint)
+                });
+                if let Some(parsed) = hydrated {
                     self.cache.insert(
                         key.clone(),
                         CachedFile {
@@ -321,7 +308,8 @@ impl UsageScanner {
                     );
                 } else {
                     match parse_source(&key.1, &discovered.root, &key.0, discovered.store) {
-                        Ok(parsed) => {
+                        Ok(mut parsed) => {
+                            anonymize_parsed_file(&key.0, &mut parsed);
                             #[cfg(test)]
                             {
                                 disk_parses += 1;

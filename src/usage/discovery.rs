@@ -386,6 +386,11 @@ pub(crate) fn collect_source(
                             "factory-droid" => droid_log_path(&child_path)
                                 .map(|p| sidecar_meta(&p))
                                 .unwrap_or((0, None)),
+                            "gemini-cli" => child_path
+                                .parent()
+                                .and_then(|chats| chats.parent())
+                                .map(|proj_dir| sidecar_meta(&proj_dir.join(".project_root")))
+                                .unwrap_or((0, None)),
                             _ => (0, None),
                         };
                         files.insert(

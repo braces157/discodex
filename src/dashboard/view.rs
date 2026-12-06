@@ -29,7 +29,7 @@ use super::{
         TEXT_PRIMARY,
     },
 };
-use crate::usage::{UsageDay, UsagePeriod, UsageRow};
+use crate::usage::{UsageDay, UsagePeriod, UsageRow, projects_from_sessions};
 
 impl Dashboard {
     fn period_selector(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -321,14 +321,11 @@ impl Dashboard {
                         .is_none_or(|f| &s.provider == f)
                 })
                 .collect();
-            let filtered_projects: Vec<_> = project_summaries
-                .into_iter()
-                .filter(|p| {
-                    self.provider_filter
-                        .as_ref()
-                        .is_none_or(|f| p.providers.iter().any(|slug| slug == f))
-                })
-                .collect();
+            let filtered_projects = if self.provider_filter.is_some() {
+                projects_from_sessions(&filtered_sessions)
+            } else {
+                project_summaries
+            };
             let show_providers = distinct_providers.len() > 1;
             let providers_strip = show_providers.then(|| {
                 render_provider_share(
