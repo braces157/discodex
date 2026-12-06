@@ -226,26 +226,28 @@ pub fn keep_hud_topmost() {
     }
 }
 
-/// Returns true if the cursor is inside the HUD window rect (with generous bottom/side cushion)
+/// Returns true if the cursor is inside the visible island bounds (plus generous hover cushion)
 /// or resting inside the top-center bezel strip above it.
-pub fn is_cursor_near_hud(monitor: &HudMonitor, pad_logical: f32) -> bool {
+pub fn is_cursor_near_island(
+    monitor: &HudMonitor,
+    island_w: f32,
+    island_y: f32,
+    island_h: f32,
+    pad_logical: f32,
+) -> bool {
     unsafe {
-        let Ok(hwnd) = FindWindowW(None, w!("Discodex HUD")) else {
-            return false;
-        };
         let mut cursor = POINT::default();
         if GetCursorPos(&mut cursor).is_err() {
             return false;
         }
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_err() {
-            return false;
-        }
-        let pad = (pad_logical * monitor.scale).round() as i32;
-        cursor.x >= rect.left - pad
-            && cursor.x <= rect.right + pad
+        let center_x = monitor.left + (monitor.right - monitor.left) / 2;
+        let half_w = ((island_w * 0.5 + pad_logical) * monitor.scale).round() as i32;
+        let bottom_y =
+            monitor.top + ((island_y + island_h + pad_logical) * monitor.scale).round() as i32;
+        cursor.x >= center_x - half_w
+            && cursor.x <= center_x + half_w
             && cursor.y >= monitor.top
-            && cursor.y <= rect.bottom + pad
+            && cursor.y <= bottom_y
     }
 }
 

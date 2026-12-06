@@ -27,7 +27,7 @@ use super::{
     chart_math::SpringState,
     theme::{Assets, FONT_ICON, FONT_MONO, FONT_UI, provider_display, with_alpha},
     window::{
-        HudMonitor, acquire_hud_mutex, configure_hud_window, is_cursor_near_hud,
+        HudMonitor, acquire_hud_mutex, configure_hud_window, is_cursor_near_island,
         is_primary_mouse_down, position_hud_window, show_workbench,
     },
 };
@@ -182,7 +182,7 @@ pub fn run_hud(peek: bool) -> Result<(), Box<dyn std::error::Error>> {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
             focus: false,
-            show: true,
+            show: false,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -302,7 +302,7 @@ impl HudView {
         view
     }
 
-    fn reload_live(&mut self) {
+    fn reload_live(&mut self, cx: &mut Context<Self>) {
         let now_ms = crate::now_ms();
         if let Some(path) = self.live_path.as_deref()
             && let Some(snap) = live_agents::load_live_snapshot_checked(path)
@@ -312,7 +312,7 @@ impl HudView {
         let valid_ids: BTreeSet<&str> = self.rows.iter().map(|r| r.id.as_str()).collect();
         self.expanded_steps
             .retain(|id| valid_ids.contains(id.as_str()));
-        self.sync_targets();
+        self.sync_targets(cx);
     }
 
     fn compact_target_width(&self) -> f32 {
@@ -323,7 +323,7 @@ impl HudView {
         estimate_expanded_height(&self.rows, &self.expanded_steps)
     }
 
-    fn sync_targets(&mut self) {
+    fn sync_targets(&mut self, cx: &mut Context<Self>) {
         match self.mode {
             HudMode::Compact => {
                 self.slide_y.set_target(HUD_TOP_REST_Y);
@@ -335,7 +335,7 @@ impl HudView {
                 self.slide_y.set_target(HUD_TOP_REST_Y);
                 self.island_w.set_target(HUD_EXPANDED_W);
                 self.island_h.set_target(target_h);
-                self.ensure_window_height((target_h + 26.0).max(HUD_COMPACT_WIN_H));
+                self.ensure_window_height((target_h + 26.0).max(HUD_COMPACT_WIN_H), cx);
             }
             HudMode::Exiting => {
                 self.slide_y.set_target(HUD_TOP_HIDDEN_Y);
@@ -343,10 +343,17 @@ impl HudView {
         }
     }
 
-    fn ensure_window_height(&mut self, desired_h: f32) {
+    /// Defers Win32 `SetWindowPos` onto GPUI's foreground executor so `WM_SIZE` never
+    /// re-enters `Window::bounds_changed` while `App` is borrowed by an event or timer handler.
+    fn ensure_window_height(&mut self, desired_h: f32, cx: &mut Context<Self>) {
         if (self.last_window_h - desired_h).abs() >= 1.5 {
             self.last_window_h = desired_h;
-            position_hud_window(&self.monitor, HUD_WINDOW_W, desired_h, 0.0);
+            let monitor = self.monitor;
+            cx.foreground_executor()
+                .spawn(async move {
+                    position_hud_window(&monitor, HUD_WINDOW_W, desired_h, 0.0);
+                })
+                .detach();
         }
     }
 
@@ -357,7 +364,7 @@ impl HudView {
         self.mode = HudMode::Expanded;
         self.peek_mode = false;
         self.left_hover_at = None;
-        self.sync_targets();
+        self.sync_targets(cx);
         cx.notify();
     }
 
@@ -367,7 +374,7 @@ impl HudView {
         }
         self.mode = HudMode::Compact;
         self.left_hover_at = None;
-        self.sync_targets();
+        self.sync_targets(cx);
         cx.notify();
     }
 
@@ -384,7 +391,7 @@ impl HudView {
         if !self.expanded_steps.remove(&id) {
             self.expanded_steps.insert(id);
         }
-        self.sync_targets();
+        self.sync_targets(cx);
         cx.notify();
     }
 
@@ -395,18 +402,18 @@ impl HudView {
 
         if now.duration_since(self.last_refresh) >= Duration::from_millis(HUD_REFRESH_INTERVAL_MS) {
             self.last_refresh = now;
-            self.reload_live();
+            self.reload_live(cx);
         }
 
         // Apple Calm spring physics: weighted deceleration on enter/morph, crisp tuck on exit.
         let (y_omega, y_zeta) = if self.mode == HudMode::Exiting {
-            (13.0, 0.98)
+            (12.5, 0.98)
         } else {
-            (10.5, 0.88)
+            (9.2, 0.88)
         };
         let y_moving = self.slide_y.step(dt, y_omega, y_zeta);
-        let w_moving = self.island_w.step(dt, 11.5, 0.88);
-        let h_moving = self.island_h.step(dt, 11.5, 0.88);
+        let w_moving = self.island_w.step(dt, 10.5, 0.88);
+        let h_moving = self.island_h.step(dt, 10.5, 0.88);
 
         if self.mode == HudMode::Exiting {
             if !y_moving || self.slide_y.value <= HUD_TOP_HIDDEN_Y + 1.5 {
@@ -422,10 +429,16 @@ impl HudView {
             && !h_moving
             && self.last_window_h > HUD_COMPACT_WIN_H + 1.0
         {
-            self.ensure_window_height(HUD_COMPACT_WIN_H);
+            self.ensure_window_height(HUD_COMPACT_WIN_H, cx);
         }
 
-        let near = is_cursor_near_hud(&self.monitor, 18.0);
+        let near = is_cursor_near_island(
+            &self.monitor,
+            self.island_w.value,
+            self.slide_y.value.max(0.0),
+            self.island_h.value,
+            18.0,
+        );
         match self.mode {
             HudMode::Compact => {
                 if self.peek_mode {
@@ -456,7 +469,13 @@ impl HudView {
             }
             HudMode::Expanded => {
                 let mouse_down = is_primary_mouse_down();
-                let outside = !is_cursor_near_hud(&self.monitor, 6.0);
+                let outside = !is_cursor_near_island(
+                    &self.monitor,
+                    self.island_w.value,
+                    self.slide_y.value.max(0.0),
+                    self.island_h.value,
+                    4.0,
+                );
                 if mouse_down && outside && !self.was_outside_mouse_down {
                     self.begin_exit(cx);
                     return true;
@@ -621,6 +640,7 @@ impl HudView {
 
         let header = div()
             .w_full()
+            .flex_shrink_0()
             .px(px(16.))
             .py(px(11.))
             .border_b_1()
@@ -684,8 +704,8 @@ impl HudView {
                     .child(
                         div()
                             .id("hud-collapse")
-                            .size(px(22.))
-                            .rounded(px(7.))
+                            .size(px(26.))
+                            .rounded(px(8.))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -747,7 +767,7 @@ impl HudView {
                 )
                 .into_any_element()
         } else {
-            let mut rows_col = div().w_full().flex().flex_col();
+            let mut rows_col = div().w_full().flex_shrink_0().flex().flex_col();
             for (idx, row) in self.rows.iter().take(HUD_MAX_VISIBLE_AGENTS).enumerate() {
                 rows_col = rows_col.child(self.render_agent_row(idx, row, t_secs, cx));
             }
@@ -974,11 +994,16 @@ impl Render for HudView {
         let show_expanded = self.mode == HudMode::Expanded || h > HUD_COMPACT_H + 22.0;
         let radius = if show_expanded { 22.0 } else { 20.0 };
 
+        let slide_alpha =
+            ((y - HUD_TOP_HIDDEN_Y) / (HUD_TOP_REST_Y - HUD_TOP_HIDDEN_Y)).clamp(0.0, 1.0);
+
         let island = div()
             .id("hud-island")
+            .flex_shrink_0()
             .mt(px(y))
             .w(px(w))
             .h(px(h))
+            .opacity(slide_alpha)
             .rounded(px(radius))
             .bg(rgb(0x000000))
             .border_1()
@@ -1344,22 +1369,22 @@ fn estimate_compact_width(rows: &[HudAgentRow], today_cost_usd: Option<f64>) -> 
 }
 
 fn estimate_expanded_height(rows: &[HudAgentRow], expanded_steps: &BTreeSet<String>) -> f32 {
-    let header_h = 44.0;
+    let header_h = 46.0;
     if rows.is_empty() {
-        return header_h + 76.0;
+        return header_h + 78.0;
     }
     let mut body_h = 0.0;
     for row in rows.iter().take(HUD_MAX_VISIBLE_AGENTS) {
-        body_h += 65.0;
+        body_h += 68.0;
         if !row.steps.is_empty() {
-            body_h += 28.0;
+            body_h += 30.0;
             if expanded_steps.contains(&row.id) {
                 let visible_steps = row.steps.len().min(12) as f32;
-                body_h += 22.0 + visible_steps * 21.0;
+                body_h += 24.0 + visible_steps * 22.0;
             }
         }
     }
-    (header_h + body_h + 4.0).clamp(120.0, HUD_MAX_EXPANDED_H)
+    (header_h + body_h + 8.0).clamp(124.0, HUD_MAX_EXPANDED_H)
 }
 
 fn load_today_cost_usd() -> Option<f64> {
