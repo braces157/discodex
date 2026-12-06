@@ -393,7 +393,7 @@ fn worker_loop(
     let startup_now = now_ms();
     activity.expire_terminal_candidates(startup_now);
     activity.discard_stale_active(startup_now, SESSION_ACTIVE_TIMEOUT_MS);
-    let _ = activity.take_completed_live_agents();
+    activity.clear_bootstrap_completion_state();
     log_line(&format!(
         "read historical logs. Initial presence: {:?}",
         activity

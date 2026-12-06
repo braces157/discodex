@@ -36,6 +36,7 @@ struct SessionState {
     current_language: Option<String>,
     activity: String,
     active: bool,
+    stale_expired: bool,
     phase: Phase,
     started_at_ms: i64,
     last_activity_ms: i64,
@@ -56,6 +57,7 @@ impl Default for SessionState {
             current_language: None,
             activity: "Thinking through changes".to_string(),
             active: false,
+            stale_expired: false,
             phase: Phase::Thinking,
             started_at_ms: 0,
             last_activity_ms: 0,
@@ -70,6 +72,7 @@ impl Default for SessionState {
 impl SessionState {
     fn start_tool(&mut self, activity: ToolActivity, now_ms: i64) {
         self.active = true;
+        self.stale_expired = false;
         if self.started_at_ms == 0 {
             self.started_at_ms = now_ms;
         }
@@ -216,6 +219,7 @@ impl ActivityState {
             ParsedEvent::TaskStarted { started_at_ms } => {
                 session.active_tools.clear();
                 session.active = true;
+                session.stale_expired = false;
                 session.phase = Phase::Thinking;
                 session.current_file = None;
                 session.current_language = None;
@@ -226,6 +230,7 @@ impl ActivityState {
             }
             ParsedEvent::Thinking { reasoning } => {
                 session.active = true;
+                session.stale_expired = false;
                 if session.started_at_ms == 0 {
                     session.started_at_ms = now_ms;
                 }
@@ -265,10 +270,11 @@ impl ActivityState {
                 }
             }
             ParsedEvent::Completed => {
-                let was_active = session.active;
-                let completed = was_active.then(|| build_completed_entry(path, session, now_ms));
+                let can_complete = session.active || session.stale_expired;
+                let completed = can_complete.then(|| build_completed_entry(path, session, now_ms));
                 session.active_tools.clear();
                 session.active = false;
+                session.stale_expired = false;
                 session.terminal_deadline_ms = None;
                 session.last_activity_ms = now_ms;
                 session.reasoning = None;
@@ -289,6 +295,7 @@ impl ActivityState {
             {
                 completed.push(build_completed_entry(path, session, now_ms));
                 session.active = false;
+                session.stale_expired = false;
                 session.terminal_deadline_ms = None;
             }
         }
@@ -299,8 +306,18 @@ impl ActivityState {
         for session in self.sessions.values_mut() {
             if session.active && now_ms.saturating_sub(session.last_activity_ms) > max_age_ms {
                 session.active = false;
+                session.stale_expired = true;
                 session.terminal_deadline_ms = None;
             }
+        }
+    }
+
+    /// Discards historical completions and stale-expiry markers accumulated during startup bootstrap
+    /// so pre-existing old logs never trigger completion alerts.
+    pub fn clear_bootstrap_completion_state(&mut self) {
+        self.completed_runs.clear();
+        for session in self.sessions.values_mut() {
+            session.stale_expired = false;
         }
     }
 
@@ -1091,9 +1108,18 @@ mod tests {
             },
             1_000,
         );
-        // Stale expiry must NOT produce a completed run.
+        // Stale expiry must NOT produce a completed run...
         state.discard_stale_active(200_000, 180_000);
         assert!(state.all_active_live_agents().is_empty());
+        assert!(state.take_completed_live_agents().is_empty());
+
+        // ...but a subsequent explicit Completed event records the completion ONCE.
+        state.apply(path, Provider::Codex, ParsedEvent::Completed, 210_000);
+        let late = state.take_completed_live_agents();
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].duration_ms, 209_000);
+        // A duplicate Completed event after that is ignored.
+        state.apply(path, Provider::Codex, ParsedEvent::Completed, 220_000);
         assert!(state.take_completed_live_agents().is_empty());
 
         // Start run A, finish run A, and immediately start run B on the same session path.
