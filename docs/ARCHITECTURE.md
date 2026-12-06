@@ -4,7 +4,11 @@ Discodex is a small native Rust application with an event-driven worker and a Wi
 
 ## Native usage dashboard
 
-`src/dashboard.rs` renders a compact GPUI popup in a separate `--usage` process. The existing Win32 tray and presence worker retain their event loop. The tray launcher nudges the preloader and focuses an existing popup or starts one. A separate usage mutex prevents duplicate standalone popups. Closing the GPUI window leaves the tray running.
+`src/dashboard/` renders either a frameless GPUI popup (`--usage`) or a movable, resizable `WindowKind::Normal` desktop window (`--workbench`) in a separate process, each guarded by its own Windows named mutex (`Local\Discodex.Usage.Popup` vs `Local\Discodex.Workbench`). The existing Win32 tray and presence worker retain their event loop. The tray launcher nudges the preloader and focuses an existing window or starts one. Closing a GPUI window leaves the tray running.
+
+`src/live_agents.rs` tracks currently active rich sessions from `ActivityState`, persists metadata-only snapshots atomically to `%APPDATA%\Discodex\live-agents.json` for the **Live** tab and `--live --json` CLI, and detects completed runs exceeding `notifications.min_duration_secs` to trigger native Win32 `Shell_NotifyIconW` (`NIF_INFO`) tray balloon notifications via `src/tray.rs`.
+
+`src/cli_stats.rs` serves headless `--stats`, `--live --json`, `--projects --json`, and `--sessions --json` queries directly from the warm cache (falling back to a local `UsageScanner` scan if needed) without starting GPUI.
 
 `src/usage/` (`mod.rs`, `types.rs`, `discovery.rs`, `project.rs`, `store.rs`, `aggregate.rs`, `pricing.rs`, `parsers/`) reads numeric AI coding harness session metadata and reconciles cumulative counters across all four periods (`Last 24h`, `7 days`, `30 days`, `All`) in a single pass. This reader is separate from transient presence state, which intentionally retains only recent activity. `store.rs` maintains a local SQLite index (`%APPDATA%\Discodex\discodex.db`, WAL mode) keyed by opaque source digests and file/WAL fingerprints for zero-reparse cold starts, worktree-aware local project rollups (`project.rs`), and explicit user-triggered archive snapshots (`Save` / `Purge`) that retain history across source log deletion without double-counting live sessions.
 

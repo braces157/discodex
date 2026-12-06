@@ -39,7 +39,8 @@ It runs quietly in the notification area, recovers automatically when Discord or
 | --- | --- |
 | **43 provider targets** | Combines **23 rich session adapters** (project, language, current file basename, phase, elapsed time), **19 focused-app fallbacks**, and **1 activity-only adapter** across **32 providers**. |
 | **Dual Discord Rich Presence** | Publish up to **2 simultaneous Rich Presences** (*Playing* + *Watching*) with automatic ranking or custom visual **Presence Priority** controls in the GPUI popup (`discodex --presence`). |
-| **Native GPUI usage cockpit** | Click the tray icon for a preloaded Compact or Wide GPUI cockpit with KPI sparklines, cache savings, interactive `Area` / `Bar` / `Dots` charts, 12-week &amp; peak-hours heatmaps, Token Mix donut, sortable models, and base-rate API cost estimates across **17 harnesses**. |
+| **Native GPUI cockpit &amp; Workbench** | Click the tray icon for a preloaded Compact/Wide popup—or open a resizable desktop **Workbench** (`--workbench`)—with **Live Agents**, **Overview** charts/heatmaps, **Projects**, **Sessions**, **Budgets &amp; Plan ROI**, and **Presence** across **17 harnesses**. |
+| **Live alerts &amp; scriptable CLI** | Native Windows tray balloon notifications when long agent runs finish (`min_duration_secs`), plus headless `--stats`, `--live --json`, `--projects --json`, and `--sessions --json` CLI output for status bars and scripts. |
 | **Privacy by design** | Strips conversation content, paths, commands, and tool output before anything reaches local Discord IPC. Reasoning headings require explicit opt-in. |
 | **Unified provider artwork** | 32 provider marks rebuilt onto a consistent 512px plate and hosted from this repository—no mismatched external hotlinks. |
 | **Zero-dependency footprint** | Single native Windows `.exe` with automatic Discord reconnection, Explorer tray recovery, startup toggle, and CLI lifecycle controls. |
@@ -59,6 +60,9 @@ Click the Discodex tray icon—or run `discodex --usage`, `discodex --usage --wi
 | :---: | :---: |
 | <img src="assets/screenshots/usage-dashboard-compact.png" alt="Discodex Compact Usage Popup" width="400" /> | <img src="assets/screenshots/presence-priority.png" alt="Discodex Presence Priority and Dual Presence Settings" width="400" /> |
 
+- **Live Agents &amp; completion alerts:** Switch to **Live** (`--live`) to watch currently active agents (phase, project, file, elapsed timer) and recently completed runs, with native Windows tray balloon alerts when long runs finish (configurable via `[notifications]` in `config.toml`).
+- **Budgets, burn-rate forecast &amp; Plan ROI:** Switch to **Budgets** (`--budgets`) to configure Daily/Weekly/Monthly soft caps, inspect 30-day spend forecasts, and compare flat-rate subscription plans (`[[subscriptions]]`) against 30-day Standard API base-rate value.
+- **Resizable Workbench &amp; scriptable CLI:** Launch a movable, resizable desktop window via tray **Open Workbench**, the popup header button, or `discodex --workbench`, or query usage/live agents from scripts with `--stats [--period 24h|7d|30d|all] [--json]`, `--live --json`, `--projects --json`, and `--sessions --json`.
 - **Compact &amp; wide cockpit:** Toggle between the compact tray popup and a two-column analytics cockpit (`w`) featuring KPI sparklines, cache-savings telemetry, `12-Week` streak &amp; `Peak Hours` heatmaps, `Token Mix` donut, and click-to-expand model rows.
 - **Projects, Sessions & local SQLite index:** Switch to **Projects** (`--projects`) to inspect worktree-rolled-up spend, tokens, and cache efficiency per repo, click any project to drill into its **Sessions** (`--sessions`) with expandable per-session telemetry drawers, and use the footer **Save** / **Purge** controls to snapshot history in `%APPDATA%\Discodex\discodex.db` so it survives harness log rotation.
 - **Dual Presence &amp; visual priority:** Switch to the **Presence** tab to toggle `1 App` / `2 Apps` simultaneous Rich Presence and pin custom provider display priority across all 32 providers without hand-editing TOML.
@@ -168,8 +172,10 @@ cargo build --release
 Run from the download directory (or use `discodex` directly after `tools/discodex.ps1 install` adds it to `PATH`):
 
 ```powershell
-.\discodex.exe --usage          # Open the GPUI Usage Dashboard (add --wide, --projects, or --sessions)
+.\discodex.exe --usage          # Open the GPUI Usage Dashboard (add --wide, --live, --projects, --sessions, or --budgets)
+.\discodex.exe --workbench      # Open the resizable desktop Workbench window
 .\discodex.exe --presence       # Open Presence Priority & Dual Presence settings
+.\discodex.exe --stats --json   # Headless usage summary (supports --period 24h|7d|30d|all, --live, --projects, --sessions)
 .\discodex.exe --diagnostics    # Print a standalone local diagnostics snapshot
 .\discodex.exe --restart        # Cleanly restart (alias: --replace)
 .\discodex.exe --quit           # Stop the running tray instance (alias: --stop)
@@ -182,7 +188,7 @@ You can also manage local builds and installs with `tools/discodex.ps1`:
 
 ## Tray Controls &amp; Configuration
 
-Right-click the tray icon to toggle presence, **Usage Dashboard**, **Presence Priority...**, **Test Presence**, **Show 2 Presences**, focused-app fallback, startup with Windows, privacy switches (**Share reasoning**, **Show project names**, **Show file names**), **Diagnostics**, **Open Config**, **Restart**, and **Exit**.
+Right-click the tray icon to toggle presence, **Usage Dashboard**, **Open Workbench**, **Presence Priority...**, **Test Presence**, **Show 2 Presences**, focused-app fallback, startup with Windows, privacy switches (**Share reasoning**, **Show project names**, **Show file names**), **Diagnostics**, **Open Config**, **Restart**, and **Exit**.
 
 Configuration lives at `%APPDATA%\Discodex\config.toml`:
 

@@ -23,6 +23,20 @@ provider_priority = []
 share_reasoning = false
 show_project_names = true
 show_file_names = true
+
+[notifications]
+notify_on_complete = true
+min_duration_secs = 30
+
+[budgets]
+# daily_usd = 25.0
+# weekly_usd = 150.0
+# monthly_usd = 500.0
+
+# [[subscriptions]]
+# name = "Claude Max"
+# provider = "claude-code"
+# monthly_usd = 200.0
 ```
 
 ## Settings
@@ -101,6 +115,21 @@ Hiding project or file names also suppresses reasoning, even when `share_reasoni
 All three settings have tray controls. Changes apply to current presence, tray status, and new presence log entries. They do not erase older log entries or information previously published to Discord.
 
 During reload, omitted fields retain their current values. An empty or partially saved file cannot restore hidden names. To change a setting, set its value explicitly. On first launch, omitted fields use the defaults above.
+
+### `[notifications]`
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `notify_on_complete` | `true` | Show a local Windows tray balloon notification when a long-running rich agent session finishes. Can also be toggled in the **Live** tab. |
+| `min_duration_secs` | `30` | Minimum run duration in seconds before a completed session triggers a notification. |
+
+### `[budgets]`
+
+Optional soft-cap thresholds (`daily_usd`, `weekly_usd`, `monthly_usd`) displayed as progress gauges in the **Budgets** tab. All values are local-only Standard API base-rate estimates in USD and can be adjusted or cleared directly from the UI.
+
+### `[[subscriptions]]`
+
+Optional array of flat-rate coding plans (`name`, `provider` slug, `monthly_usd`) used in the **Budgets** tab to calculate 30-day Plan ROI multipliers against Standard API base-rate equivalents. Can be added from presets or removed directly in the **Budgets** tab.
 
 ## Build-time application ID
 
