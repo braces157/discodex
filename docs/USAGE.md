@@ -5,9 +5,24 @@ Click the Discodex tray icon to open the GPUI usage cockpit in Compact or Wide v
 ```powershell
 cargo run --release -- --usage
 cargo run --release -- --usage --wide
+cargo run --release -- --workbench
 ```
 
-The popup closes with Escape, its close button, or a click outside it. Pin (`p`) keeps it open while you use other windows, `w` toggles Compact and Wide layout, `c` switches between Stacked Bar and Area charts, `1`–`4` switch periods, and `r` refreshes. Use the top navigation bar (or `--projects` / `--sessions` / `--presence`) to switch between **Overview**, **Projects**, **Sessions**, and **Presence**. Closing it leaves Discord presence running.
+The popup closes with Escape, its close button, or a click outside it. Pin (`p`) keeps it open while you use other windows, `w` toggles Compact and Wide layout, `c` switches between Stacked Bar and Area charts, `1`–`4` switch periods, and `r` refreshes. Use the top navigation bar (or `--live` / `--projects` / `--sessions` / `--budgets` / `--presence`) to switch between **Live**, **Overview**, **Projects**, **Sessions**, **Budgets**, and **Presence**. Click the Workbench icon in the header (or run `--workbench` / tray **Open Workbench**) to open a movable, resizable, minimizable desktop window that stays open alongside your editor. Closing either window leaves Discord presence running.
+
+## Live Agents, Budgets &amp; Headless CLI
+
+- **Live Agents (`--live`):** Shows active rich-session agents observed by the running tray worker (`%APPDATA%\Discodex\live-agents.json`, metadata-only with opaque IDs) alongside a ring buffer of recently completed runs. When `notifications.notify_on_complete = true` in `config.toml`, Discodex posts a native Windows tray balloon notification whenever a run lasting at least `notifications.min_duration_secs` finishes.
+- **Budgets &amp; Plan ROI (`--budgets`):** Set local Daily, Weekly, and Monthly soft spend caps, view a 30-day burn-rate projection based on recent 7-day spend, and add flat-rate subscriptions (`[[subscriptions]]` in `config.toml`) to compare monthly plan cost against 30-day Standard API base-rate value.
+- **Headless CLI (`--stats`, `--json`):** Query local cached or scanned usage and live agents directly from PowerShell or scripts without launching the GUI:
+
+```powershell
+discodex --stats --period 7d
+discodex --stats --period 30d --json
+discodex --live --json
+discodex --projects --period 7d --json
+discodex --sessions --period 24h --json
+```
 
 ## Read usage for a period
 

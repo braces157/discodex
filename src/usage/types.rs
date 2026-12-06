@@ -119,6 +119,8 @@ pub struct UsageBundle {
     pub week: UsageSnapshot,
     pub month: UsageSnapshot,
     pub all: UsageSnapshot,
+    #[serde(default)]
+    pub sources_fingerprint: Option<String>,
 }
 
 impl UsageBundle {

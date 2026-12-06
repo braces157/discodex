@@ -19,7 +19,7 @@ const EMBEDDED_DISCORD_APPLICATION_ID: &str = env!("DISCODEX_EMBEDDED_APPLICATIO
 const EMBEDDED_SECONDARY_DISCORD_APPLICATION_ID: &str =
     env!("DISCODEX_EMBEDDED_SECONDARY_APPLICATION_ID");
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
     pub discord_application_id: String,
@@ -30,6 +30,40 @@ pub struct AppConfig {
     pub dual_presence: bool,
     pub provider_priority: Vec<String>,
     pub privacy: PrivacySettings,
+    pub notifications: NotificationSettings,
+    pub budgets: BudgetSettings,
+    pub subscriptions: Vec<SubscriptionPlan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NotificationSettings {
+    pub notify_on_complete: bool,
+    pub min_duration_secs: u64,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            notify_on_complete: true,
+            min_duration_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BudgetSettings {
+    pub daily_usd: Option<f64>,
+    pub weekly_usd: Option<f64>,
+    pub monthly_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SubscriptionPlan {
+    pub name: String,
+    pub provider: String,
+    pub monthly_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -61,6 +95,9 @@ impl Default for AppConfig {
             dual_presence: true,
             provider_priority: Vec::new(),
             privacy: PrivacySettings::default(),
+            notifications: NotificationSettings::default(),
+            budgets: BudgetSettings::default(),
+            subscriptions: Vec::new(),
         }
     }
 }
@@ -97,11 +134,9 @@ impl AppConfig {
         let updates: toml::Table = toml::from_str(text)?;
         let mut merged = toml::Table::try_from(self)?;
         for (key, value) in updates {
-            if key == "privacy"
+            if matches!(key.as_str(), "privacy" | "notifications")
                 && let Some(updates) = value.as_table()
-                && let Some(existing) = merged
-                    .get_mut("privacy")
-                    .and_then(toml::Value::as_table_mut)
+                && let Some(existing) = merged.get_mut(&key).and_then(toml::Value::as_table_mut)
             {
                 existing.extend(updates.clone());
             } else {
@@ -512,5 +547,48 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "[privacy\nbroken =");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase2_notifications_budgets_and_subscriptions_round_trip_and_reload() {
+        let base: AppConfig = toml::from_str(
+            r#"
+            [notifications]
+            notify_on_complete = false
+            min_duration_secs = 45
+
+            [budgets]
+            daily_usd = 25.0
+            monthly_usd = 500.0
+
+            [[subscriptions]]
+            name = "Claude Max"
+            provider = "claude-code"
+            monthly_usd = 200.0
+            "#,
+        )
+        .unwrap();
+        assert!(!base.notifications.notify_on_complete);
+        assert_eq!(base.notifications.min_duration_secs, 45);
+        assert_eq!(base.budgets.daily_usd, Some(25.0));
+        assert_eq!(base.budgets.weekly_usd, None);
+        assert_eq!(base.budgets.monthly_usd, Some(500.0));
+        assert_eq!(base.subscriptions.len(), 1);
+        assert_eq!(base.subscriptions[0].name, "Claude Max");
+
+        // Partial notification reload preserves unspecified fields.
+        let toggled = base
+            .with_updates("[notifications]\nnotify_on_complete = true\n")
+            .unwrap();
+        assert!(toggled.notifications.notify_on_complete);
+        assert_eq!(toggled.notifications.min_duration_secs, 45);
+
+        // Clearing a budget cap inside [budgets] removes the cleared cap on reload.
+        let cleared = base
+            .with_updates("subscriptions = []\n[budgets]\nmonthly_usd = 500.0\n")
+            .unwrap();
+        assert_eq!(cleared.budgets.daily_usd, None);
+        assert_eq!(cleared.budgets.monthly_usd, Some(500.0));
+        assert!(cleared.subscriptions.is_empty());
     }
 }

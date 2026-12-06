@@ -40,6 +40,88 @@ pub use self::{
     },
 };
 
+/// Computes a deterministic 128-bit digest of all currently discovered usage sources'
+/// full fingerprints (`bytes`, `modified`, `extra_bytes`, `extra_modified`) under the same
+/// deterministic candidate limits used by [`UsageScanner`].
+///
+/// Returns `None` if any candidate lacks a reliable modification timestamp so callers fall back
+/// to a fresh scan rather than risking stale cache reuse.
+pub fn compute_sources_fingerprint(sources: &[SessionSource]) -> Option<String> {
+    let expanded = expand_sources(sources.to_vec());
+    let mut files = BTreeMap::new();
+    let mut entries = 0usize;
+    let mut warnings = BTreeSet::new();
+    for source in &expanded {
+        let Some(provider) = supported(source.provider) else {
+            continue;
+        };
+        collect_source(source, provider, &mut files, &mut entries, &mut warnings);
+    }
+
+    let mut current = BTreeMap::new();
+    let mut used_bytes = 0u64;
+    for (key, discovered) in files.into_iter().take(MAX_FILES) {
+        let fp = discovered.fingerprint;
+        if fp.bytes > MAX_FILE_BYTES {
+            continue;
+        }
+        used_bytes = used_bytes.saturating_add(fp.bytes);
+        if used_bytes > MAX_SCAN_BYTES {
+            break;
+        }
+        current.insert(opaque_source_key(&key.0, &key.1), fp);
+    }
+    digest_source_fingerprints(&current)
+}
+
+/// Returns the current local archive revision from `discodex.db` (`Some(0)` if the DB does not
+/// exist yet, or `None` if the DB is corrupt/unreadable so callers rescan cleanly).
+pub fn store_archive_revision(rates_path: &Path) -> Option<u64> {
+    let db_path = db_path_from_rates(rates_path);
+    if !db_path.exists() {
+        return Some(0);
+    }
+    let mut store = UsageStore::open(&db_path).ok()?;
+    if store.take_recovered_corrupt() {
+        return None;
+    }
+    Some(store.archive_revision())
+}
+
+fn digest_source_fingerprints(
+    fingerprints: &BTreeMap<String, types::Fingerprint>,
+) -> Option<String> {
+    fn mix(hi: &mut u64, lo: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *hi ^= u64::from(b);
+            *hi = hi.wrapping_mul(0x0000_0100_0000_01b3);
+            *lo ^= u64::from(b);
+            *lo = lo.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        *lo ^= 0xfd;
+        *lo = lo.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    fn time_nanos(t: SystemTime) -> u128 {
+        t.duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    }
+
+    let mut hi: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut lo: u64 = 0xaf63_dc4c_8601_ec8c;
+    mix(&mut hi, &mut lo, &(fingerprints.len() as u64).to_le_bytes());
+    for (key, fp) in fingerprints {
+        let modified = fp.modified?;
+        mix(&mut hi, &mut lo, key.as_bytes());
+        mix(&mut hi, &mut lo, &fp.bytes.to_le_bytes());
+        mix(&mut hi, &mut lo, &time_nanos(modified).to_le_bytes());
+        mix(&mut hi, &mut lo, &fp.extra_bytes.to_le_bytes());
+        let extra_ns = fp.extra_modified.map_or(u128::MAX, time_nanos);
+        mix(&mut hi, &mut lo, &extra_ns.to_le_bytes());
+    }
+    Some(format!("{hi:016x}{lo:016x}"))
+}
+
 #[cfg(test)]
 use self::{
     discovery::{extra_usage_watch_roots_with_base, usage_scope_key_with_base},
@@ -62,6 +144,7 @@ struct PreparedScan {
     scanned_files: usize,
     pricing_checked_at: String,
     rates: RateIndex,
+    sources_fingerprint: Option<String>,
 }
 
 impl UsageScanner {
@@ -265,6 +348,7 @@ impl UsageScanner {
         let mut used_bytes = 0u64;
         let mut retained = BTreeSet::new();
         let mut live_opaque_keys = BTreeSet::new();
+        let mut scanned_fingerprints = BTreeMap::new();
         let mut newly_parsed_keys = Vec::new();
         let mut scanned_files = 0;
         let mut retained_records = 0usize;
@@ -292,6 +376,7 @@ impl UsageScanner {
                 break;
             }
             let opaque_key = opaque_source_key(&key.0, &key.1);
+            scanned_fingerprints.insert(opaque_key.clone(), fingerprint.clone());
             if !self.cache.get(&key).is_some_and(|cached| {
                 fingerprint.modified.is_some() && cached.fingerprint == fingerprint
             }) {
@@ -374,6 +459,7 @@ impl UsageScanner {
             scanned_files,
             pricing_checked_at,
             rates,
+            sources_fingerprint: digest_source_fingerprints(&scanned_fingerprints),
         })
     }
 }
@@ -413,6 +499,7 @@ fn build_bundle(
         week: iter.next().unwrap_or_default(),
         month: iter.next().unwrap_or_default(),
         all: iter.next().unwrap_or_default(),
+        sources_fingerprint: prepared.sources_fingerprint.clone(),
     })
 }
 

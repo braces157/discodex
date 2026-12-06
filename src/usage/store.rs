@@ -196,6 +196,20 @@ impl UsageStore {
         std::mem::take(&mut self.recovered_corrupt)
     }
 
+    pub(crate) fn archive_revision(&self) -> u64 {
+        self.conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'archive_revision'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
     /// Loads one cached `ParsedFile` from SQLite if its stored fingerprint matches `expected`.
     /// Called lazily in candidate order so scan byte/record limits and cancellation stop early.
     pub(crate) fn load_matching_source(

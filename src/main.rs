@@ -3,6 +3,7 @@
 #[cfg(not(windows))]
 compile_error!("Discodex currently supports Windows only.");
 
+mod cli_stats;
 mod config;
 mod dashboard;
 mod diagnostics;
@@ -11,6 +12,7 @@ mod events;
 mod foreground;
 mod ingestion;
 mod instance;
+mod live_agents;
 mod provider;
 mod scheduling;
 mod sources;
@@ -117,6 +119,7 @@ enum CliAction {
     Run { replace: bool },
     Quit,
     Usage,
+    Stats(cli_stats::StatsCliOptions),
     Diagnostics,
 }
 
@@ -125,11 +128,47 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let has_json = items.iter().any(|a| a == "--json");
+    let has_stats = items.iter().any(|a| a == "--stats");
+    let mut period = usage::UsagePeriod::Week;
+    let mut iter = items.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--period"
+            && let Some(val) = iter.next()
+            && let Some(parsed) = cli_stats::parse_period_arg(val)
+        {
+            period = parsed;
+        } else if let Some(val) = arg.strip_prefix("--period=")
+            && let Some(parsed) = cli_stats::parse_period_arg(val)
+        {
+            period = parsed;
+        }
+    }
+
+    if has_stats || has_json {
+        let target = if items.iter().any(|a| a == "--live") {
+            cli_stats::StatsTarget::Live
+        } else if items.iter().any(|a| a == "--projects") {
+            cli_stats::StatsTarget::Projects
+        } else if items.iter().any(|a| a == "--sessions") {
+            cli_stats::StatsTarget::Sessions
+        } else {
+            cli_stats::StatsTarget::Overview
+        };
+        return CliAction::Stats(cli_stats::StatsCliOptions {
+            target,
+            period,
+            json: has_json,
+        });
+    }
+
     let mut replace = false;
     let mut quit = false;
-    for arg in args {
-        match arg.as_ref() {
-            "--usage" | "--presence" | "--projects" | "--sessions" => return CliAction::Usage,
+    for arg in &items {
+        match arg.as_str() {
+            "--usage" | "--presence" | "--projects" | "--sessions" | "--live" | "--budgets"
+            | "--workbench" => return CliAction::Usage,
             "--diagnostics" => return CliAction::Diagnostics,
             "--quit" | "--stop" => quit = true,
             "--replace" | "--restart" => replace = true,
@@ -174,6 +213,22 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     match action {
         CliAction::Usage => {
             dashboard::run_standalone()?;
+            return Ok(std::process::ExitCode::SUCCESS);
+        }
+        CliAction::Stats(opts) => {
+            use windows::Win32::System::Console::{
+                ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+            };
+            unsafe {
+                if GetStdHandle(STD_OUTPUT_HANDLE).is_err() {
+                    let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+                }
+            }
+            let output = cli_stats::run_stats_cli(opts)?;
+            print!("{output}");
+            if !output.ends_with('\n') {
+                println!();
+            }
             return Ok(std::process::ExitCode::SUCCESS);
         }
         CliAction::Diagnostics => {
@@ -328,6 +383,8 @@ fn worker_loop(
     usage_preloader: Option<usage_cache::UsagePreloaderHandle>,
 ) {
     let mut activity = ActivityState::default();
+    let mut live_tracker = live_agents::LiveAgentTracker::default();
+    let live_path = live_agents::live_snapshot_path(&config_path);
     let mut schedule = Schedule::new(&session_sources);
     let mut ingestion = Ingestion::new(session_sources);
     let mut effective_application_ids = config.effective_discord_application_ids();
@@ -336,6 +393,7 @@ fn worker_loop(
     let startup_now = now_ms();
     activity.expire_terminal_candidates(startup_now);
     activity.discard_stale_active(startup_now, SESSION_ACTIVE_TIMEOUT_MS);
+    activity.clear_bootstrap_completion_state();
     log_line(&format!(
         "read historical logs. Initial presence: {:?}",
         activity
@@ -459,6 +517,35 @@ fn worker_loop(
         if desired_changed {
             log_line(&format!("desired presence changed: {:?}", desired));
             last_desired = desired.clone();
+        }
+
+        let live_entries = activity.all_active_live_agents();
+        let completed_entries = activity.take_completed_live_agents();
+        let (live_snapshot, newly_completed) = live_tracker.sync(
+            live_entries,
+            completed_entries,
+            now,
+            config.notifications.min_duration_secs,
+            &config.privacy,
+        );
+        if let Some(snapshot) = live_snapshot {
+            match live_agents::save_live_snapshot(&live_path, &snapshot) {
+                Ok(()) => live_tracker.mark_published(&snapshot),
+                Err(error) => log_line(&format!("Could not save live-agents.json: {error}")),
+            }
+        }
+        if config.notifications.notify_on_complete {
+            for done in newly_completed {
+                let dur = live_agents::format_duration_short(done.duration_ms);
+                let title = format!("{} finished", done.provider_name);
+                let body = match &done.agent {
+                    Some(agent) if !agent.is_empty() => {
+                        format!("{} ({agent}) · {dur}", done.project)
+                    }
+                    _ => format!("{} · {dur}", done.project),
+                };
+                tray::post_notification(title, body);
+            }
         }
 
         let has_presence = !desired.is_empty();
@@ -621,6 +708,7 @@ fn worker_loop(
         }
     }
 
+    let _ = live_agents::save_live_snapshot(&live_path, &live_tracker.cleared_snapshot(now_ms()));
     publisher.clear_all(&config.privacy);
 }
 
@@ -876,7 +964,50 @@ mod tests {
         );
         assert_eq!(parse_cli_action(["--usage"]), CliAction::Usage);
         assert_eq!(parse_cli_action(["--presence"]), CliAction::Usage);
+        assert_eq!(parse_cli_action(["--live"]), CliAction::Usage);
+        assert_eq!(parse_cli_action(["--budgets"]), CliAction::Usage);
+        assert_eq!(parse_cli_action(["--workbench"]), CliAction::Usage);
         assert_eq!(parse_cli_action(["--diagnostics"]), CliAction::Diagnostics);
+        assert_eq!(
+            parse_cli_action(["--stats"]),
+            CliAction::Stats(cli_stats::StatsCliOptions {
+                target: cli_stats::StatsTarget::Overview,
+                period: usage::UsagePeriod::Week,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_action(["--stats", "--period", "30d", "--json"]),
+            CliAction::Stats(cli_stats::StatsCliOptions {
+                target: cli_stats::StatsTarget::Overview,
+                period: usage::UsagePeriod::Month,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_action(["--live", "--json"]),
+            CliAction::Stats(cli_stats::StatsCliOptions {
+                target: cli_stats::StatsTarget::Live,
+                period: usage::UsagePeriod::Week,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_action(["--projects", "--period=all", "--json"]),
+            CliAction::Stats(cli_stats::StatsCliOptions {
+                target: cli_stats::StatsTarget::Projects,
+                period: usage::UsagePeriod::All,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_action(["--sessions", "--period", "24h", "--json"]),
+            CliAction::Stats(cli_stats::StatsCliOptions {
+                target: cli_stats::StatsTarget::Sessions,
+                period: usage::UsagePeriod::Last24h,
+                json: true,
+            })
+        );
 
         let dual_test = build_test_presences(1_000, 2, &[Provider::T3Code, Provider::Cursor]);
         assert_eq!(dual_test.len(), 2);
