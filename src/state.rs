@@ -392,6 +392,9 @@ impl ActivityState {
                 session.start_tool(activity, now_ms);
             }
             ParsedEvent::ToolFinished => {
+                if session.pending_daemon_tasks > 0 {
+                    session.pending_daemon_tasks -= 1;
+                }
                 session.finish_tool(now_ms);
             }
             ParsedEvent::TrackedToolStarted { call_id, activity } => {
@@ -1856,5 +1859,52 @@ mod tests {
         state.expire_terminal_candidates(7_000);
         assert!(state.selected_presence().is_none());
         assert_eq!(state.take_completed_live_agents().len(), 1);
+    }
+
+    #[test]
+    fn failed_daemon_launch_does_not_swallow_later_background_timer() {
+        let mut state = ActivityState::default();
+        let path = Path::new("agy/daemon-fail.jsonl");
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 1_000,
+            },
+            1_000,
+        );
+        // Daemon launch fails (GENERIC ERROR -> ToolFinished) before spawning a background task.
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::DaemonToolStarted,
+            1_500,
+        );
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::ToolFinished,
+            1_600,
+        );
+        // Later timer in the same turn must still be tracked and hold Waiting across turn end.
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::BackgroundTaskStarted {
+                task_id: "conv-1/task-timer".to_string(),
+                activity: "Waiting on timer".to_string(),
+            },
+            2_000,
+        );
+        state.apply(
+            path,
+            Provider::Antigravity,
+            ParsedEvent::TerminalCandidate,
+            3_000,
+        );
+        state.expire_terminal_candidates(10_000);
+        let presence = state.selected_presence().expect("timer wait preserved");
+        assert_eq!(presence.phase, Phase::Waiting);
+        assert_eq!(presence.activity, "Waiting on timer");
     }
 }

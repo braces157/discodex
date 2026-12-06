@@ -534,33 +534,6 @@ fn parse_antigravity_line(line: &str) -> Vec<ParsedEvent> {
                         events.push(ParsedEvent::DaemonToolStarted);
                     }
 
-                    if lower_name == "manage_task"
-                        && let Some(args) = arguments.as_ref()
-                        && args
-                            .get("Action")
-                            .and_then(clean_arg_str)
-                            .is_some_and(|a| a.eq_ignore_ascii_case("kill"))
-                        && let Some(task_id) = args
-                            .get("TaskId")
-                            .and_then(clean_arg_str)
-                            .filter(|s| !s.is_empty())
-                    {
-                        events.push(ParsedEvent::BackgroundTaskFinished { task_id });
-                    }
-
-                    if lower_name == "manage_subagents"
-                        && let Some(args) = arguments.as_ref()
-                        && let Some(action) = args.get("Action").and_then(clean_arg_str)
-                    {
-                        if action.eq_ignore_ascii_case("kill_all") {
-                            events.push(ParsedEvent::BackgroundTasksCleared);
-                        } else if action.eq_ignore_ascii_case("kill") {
-                            for id in extract_string_list_arg(args.get("ConversationIds")) {
-                                events.push(ParsedEvent::BackgroundTaskFinished { task_id: id });
-                            }
-                        }
-                    }
-
                     if let Some(metadata) = extract_antigravity_metadata(arguments.as_ref())
                         && !events.contains(&metadata)
                     {
@@ -614,13 +587,17 @@ fn parse_antigravity_line(line: &str) -> Vec<ParsedEvent> {
                 } else {
                     events.push(ParsedEvent::ToolFinished);
                 }
+                for task_id in extract_confirmed_stopped_task_ids(content) {
+                    events.push(ParsedEvent::BackgroundTaskFinished { task_id });
+                }
             } else if status == "ERROR" {
                 events.push(ParsedEvent::ToolFinished);
             }
 
             if !content.is_empty() {
-                if let Some(conv_id) = extract_conversation_id_from_generic(content) {
-                    if content.contains("Created the following subagent") {
+                let is_subagent_creation = content.contains("Created the following subagent");
+                for conv_id in extract_conversation_ids_from_generic(content) {
+                    if is_subagent_creation {
                         events.push(ParsedEvent::BackgroundTaskStarted {
                             task_id: conv_id.clone(),
                             activity: "Waiting on subagent".to_string(),
@@ -656,28 +633,29 @@ fn arg_is_true(args: &Value, key: &str) -> bool {
     }
 }
 
-fn extract_string_list_arg(raw: Option<&Value>) -> Vec<String> {
-    let Some(raw) = raw else {
-        return Vec::new();
-    };
-    let parsed_owned;
-    let arr = match raw {
-        Value::Array(items) => items,
-        Value::String(text) => {
-            let Ok(Value::Array(items)) = serde_json::from_str::<Value>(text) else {
-                return Vec::new();
-            };
-            parsed_owned = items;
-            &parsed_owned
+fn extract_confirmed_stopped_task_ids(content: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("Task \"") else {
+            continue;
+        };
+        let Some((id, tail)) = rest.split_once('"') else {
+            continue;
+        };
+        let tail_lower = tail.trim().to_ascii_lowercase();
+        if !id.is_empty()
+            && id.len() <= 128
+            && (tail_lower.starts_with("cancelled")
+                || tail_lower.starts_with("canceled")
+                || tail_lower.starts_with("killed")
+                || tail_lower.starts_with("stopped"))
+            && !ids.iter().any(|existing| existing == id)
+        {
+            ids.push(id.to_string());
         }
-        _ => return Vec::new(),
-    };
-    arr.iter()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
+    }
+    ids
 }
 
 fn extract_background_task_id(content: &str) -> Option<String> {
@@ -1523,19 +1501,29 @@ fn is_model_effort_qualifier(tag: &str) -> bool {
     )
 }
 
-fn extract_conversation_id_from_generic(content: &str) -> Option<String> {
-    let start = content.find("\"conversationId\"")?;
-    let rest = &content[start + "\"conversationId\"".len()..];
-    let colon = rest.find(':')?;
-    let rest_after_colon = rest[colon + 1..].trim_start();
-    let quote_start = rest_after_colon.find('"')?;
-    let quote_end = rest_after_colon[quote_start + 1..].find('"')?;
-    let id = &rest_after_colon[quote_start + 1..quote_start + 1 + quote_end];
-    if !id.is_empty() {
-        Some(id.to_string())
-    } else {
-        None
+fn extract_conversation_ids_from_generic(content: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut search_from = 0;
+    while let Some(rel) = content[search_from..].find("\"conversationId\"") {
+        let start = search_from + rel + "\"conversationId\"".len();
+        search_from = start;
+        let rest = &content[start..];
+        let Some(colon) = rest.find(':') else {
+            break;
+        };
+        let rest_after_colon = rest[colon + 1..].trim_start();
+        let Some(quote_start) = rest_after_colon.find('"') else {
+            continue;
+        };
+        let Some(quote_end) = rest_after_colon[quote_start + 1..].find('"') else {
+            break;
+        };
+        let id = &rest_after_colon[quote_start + 1..quote_start + 1 + quote_end];
+        if !id.is_empty() && !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_string());
+        }
     }
+    ids
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -2687,6 +2675,52 @@ mod tests {
         assert_eq!(
             parse_line_for(Provider::Antigravity, &canceled),
             vec![ParsedEvent::Completed]
+        );
+
+        // Multi-subagent creation registers a wait and SubagentSpawned for every worker.
+        let multi_subagents = serde_json::json!({
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Created the following subagents:\n[{\"conversationId\":\"sub-a\"},{\"conversationId\":\"sub-b\"}]"
+        })
+        .to_string();
+        let multi_events = parse_line_for(Provider::Antigravity, &multi_subagents);
+        assert!(multi_events.contains(&ParsedEvent::BackgroundTaskStarted {
+            task_id: "sub-a".to_string(),
+            activity: "Waiting on subagent".to_string(),
+        }));
+        assert!(multi_events.contains(&ParsedEvent::BackgroundTaskStarted {
+            task_id: "sub-b".to_string(),
+            activity: "Waiting on subagent".to_string(),
+        }));
+
+        // Task cancellation is removed only on confirmed GENERIC DONE result, not on planner call or ERROR.
+        let kill_call = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{
+                "name": "manage_task",
+                "arguments": { "Action": "kill", "TaskId": "conv-1/task-62" }
+            }]
+        })
+        .to_string();
+        assert!(
+            !parse_line_for(Provider::Antigravity, &kill_call)
+                .iter()
+                .any(|e| matches!(e, ParsedEvent::BackgroundTaskFinished { .. }))
+        );
+        let kill_confirmed = serde_json::json!({
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Task \"conv-1/task-62\" cancelled."
+        })
+        .to_string();
+        assert!(
+            parse_line_for(Provider::Antigravity, &kill_confirmed).contains(
+                &ParsedEvent::BackgroundTaskFinished {
+                    task_id: "conv-1/task-62".to_string(),
+                }
+            )
         );
     }
 }

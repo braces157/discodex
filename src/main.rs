@@ -562,9 +562,12 @@ fn worker_loop(
         }
         let newly_waiting = live_tracker.take_newly_waiting();
         let completed_peek = live_tracker.take_completed_for_peek();
-        let should_auto_peek =
-            completed_peek || !newly_completed.is_empty() || !newly_waiting.is_empty();
-        let hud_plays_sound = config.hud.enabled && config.hud.auto_peek && config.hud.sound;
+        let should_auto_peek = completed_peek || !newly_waiting.is_empty();
+        let hud_plays_sound = should_auto_peek
+            && config.hud.enabled
+            && config.hud.auto_peek
+            && config.hud.sound
+            && !dashboard::is_hud_suppressed();
         if config.notifications.notify_on_complete {
             for done in newly_completed {
                 let dur = live_agents::format_duration_short(done.duration_ms);
