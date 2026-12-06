@@ -60,6 +60,7 @@ Click the Discodex tray icon—or run `discodex --usage`, `discodex --usage --wi
 | <img src="assets/screenshots/usage-dashboard-compact.png" alt="Discodex Compact Usage Popup" width="400" /> | <img src="assets/screenshots/presence-priority.png" alt="Discodex Presence Priority and Dual Presence Settings" width="400" /> |
 
 - **Compact &amp; wide cockpit:** Toggle between the compact tray popup and a two-column analytics cockpit (`w`) featuring KPI sparklines, cache-savings telemetry, `12-Week` streak &amp; `Peak Hours` heatmaps, `Token Mix` donut, and click-to-expand model rows.
+- **Projects, Sessions & local SQLite index:** Switch to **Projects** (`--projects`) to inspect worktree-rolled-up spend, tokens, and cache efficiency per repo, click any project to drill into its **Sessions** (`--sessions`) with expandable per-session telemetry drawers, and use the footer **Save** / **Purge** controls to snapshot history in `%APPDATA%\Discodex\discodex.db` so it survives harness log rotation.
 - **Dual Presence &amp; visual priority:** Switch to the **Presence** tab to toggle `1 App` / `2 Apps` simultaneous Rich Presence and pin custom provider display priority across all 32 providers without hand-editing TOML.
 - **Normalized totals &amp; instant preload:** Cached input and reasoning output are normalized to inclusive totals once across every store format (JSONL, Zstandard, JSON, Markdown, SQLite + `-wal`), and a background tray preloader caches all four periods locally so the popup opens instantly.
 - **Interactive filters &amp; charts:** Filter hero cards, interactive `Area`, `Bar`, or `Dots` charts (`c` — `Tokens`, `Cost`, `Calls`; `Total` vs `Providers`; hover to inspect &amp; drag to compare ranges; rolling `24h` hourly on `Last 24h`), heatmaps, and sortable model rows by time period (`Last 24h`, `7d`, `30d`, `All`) and provider.
@@ -167,7 +168,7 @@ cargo build --release
 Run from the download directory (or use `discodex` directly after `tools/discodex.ps1 install` adds it to `PATH`):
 
 ```powershell
-.\discodex.exe --usage          # Open the GPUI Usage Dashboard (add --wide for 2-column layout)
+.\discodex.exe --usage          # Open the GPUI Usage Dashboard (add --wide, --projects, or --sessions)
 .\discodex.exe --presence       # Open Presence Priority & Dual Presence settings
 .\discodex.exe --diagnostics    # Print a standalone local diagnostics snapshot
 .\discodex.exe --restart        # Cleanly restart (alias: --replace)

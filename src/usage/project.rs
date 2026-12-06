@@ -49,9 +49,7 @@ pub(crate) fn resolve_project_name(raw_path: &str) -> Option<String> {
         .or_else(|| trimmed.strip_prefix("//?/"))
         .unwrap_or(trimmed);
     let path = Path::new(cleaned);
-    let start_dir = if path.is_file() {
-        path.parent().unwrap_or(path)
-    } else if !path.exists() && looks_like_file_path(path) {
+    let start_dir = if path.is_file() || (!path.exists() && looks_like_file_path(path)) {
         path.parent().unwrap_or(path)
     } else {
         path

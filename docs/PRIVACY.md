@@ -58,7 +58,7 @@ Presence logs and tray status use the same privacy settings as outgoing activity
 
 ## Network behavior
 
-The native Usage Dashboard reads Codex and Claude Code numeric usage metadata separately from presence detection. Its in-memory rows contain model identifiers, reasoning effort labels, tokens, task durations, and timestamps. It excludes conversation text, project names, and full paths. Usage totals are not added to Discord presence. Local pricing rates are stored in `%APPDATA%\Discodex\usage-rates.toml`. The dashboard opens no network listener. See [Track model usage](USAGE.md) for coverage and cost limitations.
+The native Usage Dashboard reads local AI coding harness numeric usage metadata separately from presence detection and indexes unchanged sources locally in `%APPDATA%\Discodex\discodex.db` (keyed by opaque source digests) alongside `%APPDATA%\Discodex\usage-cache.json`. Stored metadata contains model identifiers, reasoning effort labels, opaque session handles, local-only repo/folder basenames (rolling up git worktrees to their parent repo name), tokens, task durations, and timestamps. It excludes prompts, responses, reasoning prose, tool arguments, raw conversation IDs, and full file paths. Live entries mirror source logs on disk unless you explicitly click **Save** to archive a local snapshot (erasable anytime with **Purge**). Usage totals and archived history are never added to Discord presence. Local pricing rates are stored in `%APPDATA%\Discodex\usage-rates.toml`. The dashboard opens no network listener. See [Track model usage](USAGE.md) for coverage and cost limitations.
 
 Discodex publishes Rich Presence through Discord's local IPC connection. It does not run its own telemetry service or require a Discodex account.
 
