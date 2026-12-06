@@ -7,7 +7,7 @@ cargo run --release -- --usage
 cargo run --release -- --usage --wide
 ```
 
-The popup closes with Escape, its close button, or a click outside it. Pin (`p`) keeps it open while you use other windows, `w` toggles Compact and Wide layout, `c` switches between Stacked Bar and Area charts, `1`–`4` switch periods, and `r` refreshes. Closing it leaves Discord presence running.
+The popup closes with Escape, its close button, or a click outside it. Pin (`p`) keeps it open while you use other windows, `w` toggles Compact and Wide layout, `c` switches between Stacked Bar and Area charts, `1`–`4` switch periods, and `r` refreshes. Use the top navigation bar (or `--projects` / `--sessions` / `--presence`) to switch between **Overview**, **Projects**, **Sessions**, and **Presence**. Closing it leaves Discord presence running.
 
 ## Read usage for a period
 
@@ -61,9 +61,9 @@ Supported local stores include:
 
 Missing local directories for harnesses you have not installed are skipped silently. Focused-window-only apps (such as web ChatGPT, Claude web, Gemini web, Perplexity, or Poe) and harnesses that do not record local token counts cannot supply token usage.
 
-The scanner caches unchanged files and databases (including SQLite `-wal` sidecars) in a background tray preloader across all four periods and persists the latest aggregated snapshot to `%APPDATA%\Discodex\usage-cache.json` so the popup opens and switches periods without waiting for a cold log scan. Refreshes and restarts reconstruct totals from source logs rather than adding to a saved counter, and deleting source logs removes their contribution. Limits on scanned files, bytes, lines, and metadata records produce coverage warnings.
+The scanner caches parsed source files and materialized session summaries locally in `%APPDATA%\Discodex\discodex.db` (SQLite WAL, keyed by opaque source digests and file/WAL fingerprints) and persists the aggregated snapshot to `%APPDATA%\Discodex\usage-cache.json` so cold restarts hydrate without reparsing unchanged logs and the popup opens instantly. By default `discodex.db` mirrors live source logs—deleting a source log removes its live contribution on the next scan. Use the footer **Save** button to snapshot reconciled sessions into the local archive so history survives future harness log deletion (without double-counting active sessions in place), and **Purge** (two-step confirmation) to erase saved snapshots at any time. Two edge-case limitations apply to saved archives: moving an Aider `.aider.chat.history.md` file to a different scanned path changes its path-derived session handle and may count it again, and if a multi-file session is partially deleted on disk before clicking **Save** again, the newer live snapshot replaces the earlier archive for that session handle. Limits on scanned files, bytes, lines, and metadata records produce coverage warnings.
 
-Snapshots and `usage-cache.json` contain model identifiers, effort, numeric usage, timestamps, and pricing metadata. They exclude prompts, responses, reasoning prose, tool arguments, project names, and raw absolute paths. The popup opens no network listener and adds no usage totals to Discord.
+Snapshots, `usage-cache.json`, and `discodex.db` contain model identifiers, effort, opaque session handles, local-only repo/folder basenames (rolling up git worktrees to their parent repo name), numeric usage, timestamps, and pricing metadata. They exclude prompts, responses, reasoning prose, tool arguments, raw conversation IDs, and raw absolute paths. The popup opens no network listener and adds no usage totals to Discord.
 
 ## Build the GPUI window
 

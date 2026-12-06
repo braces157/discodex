@@ -9,8 +9,10 @@ mod format;
 mod heatmap;
 mod models;
 mod presence;
+mod projects;
 mod providers;
 mod series;
+mod sessions;
 mod sparkline;
 mod summary;
 mod theme;
@@ -40,6 +42,8 @@ use self::{
         ChartStyle, HeatmapTab, LayoutMode, Metric, ModelSort, StackBreakdown, sort_model_rows,
     },
     heatmap::HeatmapHover,
+    projects::ProjectSort,
+    sessions::SessionSort,
     theme::{Assets, BG_CANVAS, BORDER_OUTER, FONT_UI, TEXT_PRIMARY},
     view::toggle_chart_style,
     window::{Placement, acquire_usage_mutex, focus_existing},
@@ -57,7 +61,9 @@ pub fn run_standalone() -> Result<(), Box<dyn std::error::Error>> {
     let Some(_guard) = acquire_usage_mutex()? else {
         return Ok(());
     };
-    let initial_layout = if std::env::args().any(|arg| arg == "--wide") {
+    let initial_layout = if std::env::args()
+        .any(|arg| matches!(arg.as_str(), "--wide" | "--projects" | "--sessions"))
+    {
         LayoutMode::Wide
     } else {
         LayoutMode::Compact
@@ -118,6 +124,8 @@ pub fn run_standalone() -> Result<(), Box<dyn std::error::Error>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardTab {
     Usage,
+    Projects,
+    Sessions,
     Presence,
 }
 
@@ -132,9 +140,17 @@ pub enum Action {
     ScrubChart(isize),
     HeatmapTab(HeatmapTab),
     ModelSort(ModelSort),
+    ProjectSort(ProjectSort),
+    SessionSort(SessionSort),
     ProviderFilter(Option<String>),
+    ProjectFilter(Option<String>),
+    DrillProject(String),
     ToggleModel((String, String, String)),
-    TogglePresenceTab,
+    ToggleSession((String, String)),
+    LoadMoreSessions,
+    SelectTab(DashboardTab),
+    SaveSnapshot,
+    PurgeArchive,
     SetDualPresence(bool),
     AddPriorityProvider(provider::Provider),
     RemovePriorityProvider(provider::Provider),
@@ -166,6 +182,12 @@ pub struct Dashboard {
     pub stack_by: StackBreakdown,
     pub heatmap_tab: HeatmapTab,
     pub model_sort: ModelSort,
+    pub project_sort: ProjectSort,
+    pub session_sort: SessionSort,
+    pub project_filter: Option<String>,
+    pub expanded_sessions: BTreeSet<(String, String)>,
+    pub session_visible_limit: usize,
+    pub confirm_purge: bool,
     pub bundle: Option<UsageBundle>,
     scope_key: String,
     cache_path: Option<PathBuf>,
@@ -245,6 +267,10 @@ impl Dashboard {
             };
         let initial_tab = if std::env::args().any(|argument| argument == "--presence") {
             DashboardTab::Presence
+        } else if std::env::args().any(|argument| argument == "--projects") {
+            DashboardTab::Projects
+        } else if std::env::args().any(|argument| argument == "--sessions") {
+            DashboardTab::Sessions
         } else {
             DashboardTab::Usage
         };
@@ -262,6 +288,12 @@ impl Dashboard {
             stack_by: StackBreakdown::TokenMix,
             heatmap_tab: HeatmapTab::Calendar,
             model_sort: ModelSort::Tokens,
+            project_sort: ProjectSort::Cost,
+            session_sort: SessionSort::Recent,
+            project_filter: None,
+            expanded_sessions: BTreeSet::new(),
+            session_visible_limit: 80,
+            confirm_purge: false,
             bundle: None,
             scope_key,
             cache_path,
@@ -392,7 +424,12 @@ impl Dashboard {
 
     fn apply_cached_bundle(&mut self, cached: CachedUsage) -> bool {
         let is_newer = self.bundle.as_ref().is_none_or(|current| {
-            usage_cache::is_newer_bundle(current.refreshed_at_ms(), self.cache_generation, &cached)
+            usage_cache::is_newer_bundle(
+                current.all.archive.archive_revision,
+                current.refreshed_at_ms(),
+                self.cache_generation,
+                &cached,
+            )
         });
         if !is_newer {
             return false;
@@ -532,6 +569,14 @@ impl Dashboard {
                     self.waiting_for_tray = None;
                     changed = true;
                 }
+                Update::ArchiveNotice(result) => {
+                    self.rates_message = Some(match result {
+                        Ok(msg) => msg,
+                        Err(error) => error,
+                    });
+                    self.refreshing = false;
+                    changed = true;
+                }
                 Update::Rates(result) => {
                     self.rates_message = Some(match result {
                         Ok(()) => "Custom rates opened in Notepad. Save, then refresh.".into(),
@@ -643,6 +688,8 @@ impl Dashboard {
                 self.hovered_heatmap = None;
             }
             Action::ModelSort(sort) => self.model_sort = sort,
+            Action::ProjectSort(sort) => self.project_sort = sort,
+            Action::SessionSort(sort) => self.session_sort = sort,
             Action::ProviderFilter(provider) => {
                 self.provider_filter = provider;
                 self.hovered_chart_idx = None;
@@ -652,20 +699,62 @@ impl Dashboard {
                 self.hovered_heatmap = None;
                 self.trigger_chart_reveal();
             }
+            Action::ProjectFilter(project) => {
+                self.project_filter = project;
+                self.session_visible_limit = 80;
+            }
+            Action::DrillProject(project) => {
+                self.project_filter = Some(project);
+                self.session_visible_limit = 80;
+                self.tab = DashboardTab::Sessions;
+                self.ensure_wide_layout(cx);
+            }
             Action::ToggleModel(key) => {
                 self.user_touched_model_expand = true;
                 if !self.expanded_models.remove(&key) {
                     self.expanded_models.insert(key);
                 }
             }
-            Action::TogglePresenceTab => {
-                self.tab = match self.tab {
-                    DashboardTab::Usage => {
-                        self.presence.reload_from_disk();
-                        DashboardTab::Presence
+            Action::ToggleSession(key) => {
+                if !self.expanded_sessions.remove(&key) {
+                    self.expanded_sessions.insert(key);
+                }
+            }
+            Action::LoadMoreSessions => {
+                self.session_visible_limit = self.session_visible_limit.saturating_add(80);
+            }
+            Action::SelectTab(tab) => {
+                self.confirm_purge = false;
+                if tab == DashboardTab::Presence {
+                    self.presence.reload_from_disk();
+                } else if matches!(tab, DashboardTab::Projects | DashboardTab::Sessions) {
+                    self.ensure_wide_layout(cx);
+                }
+                self.tab = tab;
+            }
+            Action::SaveSnapshot => {
+                self.confirm_purge = false;
+                if let Some(worker) = &self.worker {
+                    self.refreshing = true;
+                    self.rates_message = None;
+                    worker.save_snapshot();
+                } else {
+                    self.error = Some("The local usage worker is unavailable.".into());
+                }
+            }
+            Action::PurgeArchive => {
+                if !self.confirm_purge {
+                    self.confirm_purge = true;
+                } else {
+                    self.confirm_purge = false;
+                    if let Some(worker) = &self.worker {
+                        self.refreshing = true;
+                        self.rates_message = None;
+                        worker.purge_archive();
+                    } else {
+                        self.error = Some("The local usage worker is unavailable.".into());
                     }
-                    DashboardTab::Presence => DashboardTab::Usage,
-                };
+                }
             }
             Action::SetDualPresence(enabled) => {
                 self.presence.set_dual_presence(enabled);
@@ -722,6 +811,20 @@ impl Dashboard {
         cx.notify();
     }
 
+    fn ensure_wide_layout(&mut self, cx: &mut Context<Self>) {
+        if self.layout == LayoutMode::Wide {
+            return;
+        }
+        self.layout = LayoutMode::Wide;
+        self.maybe_auto_expand_wide();
+        let (w, h) = self.layout.dimensions();
+        cx.foreground_executor()
+            .spawn(async move {
+                Placement::resize_active_window(w, h, true);
+            })
+            .detach();
+    }
+
     pub fn act_with_window(
         &mut self,
         action: Action,
@@ -757,8 +860,15 @@ impl Render for Dashboard {
                 }
                 match event.keystroke.key.as_str() {
                     "escape" => {
-                        if this.tab == DashboardTab::Presence {
-                            this.act(Action::TogglePresenceTab, cx);
+                        if this.confirm_purge {
+                            this.confirm_purge = false;
+                            cx.notify();
+                        } else if this.tab == DashboardTab::Sessions
+                            && this.project_filter.is_some()
+                        {
+                            this.act(Action::ProjectFilter(None), cx);
+                        } else if this.tab != DashboardTab::Usage {
+                            this.act(Action::SelectTab(DashboardTab::Usage), cx);
                         } else if this.selected_range.is_some()
                             || this.pinned_baseline_idx.is_some()
                         {

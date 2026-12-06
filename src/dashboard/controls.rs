@@ -3,12 +3,13 @@ use gpui::{Context, FontWeight, IntoElement, div, prelude::*, px, rgb, rgba};
 use super::{
     Action, Dashboard,
     theme::{
-        ACCENT_AMBER, ACCENT_AMBER_BORDER, ACCENT_AMBER_SOFT, ACCENT_LIME, ACCENT_LIME_BORDER,
-        ACCENT_LIME_SOFT, BG_ELEVATED, BG_HOVER, BG_RECESSED, BG_SURFACE, BORDER_STRONG,
-        BORDER_SUBTLE, FONT_ICON, FONT_MONO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+        ACCENT_AMBER, ACCENT_AMBER_BORDER, ACCENT_AMBER_SOFT, ACCENT_ERR, ACCENT_ERR_BORDER,
+        ACCENT_ERR_SOFT, ACCENT_LIME, ACCENT_LIME_BORDER, ACCENT_LIME_SOFT, BG_ELEVATED, BG_HOVER,
+        BG_RECESSED, BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, FONT_ICON, FONT_MONO, TEXT_MUTED,
+        TEXT_PRIMARY, TEXT_SECONDARY,
     },
 };
-use crate::usage::UsagePeriod;
+use crate::usage::{ArchiveStatus, UsagePeriod};
 
 pub fn icon_button(
     id: &'static str,
@@ -411,9 +412,22 @@ pub fn render_info_drawer(date: &str, warnings: Vec<String>) -> impl IntoElement
 pub fn render_footer(
     updated: &str,
     scanned_files: usize,
+    archive: Option<&ArchiveStatus>,
+    confirm_purge: bool,
     info_open: bool,
     cx: &mut Context<Dashboard>,
 ) -> impl IntoElement + use<> {
+    let archive_note = match archive {
+        Some(a) if a.saved_sessions > 0 && a.saved_only_sessions > 0 => format!(
+            " · {} saved ({} retained)",
+            a.saved_sessions, a.saved_only_sessions
+        ),
+        Some(a) if a.saved_sessions > 0 => format!(" · {} saved", a.saved_sessions),
+        _ => String::new(),
+    };
+    let show_archive_actions = archive.is_some();
+    let has_saved = archive.is_some_and(|a| a.saved_sessions > 0);
+
     div()
         .flex_none()
         .bg(rgb(BG_RECESSED))
@@ -431,7 +445,7 @@ pub fn render_footer(
                 .text_size(px(10.5))
                 .text_color(rgb(TEXT_MUTED))
                 .truncate()
-                .child(format!("{updated} · {scanned_files} files")),
+                .child(format!("{updated} · {scanned_files} files{archive_note}")),
         )
         .child(
             div()
@@ -439,6 +453,57 @@ pub fn render_footer(
                 .items_center()
                 .gap(px(4.))
                 .flex_shrink_0()
+                .when(show_archive_actions, |bar| {
+                    bar.child(footer_button(
+                        "save-snapshot",
+                        "\u{E74E}",
+                        "Save",
+                        false,
+                        Action::SaveSnapshot,
+                        cx,
+                    ))
+                })
+                .when(has_saved, |bar| {
+                    let danger = confirm_purge;
+                    bar.child(
+                        div()
+                            .id("purge-archive")
+                            .h(px(24.))
+                            .px(px(7.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .border_1()
+                            .border_color(rgba(if danger {
+                                ACCENT_ERR_BORDER
+                            } else {
+                                0x00000000
+                            }))
+                            .bg(rgba(if danger { ACCENT_ERR_SOFT } else { 0x00000000 }))
+                            .text_color(rgb(if danger { ACCENT_ERR } else { TEXT_MUTED }))
+                            .hover(move |s| {
+                                s.bg(rgba(if danger { ACCENT_ERR_SOFT } else { BG_HOVER }))
+                                    .text_color(rgb(if danger { ACCENT_ERR } else { TEXT_PRIMARY }))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.act(Action::PurgeArchive, cx);
+                            }))
+                            .child(
+                                div()
+                                    .font_family(FONT_ICON)
+                                    .text_size(px(10.5))
+                                    .child("\u{E74D}"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(if danger { "Confirm purge?" } else { "Purge" }),
+                            ),
+                    )
+                })
                 .child(footer_button(
                     "info",
                     "\u{E946}",
