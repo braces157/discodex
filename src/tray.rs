@@ -1,6 +1,11 @@
 use std::{
     cell::RefCell,
-    sync::{Arc, Mutex, OnceLock, mpsc::Sender},
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicIsize, Ordering},
+        mpsc::Sender,
+    },
     time::{Duration, Instant},
 };
 
@@ -19,9 +24,9 @@ use windows::{
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Shell::{
-                ExtractIconExW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
-                NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-                Shell_NotifyIconW,
+                ExtractIconExW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO,
+                NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4,
+                NOTIFYICONDATAW, Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CW_USEDEFAULT, ChangeWindowMessageFilterEx, CreatePopupMenu,
@@ -45,6 +50,7 @@ use crate::{WorkerEvent, config::PrivacySettings};
 const TRAY_WINDOW_CLASS: PCWSTR = w!("DiscodexTrayWindow");
 const TRAY_WINDOW_TITLE: PCWSTR = w!("Discodex");
 const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_TRAY_NOTIFY: u32 = WM_APP + 2;
 const KEYBOARD_SELECT: u32 = NIN_SELECT | 1;
 const RETRY_TIMER_ID: usize = 1;
 const RETRY_TIMER_MS: u32 = 5_000;
@@ -63,6 +69,7 @@ const ID_USAGE: usize = 1012;
 const ID_RESTART: usize = 1013;
 const ID_DUAL_PRESENCE: usize = 1014;
 const ID_PRESENCE_PRIORITY: usize = 1015;
+const ID_WORKBENCH: usize = 1016;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayExitAction {
@@ -86,6 +93,59 @@ struct TrayGlobals {
 }
 
 static GLOBALS: OnceLock<TrayGlobals> = OnceLock::new();
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static PENDING_NOTIFICATIONS: OnceLock<Mutex<VecDeque<(String, String)>>> = OnceLock::new();
+
+/// Queues a native Windows notification-area balloon toast from any worker thread.
+pub fn post_notification(title: impl Into<String>, body: impl Into<String>) {
+    let raw_hwnd = TRAY_HWND.load(Ordering::Acquire);
+    if raw_hwnd == 0 {
+        return;
+    }
+    let queue = PENDING_NOTIFICATIONS.get_or_init(|| Mutex::new(VecDeque::new()));
+    {
+        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= 8 {
+            q.pop_front();
+        }
+        q.push_back((title.into(), body.into()));
+    }
+    // SAFETY: `raw_hwnd` is the live tray message window created by `tray::run` and cleared before destroy.
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(raw_hwnd as *mut core::ffi::c_void)),
+            WM_TRAY_NOTIFY,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+fn flush_pending_notification(hwnd: HWND) {
+    let Some(queue) = PENDING_NOTIFICATIONS.get() else {
+        return;
+    };
+    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+    let Some((title, body)) = next else {
+        return;
+    };
+    let target = TRAY_WINDOW.with(|cell| {
+        let borrow = cell.borrow();
+        let state = (*borrow)?;
+        (state.tray_added && state.nid.hWnd == hwnd).then_some(state.nid)
+    });
+    let Some(mut nid) = target else {
+        return;
+    };
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    copy_wide(&mut nid.szInfoTitle, &title);
+    copy_wide(&mut nid.szInfo, &body);
+    // SAFETY: `nid` points to our owned tray icon on the UI thread with null-terminated UTF-16 buffers.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct TrayWindowState {
@@ -320,6 +380,7 @@ pub fn run(
             });
         });
         re_add_tray_icon(hwnd, false);
+        TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
 
         let ready_wide = crate::instance::tray_ready_event_name_for_pid(std::process::id());
         let ready_event = CreateEventW(None, true, true, PCWSTR(ready_wide.as_ptr())).ok();
@@ -328,6 +389,7 @@ pub fn run(
         }
 
         run_message_loop(quit_event);
+        TRAY_HWND.store(0, Ordering::Release);
 
         if let Some(ev) = ready_event {
             let _ = CloseHandle(ev);
@@ -436,6 +498,10 @@ unsafe extern "system" fn window_proc(
             re_add_tray_icon(hwnd, true);
             LRESULT(0)
         }
+        WM_TRAY_NOTIFY => {
+            flush_pending_notification(hwnd);
+            LRESULT(0)
+        }
         WM_TRAYICON => {
             // With NOTIFYICON_VERSION_4, the notification code is stored in LOWORD(lParam).
             let event = (lparam.0 as u32) & 0xffff;
@@ -458,6 +524,11 @@ unsafe extern "system" fn window_proc(
                     ID_USAGE => {
                         if let Err(error) = crate::dashboard::show() {
                             crate::log_line(&format!("Could not open usage dashboard: {error}"));
+                        }
+                    }
+                    ID_WORKBENCH => {
+                        if let Err(error) = crate::dashboard::show_workbench() {
+                            crate::log_line(&format!("Could not open workbench: {error}"));
                         }
                     }
                     ID_PRESENCE_PRIORITY => {
@@ -593,6 +664,7 @@ unsafe fn show_menu(hwnd: HWND) {
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         append_item(menu, ID_USAGE, "Usage Dashboard", false, false);
+        append_item(menu, ID_WORKBENCH, "Open Workbench", false, false);
         append_item(
             menu,
             ID_PRESENCE_PRIORITY,

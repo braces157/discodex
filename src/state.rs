@@ -375,6 +375,44 @@ impl ActivityState {
             .map(|(snapshot, _, _)| snapshot)
             .collect()
     }
+
+    /// Returns all currently active rich sessions across every harness as privacy-safe
+    /// live agent entries (using opaque session handles, never raw file paths or reasoning).
+    pub fn all_active_live_agents(&self) -> Vec<crate::live_agents::LiveAgentEntry> {
+        let mut entries: Vec<crate::live_agents::LiveAgentEntry> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.active)
+            .map(|(path, session)| {
+                let slug = session.provider.logo_slug();
+                let id = crate::live_agents::opaque_live_id(slug, &path.to_string_lossy());
+                crate::live_agents::LiveAgentEntry {
+                    id,
+                    provider_slug: slug.to_owned(),
+                    provider_name: session.provider.display_name().to_owned(),
+                    project: session.project.clone(),
+                    project_stack: session.project_stack.clone(),
+                    current_file: session.current_file.clone(),
+                    current_language: session.current_language.clone(),
+                    activity: session.activity.clone(),
+                    phase: session.phase.label().to_owned(),
+                    agent: session.agent.clone(),
+                    started_at_ms: session.started_at_ms,
+                    last_activity_ms: session.last_activity_ms,
+                    active_tools_count: session.active_tools.len(),
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            let a_running = a.phase == "Running tools";
+            let b_running = b.phase == "Running tools";
+            b_running
+                .cmp(&a_running)
+                .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
+                .then_with(|| a.provider_slug.cmp(&b.provider_slug))
+        });
+        entries
+    }
 }
 
 fn compare_candidates(
