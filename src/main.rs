@@ -673,13 +673,15 @@ fn worker_loop(
                     }
                 }
             }
-            WorkerEvent::ToggleTopHud => {
-                config.hud.enabled = !config.hud.enabled;
-                hud_sensor.update(&config.hud);
-                if let Err(error) = config.save(&config_path) {
+            WorkerEvent::ToggleTopHud => match config.toggle_hud_enabled_file(&config_path) {
+                Ok(updated) => {
+                    config = updated;
+                    hud_sensor.update(&config.hud);
+                }
+                Err(error) => {
                     log_line(&format!("Could not save HUD setting: {error}"));
                 }
-            }
+            },
             WorkerEvent::ToggleForegroundDetection => {
                 config.foreground_detection = !config.foreground_detection;
                 let _ = config.save(&config_path);

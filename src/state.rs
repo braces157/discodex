@@ -99,7 +99,12 @@ impl SessionState {
     fn clear_steps(&mut self) {
         self.steps.clear();
         self.step_ids.clear();
-        self.next_task_id = 0;
+    }
+
+    fn waiting_tracked_tool(&self) -> Option<&ToolActivity> {
+        self.active_tools
+            .values()
+            .find(|activity| activity.label == "Waiting for input")
     }
     fn start_tool(&mut self, activity: ToolActivity, now_ms: i64) {
         self.active = true;
@@ -291,11 +296,22 @@ impl ActivityState {
             }
             ParsedEvent::TrackedToolStarted { call_id, activity } => {
                 session.active_tools.insert(call_id, activity.clone());
-                session.start_tool(activity, now_ms);
+                let effective = if activity.label == "Waiting for input" {
+                    activity
+                } else if let Some(waiting) = session.waiting_tracked_tool().cloned() {
+                    waiting
+                } else {
+                    activity
+                };
+                session.start_tool(effective, now_ms);
             }
             ParsedEvent::TrackedToolFinished { call_id } => {
                 if session.active && session.active_tools.remove(&call_id).is_some() {
-                    if let Some(activity) = session.active_tools.values().next().cloned() {
+                    if let Some(activity) = session
+                        .waiting_tracked_tool()
+                        .or_else(|| session.active_tools.values().next())
+                        .cloned()
+                    {
                         session.start_tool(activity, now_ms);
                     } else {
                         session.finish_tool(now_ms);
@@ -337,7 +353,14 @@ impl ActivityState {
                             .parse::<usize>()
                             .ok()
                             .and_then(|n| n.checked_sub(1))
-                            .filter(|&i| i < session.steps.len())
+                            .filter(|&i| {
+                                i < session.steps.len()
+                                    && session
+                                        .step_ids
+                                        .get(i)
+                                        .and_then(|id| id.as_deref())
+                                        .is_none()
+                            })
                     });
                 if let Some(idx) = index {
                     if deleted {
@@ -1397,5 +1420,153 @@ mod tests {
         let after = state.all_active_live_agents();
         assert_eq!(after[0].project, "run_proj");
         assert!(after.iter().all(|entry| entry.phase != "Needs input"));
+    }
+
+    #[test]
+    fn concurrent_tracked_tool_preserves_waiting_priority_until_question_finishes() {
+        let mut state = ActivityState::default();
+        let path = Path::new("cline_proj");
+        start(&mut state, "cline_proj", 1_000);
+        state.apply(
+            path,
+            Provider::Cline,
+            ParsedEvent::TrackedToolStarted {
+                call_id: "ask-1".to_string(),
+                activity: ToolActivity {
+                    label: "Waiting for input".to_string(),
+                    file: None,
+                    language: None,
+                },
+            },
+            1_100,
+        );
+        state.apply(
+            path,
+            Provider::Cline,
+            ParsedEvent::TrackedToolStarted {
+                call_id: "read-1".to_string(),
+                activity: ToolActivity {
+                    label: "Reading project files".to_string(),
+                    file: Some("main.rs".to_string()),
+                    language: Some("Rust".to_string()),
+                },
+            },
+            1_200,
+        );
+        let live = state.all_active_live_agents();
+        assert_eq!(live[0].phase, "Needs input");
+
+        // Finishing the question while read-1 is still active returns to Running tools.
+        state.apply(
+            path,
+            Provider::Cline,
+            ParsedEvent::TrackedToolFinished {
+                call_id: "ask-1".to_string(),
+            },
+            1_300,
+        );
+        let after = state.all_active_live_agents();
+        assert_eq!(after[0].phase, "Running tools");
+    }
+
+    #[test]
+    fn incremental_task_ids_continue_across_turns_and_ignore_deleted_ids() {
+        let mut state = ActivityState::default();
+        let path = Path::new("claude_tasks");
+        start(&mut state, "claude_tasks", 1_000);
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepCreated {
+                title: "Task A".to_string(),
+            },
+            1_100,
+        );
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepCreated {
+                title: "Task B".to_string(),
+            },
+            1_200,
+        );
+        // Delete task "1" (Task A); remaining task B has tracked ID "2".
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepStatusChanged {
+                task_id: "1".to_string(),
+                title: None,
+                status: None,
+                deleted: true,
+            },
+            1_300,
+        );
+        // Stale update for deleted task "1" must not mutate or delete task B at index 0.
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepStatusChanged {
+                task_id: "1".to_string(),
+                title: Some("Clobbered".to_string()),
+                status: Some(StepStatus::Failed),
+                deleted: false,
+            },
+            1_400,
+        );
+        let live = state.all_active_live_agents();
+        assert_eq!(live[0].steps.len(), 1);
+        assert_eq!(live[0].steps[0].title, "Task B");
+        assert_eq!(live[0].steps[0].status, StepStatus::Pending);
+
+        // Update for surviving task "2" still updates Task B.
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepStatusChanged {
+                task_id: "2".to_string(),
+                title: None,
+                status: Some(StepStatus::Done),
+                deleted: false,
+            },
+            1_500,
+        );
+        assert_eq!(
+            state.all_active_live_agents()[0].steps[0].status,
+            StepStatus::Done
+        );
+
+        // Next turn keeps next_task_id incrementing ("3"), so native ID "3" matches.
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 2_000,
+            },
+            2_000,
+        );
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepCreated {
+                title: "Task C".to_string(),
+            },
+            2_100,
+        );
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepStatusChanged {
+                task_id: "3".to_string(),
+                title: None,
+                status: Some(StepStatus::InProgress),
+                deleted: false,
+            },
+            2_200,
+        );
+        let next_turn = state.all_active_live_agents();
+        assert_eq!(next_turn[0].steps.len(), 1);
+        assert_eq!(next_turn[0].steps[0].title, "Task C");
+        assert_eq!(next_turn[0].steps[0].status, StepStatus::InProgress);
     }
 }

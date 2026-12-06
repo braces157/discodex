@@ -269,6 +269,7 @@ struct HudView {
     today_cost_usd: Option<f64>,
     mode: HudMode,
     peek_mode: bool,
+    show_recent_done: bool,
     peek_hovered: bool,
     peek_started_at: Instant,
     fullscreen_hidden: bool,
@@ -295,12 +296,13 @@ impl HudView {
         let now_ms = crate::now_ms();
         let live_snap = live_path
             .as_deref()
-            .and_then(live_agents::load_live_snapshot_checked);
+            .and_then(|path| live_agents::try_load_live_snapshot_checked(path).ok());
         let rows = live_snap
             .as_ref()
             .map(|snap| build_hud_rows(snap, now_ms, peek))
             .unwrap_or_default();
-        let (today_cost_usd, recent_history) = load_today_and_recent(live_snap.as_ref());
+        let (loaded_cost, recent_history) = load_today_and_recent(live_snap.as_ref());
+        let today_cost_usd = loaded_cost.flatten();
 
         let compact_w = estimate_compact_width(&rows, today_cost_usd);
         let mut slide_y = SpringState::default();
@@ -337,6 +339,7 @@ impl HudView {
                 HudMode::Resting
             },
             peek_mode: peek,
+            show_recent_done: peek,
             peek_hovered: false,
             peek_started_at: now,
             fullscreen_hidden: false,
@@ -385,11 +388,11 @@ impl HudView {
     fn reload_live(&mut self, cx: &mut Context<Self>) {
         let now_ms = crate::now_ms();
         if let Some(path) = self.live_path.as_deref()
-            && let Some(snap) = live_agents::load_live_snapshot_checked(path)
+            && let Ok(snap) = live_agents::try_load_live_snapshot_checked(path)
         {
-            self.rows = build_hud_rows(&snap, now_ms, self.peek_mode);
-            let (cost, recent) = load_today_and_recent(Some(&snap));
-            if cost.is_some() {
+            self.rows = build_hud_rows(&snap, now_ms, self.show_recent_done);
+            let (loaded_cost, recent) = load_today_and_recent(Some(&snap));
+            if let Some(cost) = loaded_cost {
                 self.today_cost_usd = cost;
             }
             self.recent_history = recent;
@@ -459,6 +462,7 @@ impl HudView {
         let now = Instant::now();
         self.mode = HudMode::Compact;
         self.peek_mode = peek;
+        self.show_recent_done = peek;
         self.peek_hovered = false;
         self.peek_started_at = now;
         self.unfurled_at = now;
@@ -525,9 +529,11 @@ impl HudView {
             let live_snap = self
                 .live_path
                 .as_deref()
-                .and_then(live_agents::load_live_snapshot_checked);
-            let (cost, recent) = load_today_and_recent(live_snap.as_ref());
-            self.today_cost_usd = cost;
+                .and_then(|path| live_agents::try_load_live_snapshot_checked(path).ok());
+            let (loaded_cost, recent) = load_today_and_recent(live_snap.as_ref());
+            if let Some(cost) = loaded_cost {
+                self.today_cost_usd = cost;
+            }
             self.recent_history = recent;
             if !self.hud_settings.enabled {
                 cx.quit();
@@ -624,6 +630,7 @@ impl HudView {
             if !y_moving || self.slide_y.value <= HUD_TOP_HIDDEN_Y + 2.5 {
                 self.mode = HudMode::Resting;
                 self.peek_mode = false;
+                self.show_recent_done = false;
                 self.dwell_progress = 0.0;
                 self.lip_w.snap_to(64.0);
                 // Disarm dwell tracker until cursor leaves top edge so it won't bounce back open.
@@ -1199,12 +1206,15 @@ impl HudView {
             rows_col.into_any_element()
         };
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(body)
+        div().size_full().flex().flex_col().child(header).child(
+            div()
+                .id("hud-expanded-body")
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(body),
+        )
     }
 
     fn render_agent_row(
@@ -1416,7 +1426,7 @@ impl HudView {
                     .flex_col()
                     .gap(px(5.));
 
-                for step in row.steps.iter().take(12) {
+                for step in &row.steps {
                     list = list.child(render_step_item(step));
                 }
                 block = block.child(list);
@@ -1838,7 +1848,7 @@ fn estimate_expanded_height(rows: &[HudAgentRow], expanded_steps: &BTreeSet<Stri
         if !row.steps.is_empty() {
             body_h += 30.0;
             if expanded_steps.contains(&row.id) {
-                let visible_steps = row.steps.len().min(12) as f32;
+                let visible_steps = row.steps.len() as f32;
                 body_h += 24.0 + visible_steps * 22.0;
             }
         }
@@ -1856,7 +1866,7 @@ fn load_hud_settings() -> HudSettings {
 
 fn load_today_and_recent(
     live_snap: Option<&LiveAgentSnapshot>,
-) -> (Option<f64>, Vec<HudRecentItem>) {
+) -> (Option<Option<f64>>, Vec<HudRecentItem>) {
     let mut recent: Vec<HudRecentItem> = Vec::new();
     if let Some(snap) = live_snap {
         for done in &snap.recent_completed {
@@ -1893,16 +1903,6 @@ fn load_today_and_recent(
             .iter()
             .find(|d| d.date == today)
             .and_then(|d| d.estimated_cost_usd)
-            .or_else(|| {
-                let sum: f64 = cached
-                    .bundle
-                    .last_24h
-                    .rows
-                    .iter()
-                    .filter_map(|r| r.estimated_cost_usd)
-                    .sum();
-                (sum > 0.0).then_some(sum)
-            })
             .filter(|c| c.is_finite() && *c > 0.0);
 
         let mut sessions = cached.bundle.week.sessions;
@@ -1932,7 +1932,7 @@ fn load_today_and_recent(
                 last_seen_ms: s.last_seen_ms,
             });
         }
-        cost
+        Some(cost)
     });
 
     recent.sort_by_key(|b| std::cmp::Reverse(b.last_seen_ms));

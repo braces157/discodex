@@ -387,6 +387,7 @@ impl<'a> PollContext<'a> {
         };
 
         let mut active_pending_keys: HashSet<String> = HashSet::new();
+        let mut active_stale_keys: HashSet<String> = HashSet::new();
         let mut active_threads: HashSet<String> = HashSet::new();
         let mut pending_rows: Vec<(String, String, String, Option<i64>)> = Vec::new();
         while let Ok(Some(row)) = rows.next() {
@@ -404,9 +405,16 @@ impl<'a> PollContext<'a> {
         }
 
         for (req_id, thread_id, kind, created_ms) in pending_rows {
+            let stale_key = format!("req_stale:{req_id}:{thread_id}");
+            if self.seen.contains(&stale_key) {
+                active_stale_keys.insert(stale_key);
+                continue;
+            }
             if initial_poll
                 && created_ms.is_some_and(|ts| now_ms.saturating_sub(ts) > STALE_BOOTSTRAP_MS)
             {
+                self.seen.insert(stale_key.clone());
+                active_stale_keys.insert(stale_key);
                 continue;
             }
             let key = format!("req_pending:{req_id}:{thread_id}");
@@ -464,6 +472,8 @@ impl<'a> PollContext<'a> {
                 }
             }
         }
+        self.seen
+            .retain(|k| !k.starts_with("req_stale:") || active_stale_keys.contains(k));
     }
 }
 
@@ -740,8 +750,15 @@ fn translate_event(
                 .to_ascii_lowercase();
             let run_id = payload.get("id").and_then(Value::as_str).unwrap_or("");
             if matches!(status.as_str(), "preparing" | "starting" | "running") {
-                if !run_id.is_empty() && !seen.insert(format!("run_started:{run_id}")) {
-                    return Vec::new();
+                if !run_id.is_empty() {
+                    let was_waiting = seen.remove(&format!("run_waiting:{run_id}"));
+                    if !seen.insert(format!("run_started:{run_id}")) {
+                        return if was_waiting {
+                            vec![ParsedEvent::Thinking { reasoning: None }]
+                        } else {
+                            Vec::new()
+                        };
+                    }
                 }
                 let started_at_ms = payload
                     .get("startedAt")
@@ -751,6 +768,9 @@ fn translate_event(
                     .unwrap_or(now_ms);
                 vec![ParsedEvent::TaskStarted { started_at_ms }]
             } else if status == "waiting" {
+                if !run_id.is_empty() {
+                    seen.insert(format!("run_waiting:{run_id}"));
+                }
                 vec![ParsedEvent::WaitingForInput {
                     activity: "Waiting for input".to_string(),
                 }]
@@ -758,6 +778,9 @@ fn translate_event(
                 status.as_str(),
                 "completed" | "failed" | "cancelled" | "interrupted" | "errored" | "stopped"
             ) {
+                if !run_id.is_empty() {
+                    seen.remove(&format!("run_waiting:{run_id}"));
+                }
                 vec![ParsedEvent::Completed]
             } else {
                 Vec::new()
@@ -1702,5 +1725,121 @@ mod tests {
         let debug = format!("{completed:?}");
         assert!(!debug.contains("PRIVATE_THREAD_TITLE"));
         assert!(!debug.contains("PRIVATE_SUMMARY"));
+    }
+
+    #[test]
+    fn stale_bootstrap_runtime_request_stays_suppressed_on_later_polls() {
+        let tmp = TempDb::new("stale-req-suppressed");
+        let conn = tmp.conn();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_runtime_requests (
+                runtime_request_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES (?1, ?2)",
+            rusqlite::params!["proj-1", r"C:\Users\Alice\Documents\Discodex"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["thread-1", "proj-1", r#"{"id":"thread-1"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, kind, status, created_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "req-old",
+                "thread-1",
+                "approval",
+                "pending",
+                "2026-11-25T09:00:00.000Z",
+                "{}"
+            ],
+        )
+        .unwrap();
+
+        let now = parse_timestamp_str("2026-11-25T10:00:00.000Z").unwrap();
+        let mut seen = HashSet::new();
+        // Initial poll skips the 1-hour-old pending request.
+        assert!(poll_at(&tmp.path, &mut seen, now).is_empty());
+        // Subsequent poll must keep the same unchanged historical row suppressed.
+        assert!(poll_at(&tmp.path, &mut seen, now + 2_000).is_empty());
+
+        // A genuinely new pending request still emits WaitingForInput.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, kind, status, created_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "req-new",
+                "thread-1",
+                "approval",
+                "pending",
+                "2026-11-25T10:00:03.000Z",
+                "{}"
+            ],
+        )
+        .unwrap();
+        let next = poll_at(&tmp.path, &mut seen, now + 4_000);
+        assert!(next.iter().any(|e| matches!(
+            &e.event,
+            ParsedEvent::WaitingForInput { activity } if activity == "Needs approval"
+        )));
+    }
+
+    #[test]
+    fn same_run_resuming_from_waiting_clears_waiting_without_restarting_task() {
+        let mut seen = HashSet::new();
+        let started = translate_event(
+            "run.created",
+            &serde_json::json!({"id": "run-1", "status": "starting"}),
+            Some(1_000),
+            1_000,
+            &mut seen,
+        );
+        assert_eq!(
+            started,
+            vec![ParsedEvent::TaskStarted {
+                started_at_ms: 1_000
+            }]
+        );
+
+        let waiting = translate_event(
+            "run.updated",
+            &serde_json::json!({"id": "run-1", "status": "waiting"}),
+            Some(2_000),
+            2_000,
+            &mut seen,
+        );
+        assert_eq!(
+            waiting,
+            vec![ParsedEvent::WaitingForInput {
+                activity: "Waiting for input".to_string()
+            }]
+        );
+
+        let resumed = translate_event(
+            "run.updated",
+            &serde_json::json!({"id": "run-1", "status": "running"}),
+            Some(3_000),
+            3_000,
+            &mut seen,
+        );
+        assert_eq!(resumed, vec![ParsedEvent::Thinking { reasoning: None }]);
+
+        // Subsequent duplicate running updates stay silent.
+        let duplicate = translate_event(
+            "run.updated",
+            &serde_json::json!({"id": "run-1", "status": "running"}),
+            Some(4_000),
+            4_000,
+            &mut seen,
+        );
+        assert!(duplicate.is_empty());
     }
 }

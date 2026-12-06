@@ -280,6 +280,26 @@ impl AppConfig {
         }
     }
 
+    /// Toggles `hud.enabled` against the current on-disk `config.toml` while
+    /// preserving external edits, omitted `[privacy]` keys, and retained opt-outs.
+    pub fn toggle_hud_enabled_file(&self, path: &Path) -> Result<Self, String> {
+        match Self::patch_file(path, self, |table, current| {
+            let next = !current.hud.enabled;
+            let hud_entry = table
+                .entry("hud")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if !hud_entry.is_table() {
+                *hud_entry = toml::Value::Table(toml::Table::new());
+            }
+            if let Some(hud_table) = hud_entry.as_table_mut() {
+                hud_table.insert("enabled".into(), toml::Value::Boolean(next));
+            }
+            Some(())
+        })? {
+            PatchOutcome::Updated { config, .. } | PatchOutcome::Unchanged(config) => Ok(config),
+        }
+    }
+
     pub fn effective_discord_application_id(&self) -> String {
         effective_application_id(
             &self.discord_application_id,
@@ -435,6 +455,32 @@ mod tests {
         assert!(updated.hud.enabled);
         assert_eq!(updated.hud.hover_delay_ms, 600);
         assert!(!updated.hud.auto_peek);
+    }
+
+    #[test]
+    fn toggle_hud_enabled_file_preserves_external_edits_and_privacy() {
+        let dir =
+            std::env::temp_dir().join(format!("discodex-hud-toggle-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "[privacy]\nshow_project_names = false\n[hud]\nhover_delay_ms = 500\n",
+        )
+        .unwrap();
+
+        let fallback = AppConfig::default();
+        let toggled = fallback.toggle_hud_enabled_file(&path).unwrap();
+        assert!(!toggled.hud.enabled);
+        assert_eq!(toggled.hud.hover_delay_ms, 500);
+        assert!(!toggled.privacy.show_project_names);
+
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("show_project_names = false"));
+        assert!(disk.contains("hover_delay_ms = 500"));
+        assert!(disk.contains("enabled = false"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

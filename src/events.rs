@@ -1497,11 +1497,13 @@ fn parse_claude_step_tool(name: &str, input: Option<&Value>) -> Option<ParsedEve
     let args = input?;
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
-        "todowrite" | "todo_write" => args
-            .get("todos")
-            .or_else(|| args.get("steps"))
-            .and_then(parse_steps_array)
-            .map(|steps| ParsedEvent::StepsUpdated { steps }),
+        "todowrite" | "todo_write" => {
+            let value = args.get("todos").or_else(|| args.get("steps"))?;
+            if value.as_array().is_some_and(|arr| arr.is_empty()) {
+                return Some(ParsedEvent::StepsUpdated { steps: Vec::new() });
+            }
+            parse_steps_array(value).map(|steps| ParsedEvent::StepsUpdated { steps })
+        }
         "taskcreate" | "task_create" => {
             let title = ["subject", "title", "activeForm"]
                 .into_iter()
@@ -2358,6 +2360,22 @@ mod tests {
                 status: Some(StepStatus::Done),
                 deleted: false,
             }]
+        );
+
+        let clear_todos = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "name": "TodoWrite",
+                    "input": { "todos": [] }
+                }]
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::ClaudeCode, &clear_todos),
+            vec![ParsedEvent::StepsUpdated { steps: Vec::new() }]
         );
     }
 }

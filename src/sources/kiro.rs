@@ -208,8 +208,7 @@ fn parse_ide_payload(payload: &Map<String, Value>, root: &Value) -> Vec<ParsedEv
 /// Parse a tool call of the IDE / CLI v3 store.
 ///
 /// The engine writes one line per action state (`awaiting_approval`,
-/// `executing`, `completed`, `failed`, `denied`). Only the terminal states
-/// are published, otherwise every tool would be announced twice.
+/// `executing`, `completed`, `failed`, `denied`).
 fn parse_ide_tool_call(payload: &Map<String, Value>) -> Vec<ParsedEvent> {
     let failed = match payload.get("status").and_then(Value::as_str) {
         Some("awaiting_approval") => {
@@ -217,7 +216,10 @@ fn parse_ide_tool_call(payload: &Map<String, Value>) -> Vec<ParsedEvent> {
                 activity: "Needs approval".to_string(),
             }];
         }
-        Some("completed") => false,
+        Some("denied") => {
+            return vec![ParsedEvent::Thinking { reasoning: None }];
+        }
+        Some("executing" | "completed") => false,
         Some("failed") => true,
         _ => return Vec::new(),
     };
@@ -507,6 +509,25 @@ mod tests {
             parse_line(resolved),
             vec![ParsedEvent::Thinking { reasoning: None }]
         );
+
+        let executing = r#"{"id":"exec-1","timestamp":"2026-10-08T20:32:47.000Z","payload":{"type":"tool_call","toolCallId":"call-2","toolName":"execute_bash","args":{"command":"cargo test"},"status":"executing"}}"#;
+        assert_eq!(
+            parse_line(executing),
+            vec![ParsedEvent::TrackedToolStarted {
+                call_id: "call-2".to_string(),
+                activity: ToolActivity {
+                    label: "Running Rust tests".to_string(),
+                    file: None,
+                    language: None,
+                },
+            }]
+        );
+
+        let denied = r#"{"id":"denied-1","timestamp":"2026-10-08T20:32:48.000Z","payload":{"type":"tool_call","toolCallId":"call-3","toolName":"execute_bash","args":{"command":"rm -rf tmp"},"status":"denied"}}"#;
+        assert_eq!(
+            parse_line(denied),
+            vec![ParsedEvent::Thinking { reasoning: None }]
+        );
     }
 
     #[test]
@@ -520,6 +541,8 @@ mod tests {
             r#"{"payload":{"type":"pending_interaction","content":"PRIVATE_PROMPT"}}"#,
             r#"{"payload":{"type":"interaction_resolved","content":"PRIVATE_ANSWER"}}"#,
             r#"{"payload":{"type":"tool_call","toolName":"execute_bash","args":{"command":"echo PRIVATE_SOURCE"},"status":"awaiting_approval"}}"#,
+            r#"{"payload":{"type":"tool_call","toolName":"execute_bash","args":{"command":"echo PRIVATE_SOURCE"},"status":"executing"}}"#,
+            r#"{"payload":{"type":"tool_call","toolName":"execute_bash","args":{"command":"echo PRIVATE_SOURCE"},"status":"denied"}}"#,
             r#"{"version":"v1","kind":"AssistantMessage","data":{"message_id":"m1","content":[{"kind":"text","data":"PRIVATE_CLI_ANSWER"}],"meta":{"timestamp":1785600018.11}}}"#,
             r#"{"version":"v1","kind":"ToolResults","data":{"message_id":"m2","content":[{"kind":"toolResult","data":{"toolUseId":"t1","content":[{"kind":"json","data":{"stdout":"PRIVATE_STDOUT"}}],"status":"success"}}]}}"#,
         ];
@@ -562,8 +585,6 @@ mod tests {
             r#"{"payload":{"type":"session_event","category":"session_pause"}}"#,
             r#"{"kind":"UnknownKind","data":{"content":"PRIVATE"}}"#,
             r#"{"role":"system","content":"PRIVATE"}"#,
-            r#"{"payload":{"type":"tool_call","toolName":"execute_bash","args":{"command":"echo PRIVATE"},"status":"executing"}}"#,
-            r#"{"payload":{"type":"tool_call","toolName":"execute_bash","args":{"command":"echo PRIVATE"},"status":"denied"}}"#,
             r#"{"payload":{"type":"tool_call","args":{"path":"C:\\Users\\PC\\Documents\\SecretProject\\src\\main.rs"},"status":"completed"}}"#,
         ] {
             assert!(
