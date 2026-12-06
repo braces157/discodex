@@ -8,6 +8,7 @@ use gpui::{
 
 use super::{
     Action, Dashboard, DashboardTab,
+    budgets::{BudgetsViewParams, render_budgets_view},
     chart_math::compute_nice_scale,
     charts::{ChartParams, render_chart_card},
     controls::{
@@ -16,6 +17,7 @@ use super::{
     },
     format::{ChartStyle, LayoutMode, compute_provider_shares},
     heatmap::render_activity_heatmap,
+    live::{LiveViewParams, render_live_view},
     models::{ModelsSectionParams, render_models_section},
     presence::render_presence_panel,
     projects::{ProjectsViewParams, render_projects_view},
@@ -79,7 +81,17 @@ impl Dashboard {
         let snap = self.current_snapshot();
         let proj_count = snap.map(|s| s.projects.len()).unwrap_or(0);
         let sess_count = snap.map(|s| s.sessions.len()).unwrap_or(0);
+        let live_count = self
+            .live_snapshot
+            .as_ref()
+            .map(|s| s.active.len())
+            .unwrap_or(0);
 
+        let live_label = if live_count > 0 {
+            format!("Live ({live_count})")
+        } else {
+            "Live".to_owned()
+        };
         let proj_label = if proj_count > 0 {
             format!("Projects ({proj_count})")
         } else {
@@ -99,6 +111,14 @@ impl Dashboard {
             .p(px(3.))
             .flex()
             .gap(px(2.))
+            .child(segment_button(
+                "nav-live",
+                live_label,
+                self.tab == DashboardTab::Live,
+                (live_count > 0).then_some(super::theme::ACCENT_POS),
+                Action::SelectTab(DashboardTab::Live),
+                cx,
+            ))
             .child(segment_button(
                 "nav-overview",
                 "Overview",
@@ -124,6 +144,14 @@ impl Dashboard {
                 cx,
             ))
             .child(segment_button(
+                "nav-budgets",
+                "Budgets",
+                self.tab == DashboardTab::Budgets,
+                None,
+                Action::SelectTab(DashboardTab::Budgets),
+                cx,
+            ))
+            .child(segment_button(
                 "nav-presence",
                 "Presence",
                 self.tab == DashboardTab::Presence,
@@ -134,9 +162,25 @@ impl Dashboard {
     }
 
     pub fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let on_presence = self.tab == DashboardTab::Presence;
+        let hide_period = matches!(
+            self.tab,
+            DashboardTab::Presence | DashboardTab::Live | DashboardTab::Budgets
+        );
         let (dot_color, subtitle) = match self.tab {
             DashboardTab::Presence => (ACCENT_LIME, "Presence Priority"),
+            DashboardTab::Live => (
+                if self
+                    .live_snapshot
+                    .as_ref()
+                    .is_some_and(|s| !s.active.is_empty())
+                {
+                    super::theme::ACCENT_POS
+                } else {
+                    ACCENT_LIME
+                },
+                "Live Agents",
+            ),
+            DashboardTab::Budgets => (ACCENT_LIME, "Budgets & Plan ROI"),
             _ if self.error.is_some() => (ACCENT_ERR, "Scan issue"),
             _ if self.refreshing && self.current_snapshot().is_none() => {
                 (ACCENT_AMBER, "Scanning logs...")
@@ -146,11 +190,11 @@ impl Dashboard {
             DashboardTab::Sessions => (ACCENT_LIME, "Sessions"),
             DashboardTab::Usage => (ACCENT_LIME, "Usage"),
         };
-        let is_wide = self.layout == LayoutMode::Wide;
+        let is_wide = self.layout == LayoutMode::Wide || self.workbench;
         let period_inline =
-            (!on_presence && is_wide).then(|| self.period_selector(cx).into_any_element());
+            (!hide_period && is_wide).then(|| self.period_selector(cx).into_any_element());
         let period_below =
-            (!on_presence && !is_wide).then(|| self.period_selector(cx).into_any_element());
+            (!hide_period && !is_wide).then(|| self.period_selector(cx).into_any_element());
 
         div()
             .flex_none()
@@ -215,21 +259,30 @@ impl Dashboard {
                             .flex()
                             .items_center()
                             .gap(px(3.))
-                            .child(icon_label_button(
-                                "layout-toggle",
-                                if is_wide { "\u{E73F}" } else { "\u{E740}" },
-                                if is_wide { "Compact" } else { "Wide" },
-                                is_wide,
-                                Action::ToggleLayout,
-                                cx,
-                            ))
-                            .child(icon_button(
-                                "pin",
-                                if self.pinned { "\u{E840}" } else { "\u{E718}" },
-                                self.pinned,
-                                Action::Pin,
-                                cx,
-                            ))
+                            .when(!self.workbench, |row| {
+                                row.child(icon_button(
+                                    "open-workbench",
+                                    "\u{E8A7}",
+                                    false,
+                                    Action::OpenWorkbench,
+                                    cx,
+                                ))
+                                .child(icon_label_button(
+                                    "layout-toggle",
+                                    if is_wide { "\u{E73F}" } else { "\u{E740}" },
+                                    if is_wide { "Compact" } else { "Wide" },
+                                    is_wide,
+                                    Action::ToggleLayout,
+                                    cx,
+                                ))
+                                .child(icon_button(
+                                    "pin",
+                                    if self.pinned { "\u{E840}" } else { "\u{E718}" },
+                                    self.pinned,
+                                    Action::Pin,
+                                    cx,
+                                ))
+                            })
                             .child(icon_button(
                                 "refresh",
                                 "\u{E72C}",
@@ -237,7 +290,15 @@ impl Dashboard {
                                 Action::Refresh,
                                 cx,
                             ))
-                            .child(icon_button("close", "\u{E8BB}", false, Action::Close, cx)),
+                            .when(!self.workbench, |row| {
+                                row.child(icon_button(
+                                    "close",
+                                    "\u{E8BB}",
+                                    false,
+                                    Action::Close,
+                                    cx,
+                                ))
+                            }),
                     ),
             )
             .child(div().mt(px(9.)).child(self.nav_bar(cx)))
@@ -251,6 +312,96 @@ impl Dashboard {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
+        if self.tab == DashboardTab::Live {
+            let live_now = crate::now_ms();
+            let rates_banner = self
+                .rates_message
+                .clone()
+                .map(|msg| render_rates_banner(msg).into_any_element());
+            let body = div()
+                .id("live-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(16.))
+                .py(px(13.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .children(rates_banner)
+                        .child(render_live_view(
+                            LiveViewParams {
+                                snapshot: self.live_snapshot.as_ref(),
+                                assets: &self.assets,
+                                notify_on_complete: self
+                                    .presence
+                                    .config
+                                    .notifications
+                                    .notify_on_complete,
+                                min_duration_secs: self
+                                    .presence
+                                    .config
+                                    .notifications
+                                    .min_duration_secs,
+                                now_ms: live_now,
+                            },
+                            cx,
+                        )),
+                )
+                .into_any_element();
+            let live_active = self
+                .live_snapshot
+                .as_ref()
+                .map(|s| s.active.len())
+                .unwrap_or(0);
+            let footer = render_footer(
+                &format!("Live · {live_active} active"),
+                0,
+                None,
+                false,
+                false,
+                cx,
+            )
+            .into_any_element();
+            return (body, footer);
+        }
+
+        if self.tab == DashboardTab::Budgets {
+            let rates_banner = self
+                .rates_message
+                .clone()
+                .map(|msg| render_rates_banner(msg).into_any_element());
+            let body = div()
+                .id("budgets-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(16.))
+                .py(px(13.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .children(rates_banner)
+                        .child(render_budgets_view(
+                            BudgetsViewParams {
+                                bundle: self.bundle.as_ref(),
+                                budgets: &self.presence.config.budgets,
+                                subscriptions: &self.presence.config.subscriptions,
+                                assets: &self.assets,
+                            },
+                            cx,
+                        )),
+                )
+                .into_any_element();
+            let footer =
+                render_footer("Budgets & Plan ROI", 0, None, false, false, cx).into_any_element();
+            return (body, footer);
+        }
+
         if self.tab == DashboardTab::Presence {
             let is_wide = self.layout == LayoutMode::Wide;
             let body = div()

@@ -1,0 +1,484 @@
+use gpui::{Context, FontWeight, IntoElement, ObjectFit, div, img, prelude::*, px, rgb, rgba};
+
+use super::{
+    Action, Dashboard,
+    controls::chip_button,
+    format::format_relative_time,
+    theme::{
+        ACCENT_AMBER, ACCENT_LIME, ACCENT_POS, ACCENT_POS_BORDER, ACCENT_POS_SOFT,
+        ACCENT_REASONING, Assets, BG_ELEVATED, BG_RECESSED, BG_ROW_HOVER, BG_SURFACE,
+        BORDER_SUBTLE, FONT_ICON, FONT_MONO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+        provider_display,
+    },
+};
+use crate::live_agents::{LiveAgentSnapshot, format_duration_short};
+
+pub struct LiveViewParams<'a> {
+    pub snapshot: Option<&'a LiveAgentSnapshot>,
+    pub assets: &'a Assets,
+    pub notify_on_complete: bool,
+    pub min_duration_secs: u64,
+    pub now_ms: i64,
+}
+
+pub fn render_live_view(
+    params: LiveViewParams<'_>,
+    cx: &mut Context<Dashboard>,
+) -> impl IntoElement + use<> {
+    let active = params.snapshot.map(|s| s.active.as_slice()).unwrap_or(&[]);
+    let completed = params
+        .snapshot
+        .map(|s| s.recent_completed.as_slice())
+        .unwrap_or(&[]);
+    let running_tools = active.iter().filter(|a| a.phase == "Running tools").count();
+
+    let header_strip =
+        div()
+            .flex()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .bg(rgb(BG_SURFACE))
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .rounded(px(10.))
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().size(px(7.)).rounded_full().bg(rgb(
+                                if active.is_empty() {
+                                    TEXT_MUTED
+                                } else {
+                                    ACCENT_POS
+                                },
+                            )))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Active Agents"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(active.len().to_string()),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.5))
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child(format!(
+                                "{running_tools} running tools · {} thinking",
+                                active.len().saturating_sub(running_tools)
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .bg(rgb(BG_SURFACE))
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .rounded(px(10.))
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Completion Alerts"),
+                            )
+                            .child(chip_button(
+                                "toggle-notify-complete",
+                                if params.notify_on_complete {
+                                    "Enabled"
+                                } else {
+                                    "Muted"
+                                },
+                                params.notify_on_complete,
+                                Action::ToggleNotifyOnComplete,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child(format!(
+                                "Windows toast when a run ≥ {}s finishes",
+                                params.min_duration_secs
+                            )),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.5))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(format!("{} completed this tray session", completed.len())),
+                    ),
+            );
+
+    let active_section = if active.is_empty() {
+        div()
+            .bg(rgb(BG_SURFACE))
+            .border_1()
+            .border_color(rgba(BORDER_SUBTLE))
+            .rounded(px(10.))
+            .p(px(26.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .size(px(34.))
+                    .rounded(px(9.))
+                    .bg(rgb(BG_ELEVATED))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family(FONT_ICON)
+                    .text_size(px(15.))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("\u{E9D9}"),
+            )
+            .child(
+                div()
+                    .mt(px(4.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(TEXT_PRIMARY))
+                    .child("No active AI agents right now"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("Active runs across all 23 local harnesses stream here in real time."),
+            )
+            .into_any_element()
+    } else {
+        let mut cards = Vec::with_capacity(active.len());
+        for entry in active {
+            let is_tools = entry.phase == "Running tools";
+            let elapsed_ms = if entry.started_at_ms > 0 {
+                params.now_ms.saturating_sub(entry.started_at_ms).max(0) as u64
+            } else {
+                0
+            };
+            let icon = params.assets.provider_icon(&entry.provider_slug);
+            let letter = provider_display(&entry.provider_slug)
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_uppercase()
+                .to_string();
+
+            let mut detail_parts = vec![entry.provider_name.clone(), entry.activity.clone()];
+            if let Some(file) = &entry.current_file {
+                detail_parts.push(file.clone());
+            }
+            if let Some(stack) = &entry.project_stack {
+                detail_parts.push(stack.clone());
+            }
+
+            cards.push(
+                div()
+                    .border_t_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .hover(|s| s.bg(rgba(BG_ROW_HOVER)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(match icon {
+                                Some(src) => img(src)
+                                    .size(px(22.))
+                                    .rounded(px(5.))
+                                    .object_fit(ObjectFit::Contain)
+                                    .into_any_element(),
+                                None => div()
+                                    .size(px(22.))
+                                    .rounded(px(5.))
+                                    .bg(rgb(BG_ELEVATED))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .child(letter)
+                                    .into_any_element(),
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(TEXT_PRIMARY))
+                                                    .truncate()
+                                                    .child(entry.project.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(rgba(if is_tools {
+                                                        ACCENT_POS_SOFT
+                                                    } else {
+                                                        (BG_ELEVATED << 8) | 0xFF
+                                                    }))
+                                                    .border_1()
+                                                    .border_color(rgba(if is_tools {
+                                                        ACCENT_POS_BORDER
+                                                    } else {
+                                                        BORDER_SUBTLE
+                                                    }))
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(if is_tools {
+                                                        ACCENT_POS
+                                                    } else {
+                                                        ACCENT_REASONING
+                                                    }))
+                                                    .child(entry.phase.clone()),
+                                            )
+                                            .when_some(entry.agent.clone(), |d, agent| {
+                                                d.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.5))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(rgb(BG_ELEVATED))
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(9.5))
+                                                        .text_color(rgb(TEXT_SECONDARY))
+                                                        .child(agent),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .truncate()
+                                            .child(detail_parts.join(" · ")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(ACCENT_LIME))
+                                    .child(format_duration_short(elapsed_ms)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(format_relative_time(
+                                        entry.last_activity_ms,
+                                        params.now_ms,
+                                    )),
+                            ),
+                    ),
+            );
+        }
+        div()
+            .bg(rgb(BG_SURFACE))
+            .border_1()
+            .border_color(rgba(BORDER_SUBTLE))
+            .rounded(px(10.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .bg(rgb(BG_RECESSED))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child("Running Now"),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.5))
+                            .text_color(rgb(ACCENT_POS))
+                            .child(format!("{} live", active.len())),
+                    ),
+            )
+            .children(cards)
+            .into_any_element()
+    };
+
+    let completed_section = (!completed.is_empty()).then(|| {
+        let mut items = Vec::with_capacity(completed.len().min(12));
+        for done in completed.iter().take(12) {
+            let icon = params.assets.provider_icon(&done.provider_slug);
+            let subtitle = match &done.agent {
+                Some(a) if !a.is_empty() => format!("{} · {a}", done.provider_name),
+                _ => done.provider_name.clone(),
+            };
+            items.push(
+                div()
+                    .border_t_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .when_some(icon, |row, src| {
+                                row.child(
+                                    img(src)
+                                        .size(px(16.))
+                                        .rounded(px(4.))
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .truncate()
+                                    .child(done.project.clone()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.))
+                            .text_color(rgb(
+                                if done.duration_ms >= params.min_duration_secs * 1_000 {
+                                    ACCENT_AMBER
+                                } else {
+                                    TEXT_SECONDARY
+                                },
+                            ))
+                            .child(format!(
+                                "{} · {}",
+                                format_duration_short(done.duration_ms),
+                                format_relative_time(done.completed_at_ms, params.now_ms)
+                            )),
+                    ),
+            );
+        }
+        div()
+            .bg(rgb(BG_SURFACE))
+            .border_1()
+            .border_color(rgba(BORDER_SUBTLE))
+            .rounded(px(10.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .bg(rgb(BG_RECESSED))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child("Recently Completed"),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.5))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child("This session"),
+                    ),
+            )
+            .children(items)
+    });
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(header_strip)
+        .child(active_section)
+        .children(completed_section)
+}

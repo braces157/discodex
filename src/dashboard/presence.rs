@@ -11,6 +11,7 @@ use gpui::{Context, FontWeight, IntoElement, ObjectFit, div, img, prelude::*, px
 
 use super::{
     Action, Dashboard,
+    budgets::BudgetSlot,
     controls::chip_button,
     theme::{
         ACCENT_AMBER, ACCENT_AMBER_BORDER, ACCENT_AMBER_SOFT, ACCENT_COST, ACCENT_ERR,
@@ -21,7 +22,7 @@ use super::{
     },
 };
 use crate::{
-    config::{AppConfig, PatchOutcome},
+    config::{AppConfig, PatchOutcome, SubscriptionPlan},
     provider::Provider,
 };
 
@@ -170,6 +171,96 @@ impl PresenceSettingsState {
             }
             table.insert("provider_priority".into(), toml::Value::Array(Vec::new()));
             Some("Reset priority to automatic order.".into())
+        });
+    }
+
+    pub fn toggle_notify_on_complete(&mut self) {
+        self.patch_and_persist(|table, current| {
+            let next = !current.notifications.notify_on_complete;
+            let entry = table
+                .entry("notifications".to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if !entry.is_table() {
+                *entry = toml::Value::Table(toml::Table::new());
+            }
+            if let Some(notif) = entry.as_table_mut() {
+                notif.insert("notify_on_complete".into(), toml::Value::Boolean(next));
+            }
+            Some(if next {
+                "Agent completion alerts enabled.".into()
+            } else {
+                "Agent completion alerts muted.".into()
+            })
+        });
+    }
+
+    pub fn set_budget(&mut self, slot: BudgetSlot, usd: Option<f64>) {
+        let key = match slot {
+            BudgetSlot::Daily => "daily_usd",
+            BudgetSlot::Weekly => "weekly_usd",
+            BudgetSlot::Monthly => "monthly_usd",
+        };
+        let label = match slot {
+            BudgetSlot::Daily => "Daily",
+            BudgetSlot::Weekly => "Weekly",
+            BudgetSlot::Monthly => "Monthly",
+        };
+        self.patch_and_persist(|table, _current| {
+            let entry = table
+                .entry("budgets".to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if !entry.is_table() {
+                *entry = toml::Value::Table(toml::Table::new());
+            }
+            if let Some(budgets) = entry.as_table_mut() {
+                match usd {
+                    Some(amount) if amount.is_finite() && amount > 0.0 => {
+                        budgets.insert(key.into(), toml::Value::Float(amount));
+                    }
+                    _ => {
+                        budgets.remove(key);
+                    }
+                }
+            }
+            Some(match usd {
+                Some(amount) if amount.is_finite() && amount > 0.0 => {
+                    format!("{label} soft cap set to ${amount:.0}.")
+                }
+                _ => format!("{label} soft cap cleared."),
+            })
+        });
+    }
+
+    pub fn add_subscription(&mut self, plan: SubscriptionPlan) {
+        self.patch_and_persist(|table, current| {
+            if !plan.monthly_usd.is_finite() || plan.monthly_usd <= 0.0 {
+                return None;
+            }
+            let mut subs = current.subscriptions.clone();
+            if subs.iter().any(|s| {
+                s.provider == plan.provider && (s.monthly_usd - plan.monthly_usd).abs() < 0.01
+            }) {
+                return None;
+            }
+            let name = plan.name.clone();
+            subs.push(plan.clone());
+            let value = toml::Value::try_from(&subs).ok()?;
+            table.insert("subscriptions".into(), value);
+            Some(format!("Added {name} subscription plan."))
+        });
+    }
+
+    pub fn remove_subscription(&mut self, idx: usize) {
+        self.patch_and_persist(|table, current| {
+            if idx >= current.subscriptions.len() {
+                return None;
+            }
+            let mut subs = current.subscriptions.clone();
+            let removed = subs.remove(idx);
+            let value =
+                toml::Value::try_from(&subs).unwrap_or_else(|_| toml::Value::Array(Vec::new()));
+            table.insert("subscriptions".into(), value);
+            Some(format!("Removed {} plan.", removed.name))
         });
     }
 

@@ -38,6 +38,18 @@ pub fn show_presence() -> io::Result<()> {
     show_with_args(&["--usage", "--presence"])
 }
 
+pub fn show_workbench() -> io::Result<()> {
+    crate::usage_cache::nudge_local_preloader();
+    if focus_window_title(w!("Discodex Workbench")) {
+        return Ok(());
+    }
+    ProcessCommand::new(std::env::current_exe()?)
+        .args(["--workbench"])
+        .creation_flags(0x08000000)
+        .spawn()?;
+    Ok(())
+}
+
 fn show_with_args(args: &[&str]) -> io::Result<()> {
     crate::usage_cache::nudge_local_preloader();
     static CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
@@ -63,9 +75,13 @@ fn show_with_args(args: &[&str]) -> io::Result<()> {
 }
 
 pub fn focus_existing() -> bool {
+    focus_window_title(w!("Discodex Usage"))
+}
+
+fn focus_window_title(title: windows::core::PCWSTR) -> bool {
     // SAFETY: Win32 window lookup and foreground focus on a null-terminated literal title.
     unsafe {
-        if let Ok(hwnd) = FindWindowW(None, w!("Discodex Usage")) {
+        if let Ok(hwnd) = FindWindowW(None, title) {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
             return true;
@@ -105,13 +121,23 @@ impl Drop for UsageMutex {
     }
 }
 
-pub fn acquire_usage_mutex() -> windows::core::Result<Option<UsageMutex>> {
+pub fn acquire_usage_mutex(workbench: bool) -> windows::core::Result<Option<UsageMutex>> {
+    let mutex_name = if workbench {
+        w!("Local\\Discodex.Workbench")
+    } else {
+        w!("Local\\Discodex.Usage.Popup")
+    };
+    let window_title = if workbench {
+        w!("Discodex Workbench")
+    } else {
+        w!("Discodex Usage")
+    };
     // SAFETY: `CreateMutexW` takes a static null-terminated UTF-16 name and returns an owned handle.
     unsafe {
-        let handle = CreateMutexW(None, false, w!("Local\\Discodex.Usage.Popup"))?;
+        let handle = CreateMutexW(None, false, mutex_name)?;
         let guard = UsageMutex(handle);
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            focus_existing();
+            focus_window_title(window_title);
             return Ok(None);
         }
         Ok(Some(guard))

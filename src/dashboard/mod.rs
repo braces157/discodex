@@ -1,3 +1,4 @@
+mod budgets;
 mod chart_canvas;
 mod chart_curves;
 mod chart_math;
@@ -7,6 +8,7 @@ mod controls;
 mod donut;
 mod format;
 mod heatmap;
+mod live;
 mod models;
 mod presence;
 mod projects;
@@ -32,11 +34,12 @@ use std::{
 
 use gpui::{
     App, Application, Bounds, Context, FocusHandle, IntoElement, Pixels, Render, Subscription,
-    Timer, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point,
-    prelude::*, px, rgb, rgba, size,
+    Timer, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, div, point, prelude::*, px, rgb, rgba, size,
 };
 
 use self::{
+    budgets::BudgetSlot,
     chart_math::SpringState,
     format::{
         ChartStyle, HeatmapTab, LayoutMode, Metric, ModelSort, StackBreakdown, sort_model_rows,
@@ -50,38 +53,70 @@ use self::{
     worker::{Update, Worker},
 };
 use crate::{
+    config::SubscriptionPlan,
+    live_agents::{self, LiveAgentSnapshot},
     provider,
     usage::{UsageBundle, UsagePeriod, UsageRow, UsageSnapshot, usage_scope_key},
     usage_cache::{self, CacheStamp, CachedUsage, FRESH_CACHE_MAX_AGE_MS},
 };
 
-pub use window::{show, show_presence};
+pub use window::{show, show_presence, show_workbench};
 
 pub fn run_standalone() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(_guard) = acquire_usage_mutex()? else {
+    let workbench = std::env::args().any(|arg| arg == "--workbench");
+    let Some(_guard) = acquire_usage_mutex(workbench)? else {
         return Ok(());
     };
-    let initial_layout = if std::env::args()
-        .any(|arg| matches!(arg.as_str(), "--wide" | "--projects" | "--sessions"))
-    {
+    let initial_layout = if workbench
+        || std::env::args().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--wide" | "--projects" | "--sessions" | "--live" | "--budgets"
+            )
+        }) {
         LayoutMode::Wide
     } else {
         LayoutMode::Compact
     };
-    let (logical_w, logical_h) = initial_layout.dimensions();
-    let placement =
-        Placement::initial_for(logical_w, logical_h, initial_layout == LayoutMode::Wide);
+    let (logical_w, logical_h) = if workbench {
+        (1140.0, 820.0)
+    } else {
+        initial_layout.dimensions()
+    };
+    let placement = Placement::initial_for(
+        logical_w,
+        logical_h,
+        workbench || initial_layout == LayoutMode::Wide,
+    );
     let error = Arc::new(Mutex::new(None));
     let result = error.clone();
     Application::new().run(move |cx: &mut App| {
-        let bounds = Bounds::new(
-            point(px(40.), px(40.)),
-            size(
-                px(placement.width as f32 / placement.scale),
-                px(placement.height as f32 / placement.scale),
-            ),
-        );
-        if let Err(problem) = cx.open_window(
+        let bounds = if workbench {
+            Bounds::centered(None, size(px(logical_w), px(logical_h)), cx)
+        } else {
+            Bounds::new(
+                point(px(40.), px(40.)),
+                size(
+                    px(placement.width as f32 / placement.scale),
+                    px(placement.height as f32 / placement.scale),
+                ),
+            )
+        };
+        let options = if workbench {
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Discodex Workbench".into()),
+                    ..Default::default()
+                }),
+                kind: WindowKind::Normal,
+                is_movable: true,
+                is_resizable: true,
+                is_minimizable: true,
+                window_background: WindowBackgroundAppearance::Opaque,
+                ..Default::default()
+            }
+        } else {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
@@ -91,23 +126,29 @@ pub fn run_standalone() -> Result<(), Box<dyn std::error::Error>> {
                 is_minimizable: false,
                 window_background: WindowBackgroundAppearance::Opaque,
                 ..Default::default()
-            },
-            |window, cx| {
-                window.set_window_title("Discodex Usage");
-                window.on_window_should_close(cx, |_, cx| {
-                    cx.quit();
-                    true
-                });
-                cx.new(|cx| Dashboard::new(window, cx, initial_layout))
-            },
-        ) {
+            }
+        };
+        if let Err(problem) = cx.open_window(options, |window, cx| {
+            window.set_window_title(if workbench {
+                "Discodex Workbench"
+            } else {
+                "Discodex Usage"
+            });
+            window.on_window_should_close(cx, |_, cx| {
+                cx.quit();
+                true
+            });
+            cx.new(|cx| Dashboard::new(window, cx, initial_layout, workbench))
+        }) {
             *result
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(problem.to_string());
             cx.quit();
             return;
         }
-        placement.apply();
+        if !workbench {
+            placement.apply();
+        }
         cx.activate(true);
     });
     if let Some(error) = error
@@ -123,9 +164,11 @@ pub fn run_standalone() -> Result<(), Box<dyn std::error::Error>> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardTab {
+    Live,
     Usage,
     Projects,
     Sessions,
+    Budgets,
     Presence,
 }
 
@@ -158,6 +201,11 @@ pub enum Action {
     ClearPriorityProviders,
     OpenPresenceConfig,
     ReloadPresenceConfig,
+    ToggleNotifyOnComplete,
+    SetBudget(BudgetSlot, Option<f64>),
+    AddSubscription(SubscriptionPlan),
+    RemoveSubscription(usize),
+    OpenWorkbench,
     ToggleLayout,
     Refresh,
     Close,
@@ -174,7 +222,12 @@ pub struct Dashboard {
     pub assets: Assets,
     worker: Option<Worker>,
     pub tab: DashboardTab,
+    pub workbench: bool,
     pub presence: presence::PresenceSettingsState,
+    pub live_snapshot: Option<LiveAgentSnapshot>,
+    live_path: Option<PathBuf>,
+    live_stamp: Option<CacheStamp>,
+    live_last_tick: Instant,
     pub layout: LayoutMode,
     pub period: UsagePeriod,
     pub metric: Metric,
@@ -219,13 +272,18 @@ pub struct Dashboard {
 }
 
 impl Dashboard {
-    fn new(window: &mut Window, cx: &mut Context<Self>, layout: LayoutMode) -> Self {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        layout: LayoutMode,
+        workbench: bool,
+    ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.has_activated = true;
-            } else if this.has_activated && !this.pinned {
+            } else if this.has_activated && !this.pinned && !this.workbench {
                 cx.quit();
             }
         });
@@ -267,6 +325,10 @@ impl Dashboard {
             };
         let initial_tab = if std::env::args().any(|argument| argument == "--presence") {
             DashboardTab::Presence
+        } else if std::env::args().any(|argument| argument == "--live") {
+            DashboardTab::Live
+        } else if std::env::args().any(|argument| argument == "--budgets") {
+            DashboardTab::Budgets
         } else if std::env::args().any(|argument| argument == "--projects") {
             DashboardTab::Projects
         } else if std::env::args().any(|argument| argument == "--sessions") {
@@ -274,13 +336,28 @@ impl Dashboard {
         } else {
             DashboardTab::Usage
         };
+        let live_path = crate::config::AppConfig::path()
+            .ok()
+            .map(|p| live_agents::live_snapshot_path(&p));
+        let (live_snapshot, live_stamp) = match live_path.as_deref() {
+            Some(path) => (
+                live_agents::load_live_snapshot(path),
+                usage_cache::cache_file_stamp(path),
+            ),
+            None => (None, None),
+        };
         let mut dashboard = Self {
             focus,
             _activation: activation,
             assets: Assets::load(),
             worker,
             tab: initial_tab,
+            workbench,
             presence: presence::PresenceSettingsState::load(),
+            live_snapshot,
+            live_path,
+            live_stamp,
+            live_last_tick: Instant::now(),
             layout,
             period: UsagePeriod::Week,
             metric: Metric::Tokens,
@@ -484,7 +561,29 @@ impl Dashboard {
 
     fn poll(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
-        if self.tab == DashboardTab::Presence && self.presence.poll_disk_changes() {
+        if matches!(
+            self.tab,
+            DashboardTab::Presence | DashboardTab::Live | DashboardTab::Budgets
+        ) && self.presence.poll_disk_changes()
+        {
+            changed = true;
+        }
+        if let Some(live_path) = &self.live_path {
+            let stamp = usage_cache::cache_file_stamp(live_path);
+            if stamp != self.live_stamp {
+                self.live_stamp = stamp;
+                self.live_snapshot = live_agents::load_live_snapshot(live_path);
+                changed = true;
+            }
+        }
+        if self.tab == DashboardTab::Live
+            && self
+                .live_snapshot
+                .as_ref()
+                .is_some_and(|s| !s.active.is_empty())
+            && self.live_last_tick.elapsed() >= Duration::from_secs(1)
+        {
+            self.live_last_tick = Instant::now();
             changed = true;
         }
         if let Some(cache_path) = &self.cache_path {
@@ -725,9 +824,19 @@ impl Dashboard {
             }
             Action::SelectTab(tab) => {
                 self.confirm_purge = false;
-                if tab == DashboardTab::Presence {
+                if matches!(
+                    tab,
+                    DashboardTab::Presence | DashboardTab::Live | DashboardTab::Budgets
+                ) {
                     self.presence.reload_from_disk();
-                } else if matches!(tab, DashboardTab::Projects | DashboardTab::Sessions) {
+                }
+                if matches!(
+                    tab,
+                    DashboardTab::Projects
+                        | DashboardTab::Sessions
+                        | DashboardTab::Live
+                        | DashboardTab::Budgets
+                ) {
                     self.ensure_wide_layout(cx);
                 }
                 self.tab = tab;
@@ -781,7 +890,27 @@ impl Dashboard {
                     self.presence.notice = Some("Reloaded config.toml.".into());
                 }
             }
+            Action::ToggleNotifyOnComplete => {
+                self.presence.toggle_notify_on_complete();
+            }
+            Action::SetBudget(slot, usd) => {
+                self.presence.set_budget(slot, usd);
+            }
+            Action::AddSubscription(plan) => {
+                self.presence.add_subscription(plan);
+            }
+            Action::RemoveSubscription(idx) => {
+                self.presence.remove_subscription(idx);
+            }
+            Action::OpenWorkbench => {
+                if let Err(err) = show_workbench() {
+                    self.error = Some(format!("Could not open Workbench: {err}"));
+                }
+            }
             Action::ToggleLayout => {
+                if self.workbench {
+                    return;
+                }
                 self.layout = match self.layout {
                     LayoutMode::Compact => LayoutMode::Wide,
                     LayoutMode::Wide => LayoutMode::Compact,
@@ -812,7 +941,7 @@ impl Dashboard {
     }
 
     fn ensure_wide_layout(&mut self, cx: &mut Context<Self>) {
-        if self.layout == LayoutMode::Wide {
+        if self.workbench || self.layout == LayoutMode::Wide {
             return;
         }
         self.layout = LayoutMode::Wide;
@@ -840,58 +969,57 @@ impl Render for Dashboard {
         let header = self.render_header(cx);
         let (body, footer) = self.render_shell(window, cx);
 
-        div()
+        let mut root = div()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(BG_CANVAS))
-            .border_1()
-            .border_color(rgba(BORDER_OUTER))
-            .rounded(px(8.))
             .overflow_hidden()
             .text_color(rgb(TEXT_PRIMARY))
             .font_family(FONT_UI)
             .text_size(px(13.))
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                let mods = &event.keystroke.modifiers;
-                if mods.control || mods.alt || mods.platform {
-                    return;
-                }
-                match event.keystroke.key.as_str() {
-                    "escape" => {
-                        if this.confirm_purge {
-                            this.confirm_purge = false;
-                            cx.notify();
-                        } else if this.tab == DashboardTab::Sessions
-                            && this.project_filter.is_some()
-                        {
-                            this.act(Action::ProjectFilter(None), cx);
-                        } else if this.tab != DashboardTab::Usage {
-                            this.act(Action::SelectTab(DashboardTab::Usage), cx);
-                        } else if this.selected_range.is_some()
-                            || this.pinned_baseline_idx.is_some()
-                        {
-                            this.act(Action::ClearChartSelection, cx);
-                        } else {
-                            cx.quit();
-                        }
+            .track_focus(&self.focus);
+        if !self.workbench {
+            root = root
+                .border_1()
+                .border_color(rgba(BORDER_OUTER))
+                .rounded(px(8.));
+        }
+        root.on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+            let mods = &event.keystroke.modifiers;
+            if mods.control || mods.alt || mods.platform {
+                return;
+            }
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    if this.confirm_purge {
+                        this.confirm_purge = false;
+                        cx.notify();
+                    } else if this.tab == DashboardTab::Sessions && this.project_filter.is_some() {
+                        this.act(Action::ProjectFilter(None), cx);
+                    } else if this.tab != DashboardTab::Usage {
+                        this.act(Action::SelectTab(DashboardTab::Usage), cx);
+                    } else if this.selected_range.is_some() || this.pinned_baseline_idx.is_some() {
+                        this.act(Action::ClearChartSelection, cx);
+                    } else {
+                        cx.quit();
                     }
-                    "left" => this.act(Action::ScrubChart(-1), cx),
-                    "right" => this.act(Action::ScrubChart(1), cx),
-                    "1" => this.act(Action::Period(UsagePeriod::Last24h), cx),
-                    "2" => this.act(Action::Period(UsagePeriod::Week), cx),
-                    "3" => this.act(Action::Period(UsagePeriod::Month), cx),
-                    "4" => this.act(Action::Period(UsagePeriod::All), cx),
-                    "r" => this.act(Action::Refresh, cx),
-                    "p" => this.act(Action::Pin, cx),
-                    "w" => this.act_with_window(Action::ToggleLayout, window, cx),
-                    "c" => this.act(Action::ChartStyle(toggle_chart_style(this.chart_style)), cx),
-                    _ => {}
                 }
-            }))
-            .child(header)
-            .child(body)
-            .child(footer)
+                "left" => this.act(Action::ScrubChart(-1), cx),
+                "right" => this.act(Action::ScrubChart(1), cx),
+                "1" => this.act(Action::Period(UsagePeriod::Last24h), cx),
+                "2" => this.act(Action::Period(UsagePeriod::Week), cx),
+                "3" => this.act(Action::Period(UsagePeriod::Month), cx),
+                "4" => this.act(Action::Period(UsagePeriod::All), cx),
+                "r" => this.act(Action::Refresh, cx),
+                "p" => this.act(Action::Pin, cx),
+                "w" => this.act_with_window(Action::ToggleLayout, window, cx),
+                "c" => this.act(Action::ChartStyle(toggle_chart_style(this.chart_style)), cx),
+                _ => {}
+            }
+        }))
+        .child(header)
+        .child(body)
+        .child(footer)
     }
 }
