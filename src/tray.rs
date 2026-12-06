@@ -25,8 +25,8 @@ use windows::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Shell::{
                 ExtractIconExW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO,
-                NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4,
-                NOTIFYICONDATAW, Shell_NotifyIconW,
+                NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
+                NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CW_USEDEFAULT, ChangeWindowMessageFilterEx, CreatePopupMenu,
@@ -96,10 +96,12 @@ struct TrayGlobals {
 
 static GLOBALS: OnceLock<TrayGlobals> = OnceLock::new();
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
-static PENDING_NOTIFICATIONS: OnceLock<Mutex<VecDeque<(String, String)>>> = OnceLock::new();
+static PENDING_NOTIFICATIONS: OnceLock<Mutex<VecDeque<(String, String, bool)>>> = OnceLock::new();
 
 /// Queues a native Windows notification-area balloon toast from any worker thread.
-pub fn post_notification(title: impl Into<String>, body: impl Into<String>) {
+/// When `silent` is true, suppresses the default Windows balloon sound (e.g. when the
+/// Dynamic Island HUD plays its own chime).
+pub fn post_notification(title: impl Into<String>, body: impl Into<String>, silent: bool) {
     let raw_hwnd = TRAY_HWND.load(Ordering::Acquire);
     if raw_hwnd == 0 {
         return;
@@ -110,7 +112,7 @@ pub fn post_notification(title: impl Into<String>, body: impl Into<String>) {
         if q.len() >= 8 {
             q.pop_front();
         }
-        q.push_back((title.into(), body.into()));
+        q.push_back((title.into(), body.into(), silent));
     }
     // SAFETY: `raw_hwnd` is the live tray message window created by `tray::run` and cleared before destroy.
     unsafe {
@@ -136,11 +138,15 @@ fn flush_pending_notification(hwnd: HWND) -> bool {
         return false;
     };
     let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-    let Some((title, body)) = next else {
+    let Some((title, body, silent)) = next else {
         return false;
     };
     nid.uFlags = NIF_INFO;
-    nid.dwInfoFlags = NIIF_INFO;
+    nid.dwInfoFlags = if silent {
+        NIIF_INFO | NIIF_NOSOUND
+    } else {
+        NIIF_INFO
+    };
     copy_wide(&mut nid.szInfoTitle, &title);
     copy_wide(&mut nid.szInfo, &body);
     // SAFETY: `nid` points to our owned tray icon on the UI thread with null-terminated UTF-16 buffers.

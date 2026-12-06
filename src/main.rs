@@ -407,7 +407,11 @@ fn worker_loop(
     let startup_now = now_ms();
     activity.expire_terminal_candidates(startup_now);
     activity.discard_stale_active(startup_now, SESSION_ACTIVE_TIMEOUT_MS);
-    let mut historical_completed = activity.take_completed_live_agents();
+    let mut historical_completed: Vec<_> = activity
+        .take_completed_live_agents()
+        .into_iter()
+        .filter(|entry| entry.provider_slug != "t3-code" && entry.duration_ms > 0)
+        .collect();
     for source in ingestion.sources() {
         if source.provider == Provider::T3Code {
             historical_completed.extend(sources::t3_code::recent_completed_runs(&source.root, 12));
@@ -557,7 +561,10 @@ fn worker_loop(
             }
         }
         let newly_waiting = live_tracker.take_newly_waiting();
-        let should_auto_peek = !newly_completed.is_empty() || !newly_waiting.is_empty();
+        let completed_peek = live_tracker.take_completed_for_peek();
+        let should_auto_peek =
+            completed_peek || !newly_completed.is_empty() || !newly_waiting.is_empty();
+        let hud_plays_sound = config.hud.enabled && config.hud.auto_peek && config.hud.sound;
         if config.notifications.notify_on_complete {
             for done in newly_completed {
                 let dur = live_agents::format_duration_short(done.duration_ms);
@@ -571,7 +578,7 @@ fn worker_loop(
                     }
                     _ => format!("{} · {dur}{step_suffix}", done.project),
                 };
-                tray::post_notification(title, body);
+                tray::post_notification(title, body, hud_plays_sound);
             }
         }
         if should_auto_peek {

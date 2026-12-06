@@ -42,6 +42,7 @@ pub struct HudSettings {
     pub enabled: bool,
     pub hover_delay_ms: u64,
     pub auto_peek: bool,
+    pub sound: bool,
 }
 
 impl Default for HudSettings {
@@ -50,6 +51,7 @@ impl Default for HudSettings {
             enabled: true,
             hover_delay_ms: 240,
             auto_peek: true,
+            sound: true,
         }
     }
 }
@@ -442,6 +444,7 @@ mod tests {
         assert!(config.hud.enabled);
         assert_eq!(config.hud.hover_delay_ms, 240);
         assert!(config.hud.auto_peek);
+        assert!(config.hud.sound);
     }
 
     #[test]
@@ -450,11 +453,15 @@ mod tests {
         assert!(config.hud.enabled);
         assert_eq!(config.hud.hover_delay_ms, 600);
         assert!(config.hud.auto_peek);
+        assert!(config.hud.sound);
 
-        let updated = config.with_updates("[hud]\nauto_peek = false").unwrap();
+        let updated = config
+            .with_updates("[hud]\nauto_peek = false\nsound = false")
+            .unwrap();
         assert!(updated.hud.enabled);
         assert_eq!(updated.hud.hover_delay_ms, 600);
         assert!(!updated.hud.auto_peek);
+        assert!(!updated.hud.sound);
     }
 
     #[test]
