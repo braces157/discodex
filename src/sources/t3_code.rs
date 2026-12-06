@@ -4,9 +4,9 @@
 //! SQLite database (`%USERPROFILE%\.t3\userdata\statev2.sqlite`, WAL mode).
 //! The adapter reads only structural metadata: workspace folder name, inferred
 //! stack/language, file basename, normalized tool activity label, validated
-//! model identifier, and timestamps. Prompts, assistant messages, reasoning
-//! prose, thread titles, raw commands, tool output, and full paths never leave
-//! this module.
+//! model identifier, structured plan checklist items, and timestamps. Prompts,
+//! assistant messages, reasoning prose, thread titles, raw commands, tool
+//! output, and full paths never leave this module.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,8 +16,8 @@ use serde_json::Value;
 
 use super::{StoreEvent, column_text_opt, open_database};
 use crate::events::{
-    ParsedEvent, ToolActivity, basename, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, StepItem, ToolActivity, basename, classify_tool, extract_file_basename,
+    language_from_file, parse_steps_array, project_name, timestamp_ms,
 };
 
 /// Maximum orchestration events read per batch.
@@ -67,6 +67,149 @@ pub fn databases(root: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+/// Reads the most recent completed T3 Code runs (metadata-only: project basename,
+/// validated model label, start/completion timestamps, duration, and structured steps)
+/// directly from `statev2.sqlite` so Live history includes recent T3 Code runs on cold start.
+pub fn recent_completed_runs(
+    root: &Path,
+    limit: usize,
+) -> Vec<crate::live_agents::CompletedAgentEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for db in databases(root) {
+        let Ok(connection) = open_database(&db) else {
+            continue;
+        };
+        collect_recent_completed_from_db(&connection, limit, &mut out);
+    }
+    out.sort_by_key(|b| std::cmp::Reverse(b.completed_at_ms));
+    out.truncate(limit);
+    out
+}
+
+fn collect_recent_completed_from_db(
+    connection: &Connection,
+    limit: usize,
+    out: &mut Vec<crate::live_agents::CompletedAgentEntry>,
+) {
+    let mut thread_cache: HashMap<String, ThreadContext> = HashMap::new();
+    let mut project_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut seen_runs: HashSet<String> = HashSet::new();
+
+    for &table in EVENT_TABLES {
+        let query = format!(
+            "SELECT stream_id, occurred_at, payload_json FROM {table} \
+             WHERE event_type = 'run.updated' \
+             ORDER BY sequence DESC LIMIT ?"
+        );
+        let Ok(mut stmt) = connection.prepare(&query) else {
+            continue;
+        };
+        let Ok(mut rows) = stmt.query(rusqlite::params![(limit * 12).max(60) as i64]) else {
+            continue;
+        };
+
+        let mut raw_rows: Vec<(Option<String>, Option<String>, Option<Value>)> = Vec::new();
+        while let Ok(Some(row)) = rows.next() {
+            raw_rows.push((
+                column_text_opt(row, "stream_id"),
+                column_text_opt(row, "occurred_at"),
+                column_text_opt(row, "payload_json").and_then(|s| serde_json::from_str(&s).ok()),
+            ));
+        }
+
+        let mut added_any = false;
+        for (stream_id, occurred_at, payload) in raw_rows {
+            if out.len() >= limit {
+                break;
+            }
+            let Some(payload) = payload else {
+                continue;
+            };
+            let status = payload
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if status != "completed" {
+                continue;
+            }
+            let Some(run_id) = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !seen_runs.insert(run_id.to_string()) {
+                continue;
+            }
+            let Some(thread_id) = payload
+                .get("threadId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| stream_id.filter(|s| !s.is_empty()))
+            else {
+                continue;
+            };
+            let Some(completed_at_ms) = payload
+                .get("completedAt")
+                .and_then(timestamp_ms)
+                .or_else(|| occurred_at.as_deref().and_then(parse_timestamp_str))
+            else {
+                continue;
+            };
+            let started_at_ms = payload
+                .get("startedAt")
+                .and_then(timestamp_ms)
+                .or_else(|| payload.get("requestedAt").and_then(timestamp_ms))
+                .unwrap_or(completed_at_ms);
+            let duration_ms = completed_at_ms.saturating_sub(started_at_ms).max(0) as u64;
+
+            let ctx = resolve_thread_context(
+                connection,
+                &thread_id,
+                &mut thread_cache,
+                &mut project_cache,
+            );
+            let cwd = payload
+                .get("worktreePath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or(ctx.cwd);
+            let project = cwd
+                .as_deref()
+                .and_then(project_name)
+                .unwrap_or_else(|| "T3 Code".to_string());
+            let agent = payload
+                .get("modelSelection")
+                .and_then(extract_model_label)
+                .or(ctx.model);
+            let steps = lookup_projected_plan(connection, &thread_id, run_id).unwrap_or_default();
+
+            out.push(crate::live_agents::CompletedAgentEntry {
+                id: crate::live_agents::opaque_live_id("t3-code", &format!("{thread_id}:{run_id}")),
+                provider_slug: "t3-code".to_string(),
+                provider_name: "T3 Code".to_string(),
+                project,
+                agent,
+                started_at_ms,
+                completed_at_ms,
+                duration_ms,
+                steps,
+            });
+            added_any = true;
+        }
+        if added_any {
+            break;
+        }
+    }
 }
 
 /// Poll the T3 Code database for orchestration events written since the last poll.
@@ -133,11 +276,36 @@ impl<'a> PollContext<'a> {
             );
             emit_thread_context(&thread_id, &ctx, payload, self.seen, &mut self.out);
 
-            for event in translate_event(&row.event_type, payload, occurred_ms, now_ms, self.seen) {
+            let translated =
+                translate_event(&row.event_type, payload, occurred_ms, now_ms, self.seen);
+            let emitted_completed = translated
+                .iter()
+                .any(|event| matches!(event, ParsedEvent::Completed));
+            let emitted_steps = translated
+                .iter()
+                .any(|event| matches!(event, ParsedEvent::StepsUpdated { .. }));
+            for event in translated {
                 self.out.push(StoreEvent {
                     session: thread_id.clone(),
                     event,
                 });
+            }
+
+            if initial_poll
+                && !emitted_completed
+                && let Some(run_id) = resolve_run_id(&row.event_type, payload)
+            {
+                let boot_key = format!("plan_boot:{thread_id}:{run_id}");
+                if emitted_steps {
+                    self.seen.insert(boot_key);
+                } else if self.seen.insert(boot_key)
+                    && let Some(steps) = lookup_projected_plan(self.connection, &thread_id, run_id)
+                {
+                    self.out.push(StoreEvent {
+                        session: thread_id.clone(),
+                        event: ParsedEvent::StepsUpdated { steps },
+                    });
+                }
             }
         }
     }
@@ -201,7 +369,112 @@ fn poll_at(db: &Path, seen: &mut HashSet<String>, now_ms: i64) -> Vec<StoreEvent
         }
     }
 
+    ctx.poll_runtime_requests(initial_poll, now_ms);
     ctx.out
+}
+
+impl<'a> PollContext<'a> {
+    fn poll_runtime_requests(&mut self, initial_poll: bool, now_ms: i64) {
+        let Ok(mut stmt) = self.connection.prepare(
+            "SELECT runtime_request_id, thread_id, kind, status, created_at \
+             FROM orchestration_v2_projection_runtime_requests \
+             WHERE status = 'pending'",
+        ) else {
+            return;
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            return;
+        };
+
+        let mut active_pending_keys: HashSet<String> = HashSet::new();
+        let mut active_stale_keys: HashSet<String> = HashSet::new();
+        let mut active_threads: HashSet<String> = HashSet::new();
+        let mut pending_rows: Vec<(String, String, String, Option<i64>)> = Vec::new();
+        while let Ok(Some(row)) = rows.next() {
+            let Some(req_id) = column_text_opt(row, "runtime_request_id") else {
+                continue;
+            };
+            let Some(thread_id) = column_text_opt(row, "thread_id") else {
+                continue;
+            };
+            let kind = column_text_opt(row, "kind").unwrap_or_default();
+            let created_ms = column_text_opt(row, "created_at")
+                .as_deref()
+                .and_then(parse_timestamp_str);
+            pending_rows.push((req_id, thread_id, kind, created_ms));
+        }
+
+        for (req_id, thread_id, kind, created_ms) in pending_rows {
+            let stale_key = format!("req_stale:{req_id}:{thread_id}");
+            if self.seen.contains(&stale_key) {
+                active_stale_keys.insert(stale_key);
+                continue;
+            }
+            if initial_poll
+                && created_ms.is_some_and(|ts| now_ms.saturating_sub(ts) > STALE_BOOTSTRAP_MS)
+            {
+                self.seen.insert(stale_key.clone());
+                active_stale_keys.insert(stale_key);
+                continue;
+            }
+            let key = format!("req_pending:{req_id}:{thread_id}");
+            active_pending_keys.insert(key.clone());
+            active_threads.insert(thread_id.clone());
+            if self.seen.insert(key) {
+                let ctx = resolve_thread_context(
+                    self.connection,
+                    &thread_id,
+                    &mut self.thread_cache,
+                    &mut self.project_cache,
+                );
+                emit_thread_context(&thread_id, &ctx, &Value::Null, self.seen, &mut self.out);
+                let activity = if kind.to_ascii_lowercase().contains("approval") {
+                    "Needs approval"
+                } else {
+                    "Waiting for input"
+                };
+                self.out.push(StoreEvent {
+                    session: thread_id,
+                    event: ParsedEvent::WaitingForInput {
+                        activity: activity.to_string(),
+                    },
+                });
+            }
+        }
+
+        let resolved_keys: Vec<String> = self
+            .seen
+            .iter()
+            .filter(|k| k.starts_with("req_pending:") && !active_pending_keys.contains(*k))
+            .cloned()
+            .collect();
+        for key in resolved_keys {
+            self.seen.remove(&key);
+            if let Some((_, rest)) = key.split_once(':')
+                && let Some((_, thread_id)) = rest.split_once(':')
+                && !active_threads.contains(thread_id)
+            {
+                let already_updated = self.out.iter().any(|ev| {
+                    ev.session == thread_id
+                        && matches!(
+                            ev.event,
+                            ParsedEvent::Completed
+                                | ParsedEvent::WaitingForInput { .. }
+                                | ParsedEvent::ToolStarted { .. }
+                                | ParsedEvent::TrackedToolStarted { .. }
+                        )
+                });
+                if !already_updated {
+                    self.out.push(StoreEvent {
+                        session: thread_id.to_string(),
+                        event: ParsedEvent::Thinking { reasoning: None },
+                    });
+                }
+            }
+        }
+        self.seen
+            .retain(|k| !k.starts_with("req_stale:") || active_stale_keys.contains(k));
+    }
 }
 
 fn parse_cursor(seen: &HashSet<String>) -> Option<(&'static str, i64)> {
@@ -281,6 +554,41 @@ fn collect_event_rows(mut rows: rusqlite::Rows<'_>) -> Vec<EventRow> {
         });
     }
     out
+}
+
+fn resolve_run_id<'a>(event_type: &str, payload: &'a Value) -> Option<&'a str> {
+    if matches!(event_type, "run.created" | "run.updated") {
+        payload
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    } else {
+        payload
+            .get("runId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+fn lookup_projected_plan(
+    connection: &Connection,
+    thread_id: &str,
+    run_id: &str,
+) -> Option<Vec<StepItem>> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT payload_json FROM orchestration_v2_projection_plans \
+             WHERE thread_id = ?1 AND run_id = ?2 ORDER BY rowid DESC LIMIT 1",
+        )
+        .ok()?;
+    let raw = stmt
+        .query_row(rusqlite::params![thread_id, run_id], |row| {
+            Ok(column_text_opt(row, "payload_json"))
+        })
+        .ok()
+        .flatten()?;
+    let payload: Value = serde_json::from_str(&raw).ok()?;
+    payload.get("steps").and_then(parse_steps_array)
 }
 
 fn resolve_thread_id(row: &EventRow, payload: &Value) -> Option<String> {
@@ -442,8 +750,15 @@ fn translate_event(
                 .to_ascii_lowercase();
             let run_id = payload.get("id").and_then(Value::as_str).unwrap_or("");
             if matches!(status.as_str(), "preparing" | "starting" | "running") {
-                if !run_id.is_empty() && !seen.insert(format!("run_started:{run_id}")) {
-                    return Vec::new();
+                if !run_id.is_empty() {
+                    let was_waiting = seen.remove(&format!("run_waiting:{run_id}"));
+                    if !seen.insert(format!("run_started:{run_id}")) {
+                        return if was_waiting {
+                            vec![ParsedEvent::Thinking { reasoning: None }]
+                        } else {
+                            Vec::new()
+                        };
+                    }
                 }
                 let started_at_ms = payload
                     .get("startedAt")
@@ -452,21 +767,30 @@ fn translate_event(
                     .or(occurred_ms)
                     .unwrap_or(now_ms);
                 vec![ParsedEvent::TaskStarted { started_at_ms }]
+            } else if status == "waiting" {
+                if !run_id.is_empty() {
+                    seen.insert(format!("run_waiting:{run_id}"));
+                }
+                vec![ParsedEvent::WaitingForInput {
+                    activity: "Waiting for input".to_string(),
+                }]
             } else if matches!(
                 status.as_str(),
-                "completed"
-                    | "failed"
-                    | "cancelled"
-                    | "interrupted"
-                    | "errored"
-                    | "stopped"
-                    | "waiting"
+                "completed" | "failed" | "cancelled" | "interrupted" | "errored" | "stopped"
             ) {
+                if !run_id.is_empty() {
+                    seen.remove(&format!("run_waiting:{run_id}"));
+                }
                 vec![ParsedEvent::Completed]
             } else {
                 Vec::new()
             }
         }
+        "plan.updated" => payload
+            .get("steps")
+            .and_then(parse_steps_array)
+            .map(|steps| vec![ParsedEvent::StepsUpdated { steps }])
+            .unwrap_or_default(),
         "turn-item.updated" => translate_turn_item(payload),
         "provider-turn.updated" => {
             let status = payload
@@ -560,6 +884,17 @@ fn translate_turn_item(payload: &Value) -> Vec<ParsedEvent> {
                     .unwrap_or("tool")
                     .to_ascii_lowercase();
                 let input = payload.get("input").unwrap_or(&Value::Null);
+                if matches!(
+                    name.as_str(),
+                    "update_steps" | "update_plan" | "todowrite" | "todo_write"
+                ) && let Some(steps) = input
+                    .get("steps")
+                    .or_else(|| input.get("plan"))
+                    .or_else(|| input.get("todos"))
+                    .and_then(parse_steps_array)
+                {
+                    return vec![ParsedEvent::StepsUpdated { steps }];
+                }
                 let command = input
                     .get("CommandLine")
                     .or_else(|| input.get("command"))
@@ -1167,5 +1502,344 @@ mod tests {
             Some(ParsedEvent::Completed)
         ));
         assert!(poll_at(&tmp.path, &mut seen, now + 4_000).is_empty());
+    }
+
+    #[test]
+    fn polls_plan_updated_and_bootstraps_matching_run_plan_projection() {
+        use crate::events::{StepItem, StepStatus};
+
+        let tmp = TempDb::new("plan-steps");
+        let conn = tmp.conn();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_plans (
+                plan_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                run_id TEXT,
+                node_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+
+        // Older abandoned run's active projection must NOT be picked up for run-2.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_plans (plan_id, thread_id, run_id, node_id, kind, status, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                "plan-old",
+                "thread-1",
+                "run-old",
+                "node-1",
+                "todo_list",
+                "active",
+                r#"{"steps":[{"id":"s1","text":"Stale step","status":"running"}]}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_plans (plan_id, thread_id, run_id, node_id, kind, status, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                "plan-cur",
+                "thread-1",
+                "run-2",
+                "node-2",
+                "todo_list",
+                "active",
+                r#"{"steps":[{"id":"s1","text":"Audit handlers","status":"completed"},{"id":"s2","text":"Fix bugs","status":"running"}]}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "evt-tool",
+                "thread",
+                "thread-1",
+                "turn-item.updated",
+                "2026-11-25T10:00:05.000Z",
+                r#"{"id":"call-1","threadId":"thread-1","runId":"run-2","type":"file_search","status":"running"}"#
+            ],
+        )
+        .unwrap();
+
+        let now = parse_timestamp_str("2026-11-25T10:00:10.000Z").unwrap();
+        let mut seen = HashSet::new();
+        let bootstrapped = poll_at(&tmp.path, &mut seen, now);
+        assert!(bootstrapped.iter().any(|e| matches!(
+            &e.event,
+            ParsedEvent::StepsUpdated { steps } if steps == &vec![
+                StepItem { title: "Audit handlers".to_string(), status: StepStatus::Done },
+                StepItem { title: "Fix bugs".to_string(), status: StepStatus::InProgress },
+            ]
+        )));
+
+        // Subsequent live plan.updated replaces with updated checklist.
+        conn.execute(
+            "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "evt-plan",
+                "thread",
+                "thread-1",
+                "plan.updated",
+                "2026-11-25T10:00:12.000Z",
+                r#"{"id":"plan-cur","threadId":"thread-1","runId":"run-2","status":"completed","kind":"todo_list","steps":[{"id":"s1","text":"Audit handlers","status":"completed"},{"id":"s2","text":"Fix bugs","status":"completed"}]}"#
+            ],
+        )
+        .unwrap();
+        let live = poll_at(&tmp.path, &mut seen, now + 3_000);
+        assert_eq!(
+            live.iter().map(|e| &e.event).collect::<Vec<_>>(),
+            vec![&ParsedEvent::StepsUpdated {
+                steps: vec![
+                    StepItem {
+                        title: "Audit handlers".to_string(),
+                        status: StepStatus::Done,
+                    },
+                    StepItem {
+                        title: "Fix bugs".to_string(),
+                        status: StepStatus::Done,
+                    },
+                ],
+            }]
+        );
+    }
+
+    #[test]
+    fn polls_waiting_run_and_runtime_requests_for_user_input() {
+        let tmp = TempDb::new("runtime-requests");
+        let conn = tmp.conn();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_runtime_requests (
+                runtime_request_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES (?1, ?2)",
+            rusqlite::params!["proj-1", r"C:\Users\Alice\Documents\Discodex"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["thread-1", "proj-1", r#"{"id":"thread-1"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "evt-run",
+                "thread",
+                "thread-1",
+                "run.updated",
+                "2026-11-25T10:00:00.000Z",
+                r#"{"id":"run-1","threadId":"thread-1","status":"waiting"}"#
+            ],
+        )
+        .unwrap();
+
+        let now = parse_timestamp_str("2026-11-25T10:00:10.000Z").unwrap();
+        let mut seen = HashSet::new();
+        let polled = poll_at(&tmp.path, &mut seen, now);
+        assert!(polled.iter().any(|e| matches!(
+            &e.event,
+            ParsedEvent::WaitingForInput { activity } if activity == "Waiting for input"
+        )));
+
+        // Pending approval runtime request transitions to Needs approval.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, kind, status, created_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "req-1",
+                "thread-1",
+                "approval",
+                "pending",
+                "2026-11-25T10:00:12.000Z",
+                r#"{"prompt":"PRIVATE_APPROVAL_PROMPT"}"#
+            ],
+        )
+        .unwrap();
+        let pending = poll_at(&tmp.path, &mut seen, now + 3_000);
+        assert!(!format!("{pending:?}").contains("PRIVATE_APPROVAL_PROMPT"));
+        assert!(pending.iter().any(|e| matches!(
+            &e.event,
+            ParsedEvent::WaitingForInput { activity } if activity == "Needs approval"
+        )));
+
+        // Resolving the request returns the thread to Thinking.
+        conn.execute(
+            "UPDATE orchestration_v2_projection_runtime_requests SET status = 'resolved' WHERE runtime_request_id = 'req-1'",
+            [],
+        )
+        .unwrap();
+        let resolved = poll_at(&tmp.path, &mut seen, now + 5_000);
+        assert!(
+            resolved
+                .iter()
+                .any(|e| matches!(&e.event, ParsedEvent::Thinking { reasoning: None }))
+        );
+    }
+
+    #[test]
+    fn recent_completed_runs_extracts_metadata_without_leaking_private_text() {
+        let tmp = TempDb::new("recent-completed");
+        let conn = tmp.conn();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES (?1, ?2)",
+            rusqlite::params!["proj-1", r"C:\Users\Alice\Documents\Discodex"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                "thread-1",
+                "proj-1",
+                r#"{"id":"thread-1","title":"PRIVATE_THREAD_TITLE","modelSelection":{"model":"gemini-4-neon","options":[{"id":"effort","value":"high"}]}}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "evt-done-1",
+                "thread",
+                "thread-1",
+                "run.updated",
+                "2026-11-25T10:02:00.000Z",
+                r#"{"id":"run-1","threadId":"thread-1","status":"completed","startedAt":"2026-11-25T10:00:00.000Z","completedAt":"2026-11-25T10:02:00.000Z","summary":"PRIVATE_SUMMARY"}"#
+            ],
+        )
+        .unwrap();
+
+        let completed = recent_completed_runs(&tmp.dir, 5);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].provider_slug, "t3-code");
+        assert_eq!(completed[0].project, "Discodex");
+        assert_eq!(completed[0].agent.as_deref(), Some("gemini-4-neon (high)"));
+        assert_eq!(completed[0].duration_ms, 120_000);
+        let debug = format!("{completed:?}");
+        assert!(!debug.contains("PRIVATE_THREAD_TITLE"));
+        assert!(!debug.contains("PRIVATE_SUMMARY"));
+    }
+
+    #[test]
+    fn stale_bootstrap_runtime_request_stays_suppressed_on_later_polls() {
+        let tmp = TempDb::new("stale-req-suppressed");
+        let conn = tmp.conn();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_runtime_requests (
+                runtime_request_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES (?1, ?2)",
+            rusqlite::params!["proj-1", r"C:\Users\Alice\Documents\Discodex"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["thread-1", "proj-1", r#"{"id":"thread-1"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, kind, status, created_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "req-old",
+                "thread-1",
+                "approval",
+                "pending",
+                "2026-11-25T09:00:00.000Z",
+                "{}"
+            ],
+        )
+        .unwrap();
+
+        let now = parse_timestamp_str("2026-11-25T10:00:00.000Z").unwrap();
+        let mut seen = HashSet::new();
+        // Initial poll skips the 1-hour-old pending request.
+        assert!(poll_at(&tmp.path, &mut seen, now).is_empty());
+        // Subsequent poll must keep the same unchanged historical row suppressed.
+        assert!(poll_at(&tmp.path, &mut seen, now + 2_000).is_empty());
+
+        // A genuinely new pending request still emits WaitingForInput.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, kind, status, created_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "req-new",
+                "thread-1",
+                "approval",
+                "pending",
+                "2026-11-25T10:00:03.000Z",
+                "{}"
+            ],
+        )
+        .unwrap();
+        let next = poll_at(&tmp.path, &mut seen, now + 4_000);
+        assert!(next.iter().any(|e| matches!(
+            &e.event,
+            ParsedEvent::WaitingForInput { activity } if activity == "Needs approval"
+        )));
+    }
+
+    #[test]
+    fn same_run_resuming_from_waiting_clears_waiting_without_restarting_task() {
+        let mut seen = HashSet::new();
+        let started = translate_event(
+            "run.created",
+            &serde_json::json!({"id": "run-1", "status": "starting"}),
+            Some(1_000),
+            1_000,
+            &mut seen,
+        );
+        assert_eq!(
+            started,
+            vec![ParsedEvent::TaskStarted {
+                started_at_ms: 1_000
+            }]
+        );
+
+        let waiting = translate_event(
+            "run.updated",
+            &serde_json::json!({"id": "run-1", "status": "waiting"}),
+            Some(2_000),
+            2_000,
+            &mut seen,
+        );
+        assert_eq!(
+            waiting,
+            vec![ParsedEvent::WaitingForInput {
+                activity: "Waiting for input".to_string()
+            }]
+        );
+
+        let resumed = translate_event(
+            "run.updated",
+            &serde_json::json!({"id": "run-1", "status": "running"}),
+            Some(3_000),
+            3_000,
+            &mut seen,
+        );
+        assert_eq!(resumed, vec![ParsedEvent::Thinking { reasoning: None }]);
+
+        // Subsequent duplicate running updates stay silent.
+        let duplicate = translate_event(
+            "run.updated",
+            &serde_json::json!({"id": "run-1", "status": "running"}),
+            Some(4_000),
+            4_000,
+            &mut seen,
+        );
+        assert!(duplicate.is_empty());
     }
 }

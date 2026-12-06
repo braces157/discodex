@@ -3,6 +3,7 @@ use std::io;
 use serde::Serialize;
 
 use crate::{
+    events::{StepStatus, StepSummary},
     live_agents,
     provider::session_sources,
     usage::{
@@ -70,10 +71,23 @@ pub fn run_stats_cli(opts: StatsCliOptions) -> Result<String, Box<dyn std::error
         }
         let mut out = format!("Discodex live agents ({} active)\n", snapshot.active.len());
         for a in &snapshot.active {
+            let step_suffix = StepSummary::from_steps(&a.steps)
+                .map(|summary| format!(" | {}", summary.count_label()))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "  - {} | {} | {} | {}\n",
+                "  - {} | {} | {} | {}{step_suffix}\n",
                 a.provider_name, a.project, a.phase, a.activity
             ));
+            for step in &a.steps {
+                let marker = match step.status {
+                    StepStatus::Done => "[x]",
+                    StepStatus::InProgress => "[>]",
+                    StepStatus::Pending => "[ ]",
+                    StepStatus::Skipped => "[-]",
+                    StepStatus::Failed => "[!]",
+                };
+                out.push_str(&format!("      {marker} {}\n", step.title));
+            }
         }
         return Ok(out);
     }

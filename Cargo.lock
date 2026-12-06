@@ -1112,6 +1112,7 @@ dependencies = [
  "dirs 7.0.0",
  "discord-rich-presence",
  "gpui",
+ "image",
  "notify",
  "rusqlite",
  "serde",

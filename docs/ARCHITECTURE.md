@@ -4,7 +4,7 @@ Discodex is a small native Rust application with an event-driven worker and a Wi
 
 ## Native usage dashboard
 
-`src/dashboard/` renders either a frameless GPUI popup (`--usage`) or a movable, resizable `WindowKind::Normal` desktop window (`--workbench`) in a separate process, each guarded by its own Windows named mutex (`Local\Discodex.Usage.Popup` vs `Local\Discodex.Workbench`). The existing Win32 tray and presence worker retain their event loop. The tray launcher nudges the preloader and focuses an existing window or starts one. Closing a GPUI window leaves the tray running.
+`src/dashboard/` renders the frameless GPUI popup (`--usage`), a movable, resizable `WindowKind::Normal` desktop window (`--workbench`), or the non-activating top-edge Dynamic Island HUD (`--hud` / `--hud --peek`) in a separate process, each guarded by its own Windows named mutex (`Local\Discodex.Usage.Popup`, `Local\Discodex.Workbench`, `Local\Discodex.Hud`). `src/hud_sensor.rs` runs a low-overhead Win32 bezel dwell sensor inside the tray worker (suppressing during fullscreen apps and mouse drags) to summon `--hud` on demand without leaving an always-on overlay window at rest. The existing Win32 tray and presence worker retain their event loop. Closing any GPUI window leaves the tray running.
 
 `src/live_agents.rs` tracks currently active rich sessions from `ActivityState`, persists metadata-only snapshots atomically to `%APPDATA%\Discodex\live-agents.json` for the **Live** tab and `--live --json` CLI, and detects completed runs exceeding `notifications.min_duration_secs` to trigger native Win32 `Shell_NotifyIconW` (`NIF_INFO`) tray balloon notifications via `src/tray.rs`.
 

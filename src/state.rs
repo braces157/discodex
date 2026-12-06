@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     discord::PresenceSnapshot,
-    events::{ParsedEvent, ToolActivity},
+    events::{MAX_CAPTURED_STEPS, ParsedEvent, StepItem, StepStatus, StepSummary, ToolActivity},
     provider::Provider,
 };
 
@@ -15,6 +15,7 @@ const TERMINAL_DEBOUNCE_MS: i64 = 4_000;
 pub enum Phase {
     Thinking,
     RunningTools,
+    WaitingForInput,
 }
 
 impl Phase {
@@ -22,6 +23,15 @@ impl Phase {
         match self {
             Self::Thinking => "Thinking",
             Self::RunningTools => "Running tools",
+            Self::WaitingForInput => "Needs input",
+        }
+    }
+
+    pub fn priority_rank(self) -> u8 {
+        match self {
+            Self::WaitingForInput => 2,
+            Self::RunningTools => 1,
+            Self::Thinking => 0,
         }
     }
 }
@@ -44,6 +54,9 @@ struct SessionState {
     agent: Option<String>,
     reasoning: Option<String>,
     active_tools: HashMap<String, ToolActivity>,
+    steps: Vec<StepItem>,
+    step_ids: Vec<Option<String>>,
+    next_task_id: usize,
 }
 
 impl Default for SessionState {
@@ -65,18 +78,45 @@ impl Default for SessionState {
             agent: None,
             reasoning: None,
             active_tools: HashMap::new(),
+            steps: Vec::new(),
+            step_ids: Vec::new(),
+            next_task_id: 0,
         }
     }
 }
 
 impl SessionState {
+    fn touch_active(&mut self, now_ms: i64) {
+        self.active = true;
+        self.stale_expired = false;
+        if self.started_at_ms == 0 {
+            self.started_at_ms = now_ms;
+        }
+        self.last_activity_ms = now_ms;
+        self.terminal_deadline_ms = None;
+    }
+
+    fn clear_steps(&mut self) {
+        self.steps.clear();
+        self.step_ids.clear();
+    }
+
+    fn waiting_tracked_tool(&self) -> Option<&ToolActivity> {
+        self.active_tools
+            .values()
+            .find(|activity| activity.label == "Waiting for input")
+    }
     fn start_tool(&mut self, activity: ToolActivity, now_ms: i64) {
         self.active = true;
         self.stale_expired = false;
         if self.started_at_ms == 0 {
             self.started_at_ms = now_ms;
         }
-        self.phase = Phase::RunningTools;
+        self.phase = if activity.label == "Waiting for input" {
+            Phase::WaitingForInput
+        } else {
+            Phase::RunningTools
+        };
         self.activity = activity.label;
         self.current_file = activity.file;
         self.current_language = activity.language;
@@ -218,6 +258,7 @@ impl ActivityState {
             }
             ParsedEvent::TaskStarted { started_at_ms } => {
                 session.active_tools.clear();
+                session.clear_steps();
                 session.active = true;
                 session.stale_expired = false;
                 session.phase = Phase::Thinking;
@@ -242,6 +283,11 @@ impl ActivityState {
                 session.last_activity_ms = now_ms;
                 session.terminal_deadline_ms = None;
             }
+            ParsedEvent::WaitingForInput { activity } => {
+                session.touch_active(now_ms);
+                session.phase = Phase::WaitingForInput;
+                session.activity = activity;
+            }
             ParsedEvent::ToolStarted { activity } => {
                 session.start_tool(activity, now_ms);
             }
@@ -250,14 +296,83 @@ impl ActivityState {
             }
             ParsedEvent::TrackedToolStarted { call_id, activity } => {
                 session.active_tools.insert(call_id, activity.clone());
-                session.start_tool(activity, now_ms);
+                let effective = if activity.label == "Waiting for input" {
+                    activity
+                } else if let Some(waiting) = session.waiting_tracked_tool().cloned() {
+                    waiting
+                } else {
+                    activity
+                };
+                session.start_tool(effective, now_ms);
             }
             ParsedEvent::TrackedToolFinished { call_id } => {
                 if session.active && session.active_tools.remove(&call_id).is_some() {
-                    if let Some(activity) = session.active_tools.values().next().cloned() {
+                    if let Some(activity) = session
+                        .waiting_tracked_tool()
+                        .or_else(|| session.active_tools.values().next())
+                        .cloned()
+                    {
                         session.start_tool(activity, now_ms);
                     } else {
                         session.finish_tool(now_ms);
+                    }
+                }
+            }
+            ParsedEvent::StepsUpdated { steps } => {
+                session.touch_active(now_ms);
+                session.step_ids = vec![None; steps.len()];
+                session.steps = steps;
+                session.next_task_id = session.steps.len();
+            }
+            ParsedEvent::StepCreated { title } => {
+                session.touch_active(now_ms);
+                session.next_task_id = session.next_task_id.saturating_add(1);
+                if session.steps.len() < MAX_CAPTURED_STEPS {
+                    session.steps.push(StepItem {
+                        title,
+                        status: StepStatus::Pending,
+                    });
+                    session
+                        .step_ids
+                        .push(Some(session.next_task_id.to_string()));
+                }
+            }
+            ParsedEvent::StepStatusChanged {
+                task_id,
+                title,
+                status,
+                deleted,
+            } => {
+                session.touch_active(now_ms);
+                let index = session
+                    .step_ids
+                    .iter()
+                    .position(|id| id.as_deref() == Some(task_id.as_str()))
+                    .or_else(|| {
+                        task_id
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|n| n.checked_sub(1))
+                            .filter(|&i| {
+                                i < session.steps.len()
+                                    && session
+                                        .step_ids
+                                        .get(i)
+                                        .and_then(|id| id.as_deref())
+                                        .is_none()
+                            })
+                    });
+                if let Some(idx) = index {
+                    if deleted {
+                        session.steps.remove(idx);
+                        session.step_ids.remove(idx);
+                    } else {
+                        if let Some(new_title) = title {
+                            session.steps[idx].title = new_title;
+                        }
+                        if let Some(new_status) = status {
+                            session.steps[idx].status = new_status;
+                        }
                     }
                 }
             }
@@ -273,6 +388,7 @@ impl ActivityState {
                 let can_complete = session.active || session.stale_expired;
                 let completed = can_complete.then(|| build_completed_entry(path, session, now_ms));
                 session.active_tools.clear();
+                session.clear_steps();
                 session.active = false;
                 session.stale_expired = false;
                 session.terminal_deadline_ms = None;
@@ -294,6 +410,7 @@ impl ActivityState {
                     .is_some_and(|deadline| now_ms >= deadline)
             {
                 completed.push(build_completed_entry(path, session, now_ms));
+                session.clear_steps();
                 session.active = false;
                 session.stale_expired = false;
                 session.terminal_deadline_ms = None;
@@ -355,10 +472,8 @@ impl ActivityState {
         let mut best_by_provider: HashMap<Provider, &SessionState> = HashMap::new();
         for session in self.sessions.values().filter(|session| session.active) {
             let replace = best_by_provider.get(&session.provider).is_none_or(|cur| {
-                (
-                    session.phase == Phase::RunningTools,
-                    session.last_activity_ms,
-                ) > (cur.phase == Phase::RunningTools, cur.last_activity_ms)
+                (session.phase.priority_rank(), session.last_activity_ms)
+                    > (cur.phase.priority_rank(), cur.last_activity_ms)
             });
             if replace {
                 best_by_provider.insert(session.provider, session);
@@ -380,6 +495,7 @@ impl ActivityState {
                         started_at_ms: session.started_at_ms,
                         agent: session.agent.clone(),
                         reasoning: session.reasoning.clone(),
+                        step_summary: StepSummary::from_steps(&session.steps),
                     },
                     true,
                     session.last_activity_ms,
@@ -426,14 +542,13 @@ impl ActivityState {
                     started_at_ms: session.started_at_ms,
                     last_activity_ms: session.last_activity_ms,
                     active_tools_count: session.active_tools.len(),
+                    steps: session.steps.clone(),
                 }
             })
             .collect();
         entries.sort_by(|a, b| {
-            let a_running = a.phase == "Running tools";
-            let b_running = b.phase == "Running tools";
-            b_running
-                .cmp(&a_running)
+            crate::live_agents::phase_priority(&b.phase)
+                .cmp(&crate::live_agents::phase_priority(&a.phase))
                 .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
                 .then_with(|| a.provider_slug.cmp(&b.provider_slug))
         });
@@ -468,6 +583,7 @@ fn build_completed_entry(
         started_at_ms: start,
         completed_at_ms,
         duration_ms,
+        steps: session.steps.clone(),
     }
 }
 
@@ -490,7 +606,7 @@ fn compare_candidates(
     // unless the user's explicit priority list specifies another order.
     b.1.cmp(&a.1)
         .then_with(|| (b.0.provider == Provider::T3Code).cmp(&(a.0.provider == Provider::T3Code)))
-        .then_with(|| (b.0.phase == Phase::RunningTools).cmp(&(a.0.phase == Phase::RunningTools)))
+        .then_with(|| b.0.phase.priority_rank().cmp(&a.0.phase.priority_rank()))
         .then_with(|| b.2.cmp(&a.2))
         .then_with(|| provider_order(a.0.provider).cmp(&provider_order(b.0.provider)))
 }
@@ -1068,6 +1184,7 @@ mod tests {
             started_at_ms: 4_000,
             agent: None,
             reasoning: None,
+            step_summary: None,
         };
         let fg_prioritized =
             state.selected_presences(2, &[Provider::ChatGpt], Some(foreground.clone()));
@@ -1147,5 +1264,309 @@ mod tests {
         let active = state.all_active_live_agents();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].started_at_ms, 346_000);
+    }
+
+    #[test]
+    fn tracks_steps_across_updates_incremental_tasks_and_preserves_on_completion() {
+        let mut state = ActivityState::default();
+        let path = Path::new("claude/session-1.jsonl");
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 1_000,
+            },
+            1_000,
+        );
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepCreated {
+                title: "Audit handlers".to_string(),
+            },
+            1_100,
+        );
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepCreated {
+                title: "Fix bugs".to_string(),
+            },
+            1_200,
+        );
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepStatusChanged {
+                task_id: "1".to_string(),
+                title: None,
+                status: Some(StepStatus::Done),
+                deleted: false,
+            },
+            1_300,
+        );
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepStatusChanged {
+                task_id: "2".to_string(),
+                title: None,
+                status: Some(StepStatus::InProgress),
+                deleted: false,
+            },
+            1_400,
+        );
+
+        let presence = state.selected_presence().unwrap();
+        assert_eq!(
+            presence.step_summary,
+            Some(StepSummary {
+                done: 1,
+                total: 2,
+                current: Some("Fix bugs".to_string()),
+            })
+        );
+        let live = state.all_active_live_agents();
+        assert_eq!(live[0].steps.len(), 2);
+        assert_eq!(live[0].steps[0].status, StepStatus::Done);
+        assert_eq!(live[0].steps[1].status, StepStatus::InProgress);
+
+        // Complete run: final steps are preserved on CompletedAgentEntry and cleared on next run.
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepStatusChanged {
+                task_id: "2".to_string(),
+                title: None,
+                status: Some(StepStatus::Done),
+                deleted: false,
+            },
+            2_000,
+        );
+        state.apply(path, Provider::ClaudeCode, ParsedEvent::Completed, 2_500);
+        let completed = state.take_completed_live_agents();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].steps.len(), 2);
+        assert!(
+            completed[0]
+                .steps
+                .iter()
+                .all(|s| s.status == StepStatus::Done)
+        );
+
+        // Next run starts with empty steps.
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 3_000,
+            },
+            3_000,
+        );
+        assert!(state.selected_presence().unwrap().step_summary.is_none());
+        assert!(state.all_active_live_agents()[0].steps.is_empty());
+    }
+
+    #[test]
+    fn waiting_for_input_ranks_above_running_tools_and_thinking() {
+        let mut state = ActivityState::default();
+        start(&mut state, "plan_proj", 1_000);
+        start(&mut state, "run_proj", 1_100);
+        state.apply(
+            Path::new("run_proj"),
+            Provider::Codex,
+            ParsedEvent::ToolStarted {
+                activity: ToolActivity {
+                    label: "Running Rust tests".to_string(),
+                    file: None,
+                    language: None,
+                },
+            },
+            1_200,
+        );
+        start(&mut state, "input_proj", 1_050);
+        state.apply(
+            Path::new("input_proj"),
+            Provider::ClaudeCode,
+            ParsedEvent::TrackedToolStarted {
+                call_id: "ask-1".to_string(),
+                activity: ToolActivity {
+                    label: "Waiting for input".to_string(),
+                    file: None,
+                    language: None,
+                },
+            },
+            1_150,
+        );
+
+        let live = state.all_active_live_agents();
+        assert_eq!(live.len(), 3);
+        assert_eq!(live[0].project, "input_proj");
+        assert_eq!(live[0].phase, "Needs input");
+        assert_eq!(live[1].project, "run_proj");
+        assert_eq!(live[1].phase, "Running tools");
+        assert_eq!(live[2].project, "plan_proj");
+        assert_eq!(live[2].phase, "Thinking");
+
+        // Completing the interactive question tool returns the session to Thinking.
+        state.apply(
+            Path::new("input_proj"),
+            Provider::ClaudeCode,
+            ParsedEvent::TrackedToolFinished {
+                call_id: "ask-1".to_string(),
+            },
+            1_300,
+        );
+        let after = state.all_active_live_agents();
+        assert_eq!(after[0].project, "run_proj");
+        assert!(after.iter().all(|entry| entry.phase != "Needs input"));
+    }
+
+    #[test]
+    fn concurrent_tracked_tool_preserves_waiting_priority_until_question_finishes() {
+        let mut state = ActivityState::default();
+        let path = Path::new("cline_proj");
+        start(&mut state, "cline_proj", 1_000);
+        state.apply(
+            path,
+            Provider::Cline,
+            ParsedEvent::TrackedToolStarted {
+                call_id: "ask-1".to_string(),
+                activity: ToolActivity {
+                    label: "Waiting for input".to_string(),
+                    file: None,
+                    language: None,
+                },
+            },
+            1_100,
+        );
+        state.apply(
+            path,
+            Provider::Cline,
+            ParsedEvent::TrackedToolStarted {
+                call_id: "read-1".to_string(),
+                activity: ToolActivity {
+                    label: "Reading project files".to_string(),
+                    file: Some("main.rs".to_string()),
+                    language: Some("Rust".to_string()),
+                },
+            },
+            1_200,
+        );
+        let live = state.all_active_live_agents();
+        assert_eq!(live[0].phase, "Needs input");
+
+        // Finishing the question while read-1 is still active returns to Running tools.
+        state.apply(
+            path,
+            Provider::Cline,
+            ParsedEvent::TrackedToolFinished {
+                call_id: "ask-1".to_string(),
+            },
+            1_300,
+        );
+        let after = state.all_active_live_agents();
+        assert_eq!(after[0].phase, "Running tools");
+    }
+
+    #[test]
+    fn incremental_task_ids_continue_across_turns_and_ignore_deleted_ids() {
+        let mut state = ActivityState::default();
+        let path = Path::new("claude_tasks");
+        start(&mut state, "claude_tasks", 1_000);
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepCreated {
+                title: "Task A".to_string(),
+            },
+            1_100,
+        );
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepCreated {
+                title: "Task B".to_string(),
+            },
+            1_200,
+        );
+        // Delete task "1" (Task A); remaining task B has tracked ID "2".
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepStatusChanged {
+                task_id: "1".to_string(),
+                title: None,
+                status: None,
+                deleted: true,
+            },
+            1_300,
+        );
+        // Stale update for deleted task "1" must not mutate or delete task B at index 0.
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepStatusChanged {
+                task_id: "1".to_string(),
+                title: Some("Clobbered".to_string()),
+                status: Some(StepStatus::Failed),
+                deleted: false,
+            },
+            1_400,
+        );
+        let live = state.all_active_live_agents();
+        assert_eq!(live[0].steps.len(), 1);
+        assert_eq!(live[0].steps[0].title, "Task B");
+        assert_eq!(live[0].steps[0].status, StepStatus::Pending);
+
+        // Update for surviving task "2" still updates Task B.
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepStatusChanged {
+                task_id: "2".to_string(),
+                title: None,
+                status: Some(StepStatus::Done),
+                deleted: false,
+            },
+            1_500,
+        );
+        assert_eq!(
+            state.all_active_live_agents()[0].steps[0].status,
+            StepStatus::Done
+        );
+
+        // Next turn keeps next_task_id incrementing ("3"), so native ID "3" matches.
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 2_000,
+            },
+            2_000,
+        );
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepCreated {
+                title: "Task C".to_string(),
+            },
+            2_100,
+        );
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepStatusChanged {
+                task_id: "3".to_string(),
+                title: None,
+                status: Some(StepStatus::InProgress),
+                deleted: false,
+            },
+            2_200,
+        );
+        let next_turn = state.all_active_live_agents();
+        assert_eq!(next_turn[0].steps.len(), 1);
+        assert_eq!(next_turn[0].steps[0].title, "Task C");
+        assert_eq!(next_turn[0].steps[0].status, StepStatus::InProgress);
     }
 }

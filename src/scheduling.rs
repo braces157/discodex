@@ -82,6 +82,7 @@ impl ForegroundState {
             started_at_ms: self.started_at_ms,
             agent: None,
             reasoning: None,
+            step_summary: None,
         })
     }
 }

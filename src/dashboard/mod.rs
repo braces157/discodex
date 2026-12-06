@@ -8,6 +8,7 @@ mod controls;
 mod donut;
 mod format;
 mod heatmap;
+mod hud;
 mod live;
 mod models;
 mod presence;
@@ -60,7 +61,10 @@ use crate::{
     usage_cache::{self, CacheStamp, CachedUsage, FRESH_CACHE_MAX_AGE_MS},
 };
 
-pub use window::{show, show_presence, show_workbench};
+pub use hud::run_hud;
+pub use window::{
+    close_hud_window, is_hud_open, show, show_hud, show_presence, show_workbench, signal_hud_peek,
+};
 
 pub fn run_standalone() -> Result<(), Box<dyn std::error::Error>> {
     let workbench = std::env::args().any(|arg| arg == "--workbench");
@@ -190,6 +194,7 @@ pub enum Action {
     DrillProject(String),
     ToggleModel((String, String, String)),
     ToggleSession((String, String)),
+    ToggleCompletedSteps((String, i64)),
     LoadMoreSessions,
     SelectTab(DashboardTab),
     SaveSnapshot,
@@ -239,6 +244,7 @@ pub struct Dashboard {
     pub session_sort: SessionSort,
     pub project_filter: Option<String>,
     pub expanded_sessions: BTreeSet<(String, String)>,
+    pub expanded_completed_steps: BTreeSet<(String, i64)>,
     pub session_visible_limit: usize,
     pub confirm_purge: bool,
     pub bundle: Option<UsageBundle>,
@@ -369,6 +375,7 @@ impl Dashboard {
             session_sort: SessionSort::Recent,
             project_filter: None,
             expanded_sessions: BTreeSet::new(),
+            expanded_completed_steps: BTreeSet::new(),
             session_visible_limit: 80,
             confirm_purge: false,
             bundle: None,
@@ -823,6 +830,11 @@ impl Dashboard {
             Action::ToggleSession(key) => {
                 if !self.expanded_sessions.remove(&key) {
                     self.expanded_sessions.insert(key);
+                }
+            }
+            Action::ToggleCompletedSteps(key) => {
+                if !self.expanded_completed_steps.remove(&key) {
+                    self.expanded_completed_steps.insert(key);
                 }
             }
             Action::LoadMoreSessions => {

@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -7,10 +7,18 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::PrivacySettings;
+use crate::{config::PrivacySettings, events::StepItem};
 
 pub const LIVE_AGENTS_FILE_NAME: &str = "live-agents.json";
 const MAX_RECENT_COMPLETED: usize = 20;
+
+pub fn phase_priority(phase: &str) -> u8 {
+    match phase {
+        "Needs input" => 2,
+        "Running tools" => 1,
+        _ => 0,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveAgentEntry {
@@ -27,6 +35,22 @@ pub struct LiveAgentEntry {
     pub started_at_ms: i64,
     pub last_activity_ms: i64,
     pub active_tools_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<StepItem>,
+}
+
+fn redact_steps(steps: &[StepItem], show_project_names: bool) -> Vec<StepItem> {
+    if show_project_names {
+        return steps.to_vec();
+    }
+    steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| StepItem {
+            title: format!("Step {}", index + 1),
+            status: step.status,
+        })
+        .collect()
 }
 
 impl LiveAgentEntry {
@@ -42,6 +66,7 @@ impl LiveAgentEntry {
             } else {
                 None
             },
+            steps: redact_steps(&self.steps, privacy.show_project_names),
             ..self.clone()
         }
     }
@@ -57,6 +82,8 @@ pub struct CompletedAgentEntry {
     pub started_at_ms: i64,
     pub completed_at_ms: i64,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<StepItem>,
 }
 
 impl CompletedAgentEntry {
@@ -67,6 +94,7 @@ impl CompletedAgentEntry {
             } else {
                 "Private workspace".to_owned()
             },
+            steps: redact_steps(&self.steps, privacy.show_project_names),
             ..self.clone()
         }
     }
@@ -88,11 +116,53 @@ pub struct LiveAgentSnapshot {
 pub struct LiveAgentTracker {
     recent_completed: Vec<CompletedAgentEntry>,
     last_published_active: Vec<LiveAgentEntry>,
+    last_waiting_ids: BTreeSet<String>,
+    newly_waiting: Vec<LiveAgentEntry>,
     has_published: bool,
     pending_publish: bool,
 }
 
 impl LiveAgentTracker {
+    /// Seeds `recent_completed` from an existing `live-agents.json` on disk so
+    /// tray restarts preserve recent completed runs without resurrecting stale actives.
+    pub fn from_existing(path: &Path) -> Self {
+        let mut recent_completed = load_live_snapshot(path)
+            .map(|snap| snap.recent_completed)
+            .unwrap_or_default();
+        recent_completed.truncate(MAX_RECENT_COMPLETED);
+        Self {
+            recent_completed,
+            ..Self::default()
+        }
+    }
+
+    /// Merges historical completed runs (e.g. cold-start T3 Code history) into
+    /// `recent_completed` under current privacy rules without emitting alerts.
+    pub fn seed_history(&mut self, entries: Vec<CompletedAgentEntry>, privacy: &PrivacySettings) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for entry in entries {
+            let redacted = entry.redacted(privacy);
+            let duplicate = self.recent_completed.iter().any(|existing| {
+                existing.provider_slug == redacted.provider_slug
+                    && existing.project == redacted.project
+                    && existing.completed_at_ms.abs_diff(redacted.completed_at_ms) < 5_000
+            });
+            if !duplicate {
+                self.recent_completed.push(redacted);
+                changed = true;
+            }
+        }
+        if changed {
+            self.recent_completed
+                .sort_by_key(|b| std::cmp::Reverse(b.completed_at_ms));
+            self.recent_completed.truncate(MAX_RECENT_COMPLETED);
+            self.pending_publish = true;
+        }
+    }
+
     /// Updates tracker state from the current active list and explicit completion transitions.
     ///
     /// Callers must call [`Self::mark_published`] after persisting the returned snapshot so
@@ -135,14 +205,23 @@ impl LiveAgentTracker {
 
         let mut next_active: Vec<LiveAgentEntry> = current_map.into_values().collect();
         next_active.sort_by(|a, b| {
-            let a_running = a.phase == "Running tools";
-            let b_running = b.phase == "Running tools";
-            b_running
-                .cmp(&a_running)
+            phase_priority(&b.phase)
+                .cmp(&phase_priority(&a.phase))
                 .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
                 .then_with(|| a.provider_slug.cmp(&b.provider_slug))
                 .then_with(|| a.id.cmp(&b.id))
         });
+
+        let mut next_waiting_ids = BTreeSet::new();
+        for entry in &next_active {
+            if entry.phase == "Needs input" {
+                next_waiting_ids.insert(entry.id.clone());
+                if self.has_published && !self.last_waiting_ids.contains(&entry.id) {
+                    self.newly_waiting.push(entry.clone());
+                }
+            }
+        }
+        self.last_waiting_ids = next_waiting_ids;
 
         let changed = !self.has_published
             || self.pending_publish
@@ -167,6 +246,10 @@ impl LiveAgentTracker {
         self.has_published = true;
         self.pending_publish = false;
         self.last_published_active = snapshot.active.clone();
+    }
+
+    pub fn take_newly_waiting(&mut self) -> Vec<LiveAgentEntry> {
+        std::mem::take(&mut self.newly_waiting)
     }
 
     pub fn cleared_snapshot(&self, now_ms: i64) -> LiveAgentSnapshot {
@@ -302,6 +385,7 @@ mod tests {
             started_at_ms: started,
             last_activity_ms: last,
             active_tools_count: 1,
+            steps: Vec::new(),
         }
     }
 
@@ -320,6 +404,7 @@ mod tests {
             started_at_ms: started,
             completed_at_ms: completed,
             duration_ms: completed.saturating_sub(started).max(0) as u64,
+            steps: Vec::new(),
         }
     }
 
@@ -419,7 +504,19 @@ mod tests {
 
     #[test]
     fn redaction_hides_project_and_file_names_when_disabled() {
-        let entry = sample("a-1", 1_000, 2_000);
+        use crate::events::StepStatus;
+
+        let mut entry = sample("a-1", 1_000, 2_000);
+        entry.steps = vec![
+            StepItem {
+                title: "Audit Witch Supply".to_owned(),
+                status: StepStatus::Done,
+            },
+            StepItem {
+                title: "Deploy online".to_owned(),
+                status: StepStatus::InProgress,
+            },
+        ];
         let redacted = entry.redacted(&PrivacySettings {
             share_reasoning: false,
             show_project_names: false,
@@ -427,5 +524,14 @@ mod tests {
         });
         assert_eq!(redacted.project, "Private workspace");
         assert_eq!(redacted.current_file, None);
+        assert_eq!(redacted.steps.len(), 2);
+        assert_eq!(redacted.steps[0].title, "Step 1");
+        assert_eq!(redacted.steps[0].status, StepStatus::Done);
+        assert_eq!(redacted.steps[1].title, "Step 2");
+        assert_eq!(redacted.steps[1].status, StepStatus::InProgress);
+
+        // Default privacy preserves full local step titles.
+        let open = entry.redacted(&PrivacySettings::default());
+        assert_eq!(open.steps[0].title, "Audit Witch Supply");
     }
 }
