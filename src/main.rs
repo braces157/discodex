@@ -562,13 +562,12 @@ fn worker_loop(
         }
         let newly_waiting = live_tracker.take_newly_waiting();
         let completed_peek = live_tracker.take_completed_for_peek();
-        let should_auto_peek = completed_peek || !newly_waiting.is_empty();
-        let hud_plays_sound = should_auto_peek
-            && config.hud.enabled
-            && config.hud.auto_peek
-            && config.hud.sound
-            && !dashboard::is_hud_suppressed();
-        if config.notifications.notify_on_complete {
+        let hud_handles_alerts = config.hud.enabled && config.hud.auto_peek;
+        let should_auto_peek = (config.notifications.notify_on_complete && completed_peek)
+            || !newly_waiting.is_empty();
+        // When the top-edge Dynamic Island HUD auto-peek is active, notify exclusively
+        // from the top island instead of also showing Windows bottom-right tray balloons.
+        if config.notifications.notify_on_complete && !hud_handles_alerts {
             for done in newly_completed {
                 let dur = live_agents::format_duration_short(done.duration_ms);
                 let step_suffix = events::StepSummary::from_steps(&done.steps)
@@ -581,7 +580,7 @@ fn worker_loop(
                     }
                     _ => format!("{} · {dur}{step_suffix}", done.project),
                 };
-                tray::post_notification(title, body, hud_plays_sound);
+                tray::post_notification(title, body);
             }
         }
         if should_auto_peek {
