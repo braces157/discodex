@@ -251,7 +251,6 @@ impl<'a> PollContext<'a> {
         now_ms: i64,
         cursor_seq: &mut i64,
         active_pr_watches: &HashMap<String, ActivePrWatch>,
-        active_run_threads: Option<&HashSet<String>>,
     ) {
         for row in rows {
             *cursor_seq = (*cursor_seq).max(row.sequence);
@@ -317,14 +316,11 @@ impl<'a> PollContext<'a> {
 
             let mut translated =
                 translate_event(&row.event_type, payload, occurred_ms, now_ms, self.seen);
-            let thread_has_active_run = active_run_threads.map_or_else(
-                || self.seen.contains(&format!("run_active:{thread_id}")),
-                |runs| runs.contains(&thread_id),
-            );
-            // When a turn ends and hands off to an active PR watch, keep the session
-            // alive and let `poll_pr_watches` transition it into `Phase::Waiting`
-            // without firing a false completion toast.
-            if active_pr_watches.contains_key(&thread_id) && !thread_has_active_run {
+            // While a thread has an active PR watch, never emit `Completed` or
+            // `TerminalCandidate` for intermediate turns — whether the thread is
+            // going back to sleep (`Phase::Waiting`) or immediately starting a
+            // queued wake run in the same poll batch.
+            if active_pr_watches.contains_key(&thread_id) {
                 translated.retain(|event| {
                     !matches!(
                         event,
@@ -393,14 +389,7 @@ fn poll_at(db: &Path, seen: &mut HashSet<String>, now_ms: i64) -> Vec<StoreEvent
             };
             rows.reverse();
             let mut max_seq = -1_i64;
-            ctx.process_rows(
-                rows,
-                initial_poll,
-                now_ms,
-                &mut max_seq,
-                &active_pr_watches,
-                active_run_threads.as_ref(),
-            );
+            ctx.process_rows(rows, initial_poll, now_ms, &mut max_seq, &active_pr_watches);
             store_cursor(ctx.seen, table, max_seq);
         }
         Some((mut table, mut cursor_seq)) => {
@@ -427,14 +416,7 @@ fn poll_at(db: &Path, seen: &mut HashSet<String>, now_ms: i64) -> Vec<StoreEvent
                     break;
                 }
                 let batch_len = rows.len() as i64;
-                ctx.process_rows(
-                    rows,
-                    false,
-                    now_ms,
-                    &mut cursor_seq,
-                    &active_pr_watches,
-                    active_run_threads.as_ref(),
-                );
+                ctx.process_rows(rows, false, now_ms, &mut cursor_seq, &active_pr_watches);
                 store_cursor(ctx.seen, table, cursor_seq);
                 if batch_len < ROW_LIMIT {
                     break;
@@ -2511,6 +2493,79 @@ mod tests {
             !later
                 .iter()
                 .any(|e| matches!(&e.event, ParsedEvent::Waiting { .. }))
+        );
+    }
+
+    #[test]
+    fn queued_wake_run_on_watched_pr_never_emits_intermediate_completed() {
+        let tmp = TempDb::new("pr-watch-queued-wake");
+        let conn = tmp.conn();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                status TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES (?1, ?2)",
+            rusqlite::params!["proj-1", r"C:\Users\Alice\Documents\Discodex"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                "thread-1",
+                "proj-1",
+                r#"{"id":"thread-1","pullRequests":[{"number":17,"snapshot":{"state":"open","syncedAt":"2026-12-06T15:59:00.000Z"},"watch":{"startedAt":"2026-12-06T15:39:00.000Z"}}]}"#
+            ],
+        )
+        .unwrap();
+        // Run 15 finished and queued run 16 already started before the 2s poll ran.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, status) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["run-16", "thread-1", "running"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "evt-15-done",
+                "thread",
+                "thread-1",
+                "run.updated",
+                "2026-12-06T15:59:18.611Z",
+                r#"{"id":"run-15","threadId":"thread-1","status":"completed"}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "evt-16-start",
+                "thread",
+                "thread-1",
+                "run.updated",
+                "2026-12-06T15:59:19.457Z",
+                r#"{"id":"run-16","threadId":"thread-1","status":"running","startedAt":"2026-12-06T15:59:19.457Z"}"#
+            ],
+        )
+        .unwrap();
+
+        let now = parse_timestamp_str("2026-12-06T15:59:20.000Z").unwrap();
+        let mut seen = HashSet::new();
+        let polled = poll_at(&tmp.path, &mut seen, now);
+        assert!(
+            !polled
+                .iter()
+                .any(|e| matches!(e.event, ParsedEvent::Completed)),
+            "intermediate wake run completion on a watched PR must not fire Completed"
+        );
+        assert!(
+            polled
+                .iter()
+                .any(|e| matches!(e.event, ParsedEvent::TaskStarted { .. }))
         );
     }
 }
