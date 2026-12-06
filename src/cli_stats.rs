@@ -89,7 +89,11 @@ pub fn run_stats_cli(opts: StatsCliOptions) -> Result<String, Box<dyn std::error
                 == crate::usage::current_hour_start_ms(now_ms)
             && now_ms.saturating_sub(c.bundle.refreshed_at_ms())
                 <= usage_cache::FRESH_CACHE_MAX_AGE_MS
-            && !crate::usage::any_source_modified_since(&sources, c.bundle.refreshed_at_ms())
+            && crate::usage::sources_match_store(
+                &sources,
+                &rates_path,
+                c.bundle.all.archive.archive_revision,
+            )
     });
     let bundle = match cached {
         Some(cached) => cached.bundle,
@@ -343,6 +347,46 @@ mod tests {
         let corrupt = dir.join("corrupt.json");
         std::fs::write(&corrupt, "{not valid json").unwrap();
         assert!(live_agents::try_load_live_snapshot_checked(&corrupt).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sources_match_store_detects_same_mtime_size_append() {
+        let dir =
+            std::env::temp_dir().join(format!("discodex-cli-fp-match-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sessions = dir.join("codex");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let rates_path = dir.join("usage-rates.toml");
+        let log = sessions.join("rollout-1.jsonl");
+        let line1 = r#"{"timestamp":"2026-12-06T08:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":50}}}}"#;
+        std::fs::write(&log, format!("{line1}\n")).unwrap();
+        let fixed_mtime = std::fs::metadata(&log).unwrap().modified().unwrap();
+
+        let sources = vec![crate::provider::SessionSource {
+            provider: crate::provider::Provider::Codex,
+            root: sessions.clone(),
+            store: crate::provider::SessionStore::LogFiles,
+        }];
+        let mut scanner = UsageScanner::new(sources.clone(), rates_path.clone());
+        let bundle = scanner.scan_all_periods();
+        assert!(crate::usage::sources_match_store(
+            &sources,
+            &rates_path,
+            bundle.all.archive.archive_revision
+        ));
+
+        // Append more usage while restoring the exact same mtime (simulating rounded filesystem timestamps).
+        std::fs::write(&log, format!("{line1}\n{line1}\n")).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
+        file.set_modified(fixed_mtime).unwrap();
+        drop(file);
+
+        assert!(!crate::usage::sources_match_store(
+            &sources,
+            &rates_path,
+            bundle.all.archive.archive_revision
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

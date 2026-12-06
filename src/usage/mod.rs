@@ -40,10 +40,34 @@ pub use self::{
     },
 };
 
-/// Returns true if any supported usage source file (or SQLite WAL / auxiliary metadata file)
-/// has a modification time strictly newer than `since_ms` (Unix epoch milliseconds).
-pub fn any_source_modified_since(sources: &[SessionSource], since_ms: i64) -> bool {
+/// Returns true only when every discovered usage source's full fingerprint
+/// (file size, mtime, sidecar/WAL size & mtime), total source set, and archive revision
+/// exactly match the persisted `discodex.db` index for this scope.
+///
+/// Returns `false` if the store cannot be read, recovered from corruption, any source lacks a
+/// reliable modification time, or any file was added, removed, or appended (even when the
+/// filesystem rounds modification times to the same second).
+pub fn sources_match_store(
+    sources: &[SessionSource],
+    rates_path: &Path,
+    expected_archive_revision: u64,
+) -> bool {
     let expanded = expand_sources(sources.to_vec());
+    let scope_key = usage_scope_key(&expanded, rates_path);
+    let db_path = db_path_from_rates(rates_path);
+    if !db_path.exists() {
+        return false;
+    }
+    let Ok(mut store) = UsageStore::open(&db_path) else {
+        return false;
+    };
+    if store.take_recovered_corrupt() || store.archive_revision() != expected_archive_revision {
+        return false;
+    }
+    let Ok(stored) = store.load_scope_fingerprints(&scope_key) else {
+        return false;
+    };
+
     let mut files = BTreeMap::new();
     let mut entries = 0usize;
     let mut warnings = BTreeSet::new();
@@ -53,13 +77,25 @@ pub fn any_source_modified_since(sources: &[SessionSource], since_ms: i64) -> bo
         };
         collect_source(source, provider, &mut files, &mut entries, &mut warnings);
     }
-    let since_secs = (since_ms / 1_000).max(0) as u64;
-    let since_nanos = ((since_ms % 1_000).max(0) as u32) * 1_000_000;
-    let cutoff = UNIX_EPOCH + std::time::Duration::new(since_secs, since_nanos);
-    files.values().any(|d| {
-        d.fingerprint.modified.is_some_and(|m| m > cutoff)
-            || d.fingerprint.extra_modified.is_some_and(|m| m > cutoff)
-    })
+
+    let mut current = BTreeMap::new();
+    let mut used_bytes = 0u64;
+    for (key, discovered) in files.into_iter().take(MAX_FILES) {
+        let fp = discovered.fingerprint;
+        if fp.bytes > MAX_FILE_BYTES {
+            continue;
+        }
+        used_bytes = used_bytes.saturating_add(fp.bytes);
+        if used_bytes > MAX_SCAN_BYTES {
+            break;
+        }
+        if fp.modified.is_none() {
+            return false;
+        }
+        current.insert(opaque_source_key(&key.0, &key.1), fp);
+    }
+
+    current == stored
 }
 
 #[cfg(test)]
