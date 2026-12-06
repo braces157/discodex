@@ -341,7 +341,7 @@ impl Dashboard {
             .map(|p| live_agents::live_snapshot_path(&p));
         let (live_snapshot, live_stamp) = match live_path.as_deref() {
             Some(path) => (
-                live_agents::load_live_snapshot(path),
+                live_agents::load_live_snapshot_checked(path),
                 usage_cache::cache_file_stamp(path),
             ),
             None => (None, None),
@@ -572,7 +572,7 @@ impl Dashboard {
             let stamp = usage_cache::cache_file_stamp(live_path);
             if stamp != self.live_stamp {
                 self.live_stamp = stamp;
-                self.live_snapshot = live_agents::load_live_snapshot(live_path);
+                self.live_snapshot = live_agents::load_live_snapshot_checked(live_path);
                 changed = true;
             }
         }

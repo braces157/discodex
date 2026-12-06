@@ -161,6 +161,14 @@ impl LiveAgentTracker {
 
         (snapshot, notify)
     }
+
+    pub fn cleared_snapshot(&self, now_ms: i64) -> LiveAgentSnapshot {
+        LiveAgentSnapshot {
+            updated_at_ms: now_ms,
+            active: Vec::new(),
+            recent_completed: self.recent_completed.clone(),
+        }
+    }
 }
 
 pub fn live_snapshot_path(config_path: &Path) -> PathBuf {
@@ -207,6 +215,16 @@ pub fn save_live_snapshot(path: &Path, snapshot: &LiveAgentSnapshot) -> io::Resu
 pub fn load_live_snapshot(path: &Path) -> Option<LiveAgentSnapshot> {
     let bytes = fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// Loads `live-agents.json` and strips `active` entries when the tray worker is not running,
+/// preventing stale active rows after an abrupt termination.
+pub fn load_live_snapshot_checked(path: &Path) -> Option<LiveAgentSnapshot> {
+    let mut snapshot = load_live_snapshot(path)?;
+    if !crate::instance::is_running() {
+        snapshot.active.clear();
+    }
+    Some(snapshot)
 }
 
 pub fn format_duration_short(ms: u64) -> String {

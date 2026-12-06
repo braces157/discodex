@@ -200,8 +200,12 @@ impl Ingestion {
             entry.0 = modified;
             let count = events.len();
             let key = provider::session_key(source.provider, path);
+            let now = now_ms();
+            let observed = system_time_ms(modified)
+                .map(|ts| ts.min(now))
+                .unwrap_or(now);
             for event in events {
-                activity.apply(&key, source.provider, event, now_ms());
+                activity.apply(&key, source.provider, event, observed);
             }
             Ok(count)
         })();
@@ -712,6 +716,47 @@ mod tests {
         let presence = activity.selected_presence().unwrap();
         assert_eq!(presence.project, "ProjectB");
         assert!(activity.has_direct_project(&transcript_b));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_document_uses_file_mtime_and_is_discarded_as_inactive() {
+        let root = std::env::temp_dir().join(format!(
+            "discodex-ingestion-stale-doc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let chats = root.join("proj").join("chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        std::fs::write(root.join("proj").join(".project_root"), r"C:\work\OldRepo").unwrap();
+
+        let chat = chats.join("session-old.jsonl");
+        let old_ts = now_ms() - 86_400_000; // 24h ago
+        let line = serde_json::json!({
+            "id": "msg-1",
+            "type": "user",
+            "timestamp": old_ts,
+            "content": "old prompt"
+        })
+        .to_string();
+        std::fs::write(&chat, format!("{line}\n")).unwrap();
+        let old_mtime = SystemTime::now() - Duration::from_secs(86_400);
+        let file = std::fs::OpenOptions::new().write(true).open(&chat).unwrap();
+        file.set_modified(old_mtime).unwrap();
+        drop(file);
+
+        let mut ingestion = Ingestion::new(vec![SessionSource {
+            provider: Provider::GeminiCli,
+            root: root.clone(),
+            store: SessionStore::JsonLineSnapshot,
+        }]);
+        let mut activity = ActivityState::default();
+        ingestion.bootstrap(&mut activity);
+        activity.discard_stale_active(now_ms(), 180_000);
+
+        assert!(activity.all_active_live_agents().is_empty());
+        assert!(activity.selected_presence().is_none());
 
         std::fs::remove_dir_all(root).unwrap();
     }

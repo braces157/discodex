@@ -63,7 +63,7 @@ fn period_label(period: UsagePeriod) -> &'static str {
 pub fn run_stats_cli(opts: StatsCliOptions) -> Result<String, Box<dyn std::error::Error>> {
     if opts.target == StatsTarget::Live {
         let path = live_agents::resolve_default_live_path()?;
-        let snapshot = live_agents::load_live_snapshot(&path).unwrap_or_default();
+        let snapshot = live_agents::load_live_snapshot_checked(&path).unwrap_or_default();
         if opts.json {
             return Ok(serde_json::to_string_pretty(&snapshot)?);
         }

@@ -704,6 +704,7 @@ fn worker_loop(
         }
     }
 
+    let _ = live_agents::save_live_snapshot(&live_path, &live_tracker.cleared_snapshot(now_ms()));
     publisher.clear_all(&config.privacy);
 }
 
