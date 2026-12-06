@@ -210,39 +210,6 @@ impl UsageStore {
             .unwrap_or(0)
     }
 
-    /// Loads all stored `(source_key -> Fingerprint)` entries for `scope_key` without reading blobs.
-    pub(crate) fn load_scope_fingerprints(
-        &self,
-        scope_key: &str,
-    ) -> io::Result<std::collections::BTreeMap<String, Fingerprint>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT source_key, bytes, modified_ns, extra_bytes, extra_mod_ns
-                 FROM source_files WHERE scope_key = ?1",
-            )
-            .map_err(sqlite_io_err)?;
-        let mut rows = stmt.query(params![scope_key]).map_err(sqlite_io_err)?;
-        let mut out = std::collections::BTreeMap::new();
-        while let Some(row) = rows.next().map_err(sqlite_io_err)? {
-            let key: String = row.get(0).map_err(sqlite_io_err)?;
-            let bytes: i64 = row.get(1).map_err(sqlite_io_err)?;
-            let modified_ns: Option<i64> = row.get(2).map_err(sqlite_io_err)?;
-            let extra_bytes: i64 = row.get(3).map_err(sqlite_io_err)?;
-            let extra_mod_ns: Option<i64> = row.get(4).map_err(sqlite_io_err)?;
-            out.insert(
-                key,
-                Fingerprint {
-                    bytes: bytes.max(0) as u64,
-                    modified: modified_ns.and_then(ns_to_system_time),
-                    extra_bytes: extra_bytes.max(0) as u64,
-                    extra_modified: extra_mod_ns.and_then(ns_to_system_time),
-                },
-            );
-        }
-        Ok(out)
-    }
-
     /// Loads one cached `ParsedFile` from SQLite if its stored fingerprint matches `expected`.
     /// Called lazily in candidate order so scan byte/record limits and cancellation stop early.
     pub(crate) fn load_matching_source(

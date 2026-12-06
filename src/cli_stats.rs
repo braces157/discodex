@@ -83,18 +83,8 @@ pub fn run_stats_cli(opts: StatsCliOptions) -> Result<String, Box<dyn std::error
     let scope_key = usage_scope_key(&sources, &rates_path);
     let now_ms = crate::now_ms();
     let rates_fp = usage_cache::rates_fingerprint(&rates_path);
-    let cached = usage_cache::load_cache(&cache_path, &scope_key).filter(|c| {
-        c.rates_fingerprint == rates_fp
-            && crate::usage::current_hour_start_ms(c.bundle.refreshed_at_ms())
-                == crate::usage::current_hour_start_ms(now_ms)
-            && now_ms.saturating_sub(c.bundle.refreshed_at_ms())
-                <= usage_cache::FRESH_CACHE_MAX_AGE_MS
-            && crate::usage::sources_match_store(
-                &sources,
-                &rates_path,
-                c.bundle.all.archive.archive_revision,
-            )
-    });
+    let cached = usage_cache::load_cache(&cache_path, &scope_key)
+        .filter(|c| is_cache_fresh_for_cli(c, &sources, &rates_path, &rates_fp, now_ms));
     let bundle = match cached {
         Some(cached) => cached.bundle,
         None => {
@@ -107,6 +97,36 @@ pub fn run_stats_cli(opts: StatsCliOptions) -> Result<String, Box<dyn std::error
     };
     let snap = bundle.for_period(opts.period);
     format_snapshot_output(snap, opts)
+}
+
+fn is_cache_fresh_for_cli(
+    cached: &usage_cache::CachedUsage,
+    sources: &[crate::provider::SessionSource],
+    rates_path: &std::path::Path,
+    rates_fp: &usage_cache::RatesFingerprint,
+    now_ms: i64,
+) -> bool {
+    if &cached.rates_fingerprint != rates_fp {
+        return false;
+    }
+    if crate::usage::current_hour_start_ms(cached.bundle.refreshed_at_ms())
+        != crate::usage::current_hour_start_ms(now_ms)
+    {
+        return false;
+    }
+    if now_ms.saturating_sub(cached.bundle.refreshed_at_ms()) > usage_cache::FRESH_CACHE_MAX_AGE_MS
+    {
+        return false;
+    }
+    if crate::usage::store_archive_revision(rates_path)
+        != Some(cached.bundle.all.archive.archive_revision)
+    {
+        return false;
+    }
+    let Some(live_fp) = crate::usage::compute_sources_fingerprint(sources) else {
+        return false;
+    };
+    cached.bundle.sources_fingerprint.as_deref() == Some(live_fp.as_str())
 }
 
 fn format_snapshot_output(
@@ -351,13 +371,14 @@ mod tests {
     }
 
     #[test]
-    fn sources_match_store_detects_same_mtime_size_append() {
+    fn cli_cache_freshness_rejects_same_mtime_append_and_unpub_store_update() {
         let dir =
             std::env::temp_dir().join(format!("discodex-cli-fp-match-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let sessions = dir.join("codex");
         std::fs::create_dir_all(&sessions).unwrap();
         let rates_path = dir.join("usage-rates.toml");
+        let cache_path = dir.join("usage-cache.json");
         let log = sessions.join("rollout-1.jsonl");
         let line1 = r#"{"timestamp":"2026-12-06T08:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":50}}}}"#;
         std::fs::write(&log, format!("{line1}\n")).unwrap();
@@ -368,24 +389,41 @@ mod tests {
             root: sessions.clone(),
             store: crate::provider::SessionStore::LogFiles,
         }];
+        let scope_key = usage_scope_key(&sources, &rates_path);
+        let rates_fp = usage_cache::rates_fingerprint(&rates_path);
+
         let mut scanner = UsageScanner::new(sources.clone(), rates_path.clone());
-        let bundle = scanner.scan_all_periods();
-        assert!(crate::usage::sources_match_store(
+        let old_bundle = scanner.scan_all_periods();
+        let now_ms = old_bundle.refreshed_at_ms();
+        usage_cache::publish_cache(&cache_path, &scope_key, rates_fp.clone(), old_bundle, 0)
+            .unwrap();
+        let old_cached = usage_cache::load_cache(&cache_path, &scope_key).unwrap();
+        assert!(is_cache_fresh_for_cli(
+            &old_cached,
             &sources,
             &rates_path,
-            bundle.all.archive.archive_revision
+            &rates_fp,
+            now_ms
         ));
 
-        // Append more usage while restoring the exact same mtime (simulating rounded filesystem timestamps).
+        // Append more usage while restoring the exact same mtime AND run a new scan that updates
+        // `discodex.db` WITHOUT publishing `usage-cache.json` yet.
         std::fs::write(&log, format!("{line1}\n{line1}\n")).unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
         file.set_modified(fixed_mtime).unwrap();
         drop(file);
 
-        assert!(!crate::usage::sources_match_store(
+        let mut scanner2 = UsageScanner::new(sources.clone(), rates_path.clone());
+        let _updated_in_db_only = scanner2.scan_all_periods();
+
+        // Even though `discodex.db` now matches disk, `old_cached` is bound to the old source
+        // fingerprint and MUST be rejected so CLI rescans cleanly.
+        assert!(!is_cache_fresh_for_cli(
+            &old_cached,
             &sources,
             &rates_path,
-            bundle.all.archive.archive_revision
+            &rates_fp,
+            now_ms
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
