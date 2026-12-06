@@ -69,6 +69,149 @@ pub fn databases(root: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// Reads the most recent completed T3 Code runs (metadata-only: project basename,
+/// validated model label, start/completion timestamps, duration, and structured steps)
+/// directly from `statev2.sqlite` so Live history includes recent T3 Code runs on cold start.
+pub fn recent_completed_runs(
+    root: &Path,
+    limit: usize,
+) -> Vec<crate::live_agents::CompletedAgentEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for db in databases(root) {
+        let Ok(connection) = open_database(&db) else {
+            continue;
+        };
+        collect_recent_completed_from_db(&connection, limit, &mut out);
+    }
+    out.sort_by_key(|b| std::cmp::Reverse(b.completed_at_ms));
+    out.truncate(limit);
+    out
+}
+
+fn collect_recent_completed_from_db(
+    connection: &Connection,
+    limit: usize,
+    out: &mut Vec<crate::live_agents::CompletedAgentEntry>,
+) {
+    let mut thread_cache: HashMap<String, ThreadContext> = HashMap::new();
+    let mut project_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut seen_runs: HashSet<String> = HashSet::new();
+
+    for &table in EVENT_TABLES {
+        let query = format!(
+            "SELECT stream_id, occurred_at, payload_json FROM {table} \
+             WHERE event_type = 'run.updated' \
+             ORDER BY sequence DESC LIMIT ?"
+        );
+        let Ok(mut stmt) = connection.prepare(&query) else {
+            continue;
+        };
+        let Ok(mut rows) = stmt.query(rusqlite::params![(limit * 12).max(60) as i64]) else {
+            continue;
+        };
+
+        let mut raw_rows: Vec<(Option<String>, Option<String>, Option<Value>)> = Vec::new();
+        while let Ok(Some(row)) = rows.next() {
+            raw_rows.push((
+                column_text_opt(row, "stream_id"),
+                column_text_opt(row, "occurred_at"),
+                column_text_opt(row, "payload_json").and_then(|s| serde_json::from_str(&s).ok()),
+            ));
+        }
+
+        let mut added_any = false;
+        for (stream_id, occurred_at, payload) in raw_rows {
+            if out.len() >= limit {
+                break;
+            }
+            let Some(payload) = payload else {
+                continue;
+            };
+            let status = payload
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if status != "completed" {
+                continue;
+            }
+            let Some(run_id) = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !seen_runs.insert(run_id.to_string()) {
+                continue;
+            }
+            let Some(thread_id) = payload
+                .get("threadId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| stream_id.filter(|s| !s.is_empty()))
+            else {
+                continue;
+            };
+            let Some(completed_at_ms) = payload
+                .get("completedAt")
+                .and_then(timestamp_ms)
+                .or_else(|| occurred_at.as_deref().and_then(parse_timestamp_str))
+            else {
+                continue;
+            };
+            let started_at_ms = payload
+                .get("startedAt")
+                .and_then(timestamp_ms)
+                .or_else(|| payload.get("requestedAt").and_then(timestamp_ms))
+                .unwrap_or(completed_at_ms);
+            let duration_ms = completed_at_ms.saturating_sub(started_at_ms).max(0) as u64;
+
+            let ctx = resolve_thread_context(
+                connection,
+                &thread_id,
+                &mut thread_cache,
+                &mut project_cache,
+            );
+            let cwd = payload
+                .get("worktreePath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or(ctx.cwd);
+            let project = cwd
+                .as_deref()
+                .and_then(project_name)
+                .unwrap_or_else(|| "T3 Code".to_string());
+            let agent = payload
+                .get("modelSelection")
+                .and_then(extract_model_label)
+                .or(ctx.model);
+            let steps = lookup_projected_plan(connection, &thread_id, run_id).unwrap_or_default();
+
+            out.push(crate::live_agents::CompletedAgentEntry {
+                id: crate::live_agents::opaque_live_id("t3-code", &format!("{thread_id}:{run_id}")),
+                provider_slug: "t3-code".to_string(),
+                provider_name: "T3 Code".to_string(),
+                project,
+                agent,
+                started_at_ms,
+                completed_at_ms,
+                duration_ms,
+                steps,
+            });
+            added_any = true;
+        }
+        if added_any {
+            break;
+        }
+    }
+}
+
 /// Poll the T3 Code database for orchestration events written since the last poll.
 pub fn poll(db: &Path, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
     poll_at(db, seen, crate::now_ms())
@@ -1517,5 +1660,47 @@ mod tests {
                 .iter()
                 .any(|e| matches!(&e.event, ParsedEvent::Thinking { reasoning: None }))
         );
+    }
+
+    #[test]
+    fn recent_completed_runs_extracts_metadata_without_leaking_private_text() {
+        let tmp = TempDb::new("recent-completed");
+        let conn = tmp.conn();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES (?1, ?2)",
+            rusqlite::params!["proj-1", r"C:\Users\Alice\Documents\Discodex"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                "thread-1",
+                "proj-1",
+                r#"{"id":"thread-1","title":"PRIVATE_THREAD_TITLE","modelSelection":{"model":"gemini-4-neon","options":[{"id":"effort","value":"high"}]}}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "evt-done-1",
+                "thread",
+                "thread-1",
+                "run.updated",
+                "2026-11-25T10:02:00.000Z",
+                r#"{"id":"run-1","threadId":"thread-1","status":"completed","startedAt":"2026-11-25T10:00:00.000Z","completedAt":"2026-11-25T10:02:00.000Z","summary":"PRIVATE_SUMMARY"}"#
+            ],
+        )
+        .unwrap();
+
+        let completed = recent_completed_runs(&tmp.dir, 5);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].provider_slug, "t3-code");
+        assert_eq!(completed[0].project, "Discodex");
+        assert_eq!(completed[0].agent.as_deref(), Some("gemini-4-neon (high)"));
+        assert_eq!(completed[0].duration_ms, 120_000);
+        let debug = format!("{completed:?}");
+        assert!(!debug.contains("PRIVATE_THREAD_TITLE"));
+        assert!(!debug.contains("PRIVATE_SUMMARY"));
     }
 }

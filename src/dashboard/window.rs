@@ -7,27 +7,36 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, POINT, RECT},
+        Foundation::{
+            CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT,
+            WAIT_OBJECT_0, WPARAM,
+        },
         Graphics::{
             Dwm::{
-                DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
-                DwmSetWindowAttribute,
+                DWM_WINDOW_CORNER_PREFERENCE, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR,
+                DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+                DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
             },
             Gdi::{
                 GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
                 MonitorFromRect,
             },
         },
-        System::Threading::CreateMutexW,
+        System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject},
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
+            Shell::{
+                QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+                SHQueryUserNotificationState,
+            },
             WindowsAndMessaging::{
-                FindWindowW, GWL_EXSTYLE, GetCursorPos, GetWindowLongW, GetWindowRect,
-                HWND_TOPMOST, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
+                FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetWindowLongW, GetWindowRect,
+                HWND_TOPMOST, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+                SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, WM_CLOSE,
                 WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
             },
         },
     },
@@ -138,25 +147,78 @@ impl HudMonitor {
     }
 }
 
-/// Applies non-activating, topmost, tool-window styles and borderless transparent DWM attributes
-/// to the `Discodex HUD` window so hovering or auto-peeking never steals focus or taskbar slots.
+pub fn close_hud_window() {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(None, w!("Discodex HUD")) {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub struct HudPeekEvent(HANDLE);
+
+impl HudPeekEvent {
+    pub fn open_or_create() -> Option<Self> {
+        unsafe { CreateEventW(None, false, false, w!("Local\\Discodex.Hud.Peek")).ok() }.map(Self)
+    }
+
+    pub fn poll_signaled(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for HudPeekEvent {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+pub fn signal_hud_peek() {
+    unsafe {
+        if let Ok(handle) = CreateEventW(None, false, false, w!("Local\\Discodex.Hud.Peek")) {
+            let _ = SetEvent(handle);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+/// Applies non-activating, topmost, tool-window styles and borderless pure-alpha DWM attributes
+/// to the `Discodex HUD` window so it composites with zero rectangular DWM shadow or backdrop.
 pub fn configure_hud_window(
     monitor: &HudMonitor,
     logical_w: f32,
     logical_h: f32,
     top_offset_y: f32,
+    click_through: bool,
 ) {
     unsafe {
         let Ok(hwnd) = FindWindowW(None, w!("Discodex HUD")) else {
             return;
         };
+        // Strip WS_OVERLAPPED frame/caption bits so Windows 11 renders zero non-client box.
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as i32);
+
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        let desired = (ex_style | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0)
+        let mut desired = (ex_style | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0)
             & !WS_EX_APPWINDOW.0;
+        if click_through {
+            desired |= WS_EX_TRANSPARENT.0;
+        } else {
+            desired &= !WS_EX_TRANSPARENT.0;
+        }
         let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, desired as i32);
 
+        let nc_disabled: i32 = DWMNCRP_DISABLED.0;
         let no_round: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
         let no_border: u32 = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            (&nc_disabled as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -183,17 +245,27 @@ pub fn configure_hud_window(
     }
 }
 
-/// Repositions and resizes the HUD window without activating or stealing keyboard focus.
+/// Repositions, resizes, and updates click-through state of the HUD without stealing focus.
 pub fn position_hud_window(
     monitor: &HudMonitor,
     logical_w: f32,
     logical_h: f32,
     top_offset_y: f32,
+    click_through: bool,
 ) {
     unsafe {
         let Ok(hwnd) = FindWindowW(None, w!("Discodex HUD")) else {
             return;
         };
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let desired = if click_through {
+            ex_style | WS_EX_TRANSPARENT.0
+        } else {
+            ex_style & !WS_EX_TRANSPARENT.0
+        };
+        if desired != ex_style {
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, desired as i32);
+        }
         let (x, y, w, h) = monitor.top_center_rect(logical_w, logical_h, top_offset_y);
         let _ = SetWindowPos(
             hwnd,
@@ -204,6 +276,65 @@ pub fn position_hud_window(
             h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+    }
+}
+
+pub fn set_hud_visible(visible: bool) {
+    unsafe {
+        let Ok(hwnd) = FindWindowW(None, w!("Discodex HUD")) else {
+            return;
+        };
+        let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    }
+}
+
+/// Returns true when a fullscreen app/game/presentation is active or a mouse button is held
+/// (e.g., Windows Snap window dragging) so the HUD stays out of the way.
+pub fn is_hud_suppressed() -> bool {
+    unsafe {
+        if GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 {
+            return true;
+        }
+        if let Ok(state) = SHQueryUserNotificationState()
+            && matches!(
+                state,
+                QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the monitor under the cursor and whether the cursor currently rests inside that
+/// monitor's top-center bezel hot-zone (`center ± 140px`, `y <= top + 6px`).
+pub fn cursor_bezel_state() -> (HudMonitor, bool) {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return (HudMonitor::for_cursor(), false);
+        }
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return (HudMonitor::for_cursor(), false);
+        }
+        let (mut dx, mut dy) = (96, 96);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let scale = dx.max(96) as f32 / 96.0;
+        let rc = info.rcMonitor;
+        let hm = HudMonitor {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            scale,
+        };
+        let in_zone = crate::hud_sensor::is_in_hot_zone(pt.x, pt.y, rc.left, rc.top, rc.right);
+        (hm, in_zone)
     }
 }
 

@@ -51,7 +51,7 @@ pub(crate) fn parse_source(
     match provider {
         "codex" => parse_codex_file(path),
         "claude-code" => parse_claude_file(path),
-        "antigravity" => parse_antigravity_file(path, root),
+        "antigravity" | "t3-code" => parse_antigravity_file(path, root, provider),
         "deepseek-harness" => parse_deepseek_file(path),
         "gemini-cli" => parse_gemini_file(path),
         "qwen-code" => parse_qwen_file(path),

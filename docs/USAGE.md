@@ -13,7 +13,7 @@ The popup closes with Escape, its close button, or a click outside it. Pin (`p`)
 
 ## Live Agents, Budgets &amp; Headless CLI
 
-- **Top-Edge Dynamic Island HUD (`--hud` / `--hud --peek`):** When enabled (`hud.enabled = true`, toggleable from the tray menu **Top-Edge HUD**), dwelling on the top-center monitor bezel (`hud.hover_delay_ms`, default `480ms`) glides down a non-activating pure-black island showing active agents (`Needs input`, `Running`, `Planning`, `Done`) and collapsible step checklists when reported by the harness. Automatically suppressed during fullscreen apps and mouse drags, with optional `auto_peek` on completion or approval waits.
+- **Top-Edge Dynamic Island HUD (`--hud` / `--hud --peek`):** When enabled (`hud.enabled = true`, toggleable from the tray menu **Top-Edge HUD**), dwelling on the top-center monitor bezel (`hud.hover_delay_ms`, default `240ms`) glides down a non-activating pure-black island showing active agents (`Needs input`, `Running`, `Planning`, `Done`) and collapsible step checklists when reported by the harness. Automatically suppressed during fullscreen apps and mouse drags, with optional `auto_peek` on completion or approval waits.
 - **Live Agents (`--live`):** Shows active rich-session agents observed by the running tray worker (`%APPDATA%\Discodex\live-agents.json`, metadata-only with opaque IDs) alongside step progress and a ring buffer of recently completed runs. When `notifications.notify_on_complete = true` in `config.toml`, Discodex posts a native Windows tray balloon notification whenever a run lasting at least `notifications.min_duration_secs` finishes.
 - **Budgets &amp; Plan ROI (`--budgets`):** Set local Daily, Weekly, and Monthly soft spend caps, view a 30-day burn-rate projection based on recent 7-day spend, and add flat-rate subscriptions (`[[subscriptions]]` in `config.toml`) to compare monthly plan cost against 30-day Standard API base-rate value.
 - **Headless CLI (`--stats`, `--json`):** Query local cached or scanned usage and live agents directly from PowerShell or scripts without launching the GUI:
@@ -62,7 +62,8 @@ Supported local stores include:
 
 - **OpenAI Codex** (`codex`) — plain `.jsonl` and compressed `.jsonl.zst` / `.jsonl.zstd` sessions and archives (`CODEX_HOME` supported)
 - **Claude Code** (`claude-code`) — project `.jsonl` logs (`CLAUDE_CONFIG_DIR` supported)
-- **Google Antigravity** (`antigravity`) — `transcript.jsonl` conversation logs (including T3 Code ACP transcripts under `~\.t3\userdata\providers\antigravity\`)
+- **Google Antigravity** (`antigravity`) — `transcript.jsonl` conversation logs under `~\.gemini\antigravity\brain`
+- **T3 Code** (`t3-code`) — ACP provider `transcript.jsonl` conversation logs under `~\.t3\userdata\providers\antigravity` (each thread tracked as its own session)
 - **DeepSeek Harness** (`deepseek-harness`) — `session.v4.jsonl` and compressed `session.v4.jsonl.zstd` logs
 - **Gemini CLI** (`gemini-cli`) — `chats/*.json` and `chats/*.jsonl` transcripts
 - **Qwen Code** (`qwen-code`) — `chats/*.jsonl` telemetry and assistant logs

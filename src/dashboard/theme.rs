@@ -56,6 +56,7 @@ pub const WIDE_HEIGHT: f32 = 868.0;
 
 pub struct Assets {
     pub brand: Arc<Image>,
+    hud_brand: Mutex<Option<Arc<Image>>>,
     pub providers: BTreeMap<&'static str, Arc<Image>>,
     raw_providers: BTreeMap<&'static str, &'static [u8]>,
     hud_providers: Mutex<BTreeMap<&'static str, Arc<Image>>>,
@@ -157,10 +158,27 @@ impl Assets {
                 ImageFormat::Png,
                 include_bytes!("../../assets/brand/discodex-64.png").to_vec(),
             )),
+            hud_brand: Mutex::new(None),
             providers,
             raw_providers,
             hud_providers: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub fn hud_brand_icon(&self) -> Arc<Image> {
+        let mut guard = self
+            .hud_brand
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(img) = guard.as_ref() {
+            return img.clone();
+        }
+        let raw = include_bytes!("../../assets/brand/discodex-64.png");
+        let processed = blend_dark_plate_to_black(raw)
+            .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
+            .unwrap_or_else(|| self.brand.clone());
+        *guard = Some(processed.clone());
+        processed
     }
 
     pub fn provider_icon(&self, provider: &str) -> Option<Arc<Image>> {
@@ -273,6 +291,7 @@ pub fn provider_display(provider: &str) -> String {
         "zed" => "Zed".into(),
         "crush" => "Crush".into(),
         "aider" => "Aider".into(),
+        "t3-code" => "T3 Code".into(),
         "zcode" => "ZCode".into(),
         "" => "Unknown".into(),
         _ => provider.into(),
@@ -297,6 +316,7 @@ pub fn provider_color(provider: &str) -> u32 {
         "zed" => 0xBAE6FD,
         "crush" => 0xFCA5A5,
         "aider" => 0xD4D4D8,
+        "t3-code" => 0xE5E5EA,
         "zcode" => 0xE2E8F0,
         _ => ACCENT_CALLS,
     }
@@ -320,6 +340,7 @@ pub fn provider_short(provider: &str) -> String {
         "zed" => "ZD".into(),
         "crush" => "CR".into(),
         "aider" => "AD".into(),
+        "t3-code" => "T3".into(),
         "zcode" => "ZC".into(),
         other => other
             .chars()

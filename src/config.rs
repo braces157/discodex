@@ -48,7 +48,7 @@ impl Default for HudSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            hover_delay_ms: 480,
+            hover_delay_ms: 240,
             auto_peek: true,
         }
     }
@@ -420,7 +420,7 @@ mod tests {
         assert!(config.privacy.show_project_names);
         assert!(config.privacy.show_file_names);
         assert!(config.hud.enabled);
-        assert_eq!(config.hud.hover_delay_ms, 480);
+        assert_eq!(config.hud.hover_delay_ms, 240);
         assert!(config.hud.auto_peek);
     }
 

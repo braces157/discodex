@@ -3,23 +3,25 @@ use std::collections::BTreeSet;
 use gpui::{Context, FontWeight, IntoElement, ObjectFit, div, img, prelude::*, px, rgb, rgba};
 
 use super::{
-    Action, Dashboard,
+    Action, Dashboard, DashboardTab,
     controls::chip_button,
-    format::format_relative_time,
+    format::{format_cost, format_count, format_relative_time},
     theme::{
-        ACCENT_AMBER, ACCENT_ERR, ACCENT_ERR_BORDER, ACCENT_ERR_SOFT, ACCENT_LIME, ACCENT_POS,
-        ACCENT_POS_BORDER, ACCENT_POS_SOFT, ACCENT_REASONING, Assets, BG_ELEVATED, BG_RECESSED,
-        BG_ROW_HOVER, BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, FONT_ICON, FONT_MONO, TEXT_MUTED,
-        TEXT_PRIMARY, TEXT_SECONDARY, provider_display, with_alpha,
+        ACCENT_AMBER, ACCENT_COST, ACCENT_ERR, ACCENT_ERR_BORDER, ACCENT_ERR_SOFT, ACCENT_LIME,
+        ACCENT_POS, ACCENT_POS_BORDER, ACCENT_POS_SOFT, ACCENT_REASONING, Assets, BG_ELEVATED,
+        BG_RECESSED, BG_ROW_HOVER, BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, FONT_ICON, FONT_MONO,
+        TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, provider_display, with_alpha,
     },
 };
 use crate::{
     events::{StepItem, StepStatus, StepSummary},
     live_agents::{LiveAgentSnapshot, format_duration_short},
+    usage::SessionSummary,
 };
 
 pub struct LiveViewParams<'a> {
     pub snapshot: Option<&'a LiveAgentSnapshot>,
+    pub recent_sessions: &'a [SessionSummary],
     pub assets: &'a Assets,
     pub notify_on_complete: bool,
     pub min_duration_secs: u64,
@@ -36,7 +38,14 @@ pub fn render_live_view(
         .snapshot
         .map(|s| s.recent_completed.as_slice())
         .unwrap_or(&[]);
+    let needs_input = active.iter().filter(|a| a.phase == "Needs input").count();
     let running_tools = active.iter().filter(|a| a.phase == "Running tools").count();
+    let thinking = active.len().saturating_sub(needs_input + running_tools);
+    let active_breakdown = if needs_input > 0 {
+        format!("{needs_input} needs input · {running_tools} running · {thinking} thinking")
+    } else {
+        format!("{running_tools} running tools · {thinking} thinking")
+    };
 
     let header_strip =
         div()
@@ -86,10 +95,7 @@ pub fn render_live_view(
                             .font_family(FONT_MONO)
                             .text_size(px(10.5))
                             .text_color(rgb(TEXT_SECONDARY))
-                            .child(format!(
-                                "{running_tools} running tools · {} thinking",
-                                active.len().saturating_sub(running_tools)
-                            )),
+                            .child(active_breakdown),
                     ),
             )
             .child(
@@ -524,6 +530,9 @@ pub fn render_live_view(
             .children(items)
     });
 
+    let recent_history_section =
+        render_recent_history_section(params.recent_sessions, params.assets, params.now_ms, cx);
+
     div()
         .flex()
         .flex_col()
@@ -531,6 +540,218 @@ pub fn render_live_view(
         .child(header_strip)
         .child(active_section)
         .children(completed_section)
+        .children(recent_history_section)
+}
+
+fn render_recent_history_section(
+    sessions: &[SessionSummary],
+    assets: &Assets,
+    now_ms: i64,
+    cx: &mut Context<Dashboard>,
+) -> Option<impl IntoElement + use<>> {
+    if sessions.is_empty() {
+        return None;
+    }
+    let mut ordered: Vec<&SessionSummary> = sessions.iter().collect();
+    ordered.sort_by_key(|b| std::cmp::Reverse(b.last_seen_ms));
+    let total_count = ordered.len();
+
+    let mut rows = Vec::with_capacity(total_count.min(10));
+    for (index, sess) in ordered.into_iter().take(10).enumerate() {
+        let icon = assets.provider_icon(&sess.provider);
+        let provider_label = provider_display(&sess.provider);
+        let model_badge = if !sess.primary_model.is_empty() {
+            if !sess.effort.is_empty() {
+                Some(format!("{} ({})", sess.primary_model, sess.effort))
+            } else {
+                Some(sess.primary_model.clone())
+            }
+        } else {
+            None
+        };
+        let total_tokens = sess
+            .input_tokens
+            .unwrap_or(0)
+            .saturating_add(sess.output_tokens.unwrap_or(0));
+        let mut meta_parts = vec![provider_label];
+        if total_tokens > 0 {
+            meta_parts.push(format!("{} tok", format_count((Some(total_tokens), false))));
+        }
+        if let Some(dur) = sess.task_time_ms.filter(|&d| d > 0) {
+            meta_parts.push(format_duration_short(dur));
+        }
+        let cost_label = sess
+            .estimated_cost_usd
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .map(|c| format_cost((Some(c), sess.cost_partial)));
+        let project_name = if sess.project.trim().is_empty() {
+            provider_display(&sess.provider)
+        } else {
+            sess.project.clone()
+        };
+        let drill_project = sess.project.clone();
+
+        rows.push(
+            div()
+                .id(("live-recent-history", index))
+                .border_t_1()
+                .border_color(rgba(BORDER_SUBTLE))
+                .px(px(12.))
+                .py(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(BG_ROW_HOVER)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !drill_project.trim().is_empty() {
+                        this.act(Action::DrillProject(drill_project.clone()), cx);
+                    } else {
+                        this.act(Action::SelectTab(DashboardTab::Sessions), cx);
+                    }
+                }))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .when_some(icon, |row, src| {
+                            row.child(
+                                img(src)
+                                    .size(px(18.))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .truncate()
+                                                .child(project_name),
+                                        )
+                                        .when_some(model_badge, |row, badge| {
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.5))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(rgb(BG_ELEVATED))
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(TEXT_SECONDARY))
+                                                    .child(badge),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.))
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .truncate()
+                                        .child(meta_parts.join(" · ")),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .when_some(cost_label, |right, cost| {
+                            right.child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(11.))
+                                    .text_color(rgb(ACCENT_COST))
+                                    .child(cost),
+                            )
+                        })
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(format_relative_time(sess.last_seen_ms, now_ms)),
+                        ),
+                ),
+        );
+    }
+
+    Some(
+        div()
+            .bg(rgb(BG_SURFACE))
+            .border_1()
+            .border_color(rgba(BORDER_SUBTLE))
+            .rounded(px(10.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .bg(rgb(BG_RECESSED))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Recent History"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(format!("Last 7 days · {total_count} sessions")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("live-view-all-sessions")
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(BG_ROW_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                            .text_size(px(10.5))
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child("View all →")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.act(Action::SelectTab(DashboardTab::Sessions), cx);
+                            })),
+                    ),
+            )
+            .children(rows),
+    )
 }
 
 fn render_step_count_badge(

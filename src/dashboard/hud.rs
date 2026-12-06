@@ -1,11 +1,11 @@
 //! Top-Edge Dynamic Island HUD (`--hud` / `--hud --peek`).
 //!
-//! Renders a pure `#000000`, zero-clutter Apple Calm island anchored to the top
-//! center of the active monitor. Invisible (`0px`) at rest, emerges smoothly on
-//! bezel dwell or auto-peek without stealing window focus, morphs smoothly into
-//! an expanded multi-agent drawer on click, blends dark-plate provider logos
-//! seamlessly into pitch black, and shows collapsible step checklists when
-//! reported by the active harness.
+//! Renders a pure `#000000`, zero-rectangle-backdrop Apple Calm island anchored
+//! to the top center of the active monitor. At rest, displays only a subtle
+//! click-through `3.5px` top-edge bezel bar (automatically hidden during
+//! fullscreen apps/games). Resting the cursor on the top-center bezel widens
+//! the bar as a dwell prelude before smoothly unfurling the pill with zero
+//! cold-start latency and without stealing window focus.
 
 use std::{
     collections::BTreeSet,
@@ -25,14 +25,18 @@ use gpui::{
 
 use super::{
     chart_math::SpringState,
+    format::{format_cost, format_relative_time},
     theme::{Assets, FONT_ICON, FONT_MONO, FONT_UI, provider_display, with_alpha},
     window::{
-        HudMonitor, acquire_hud_mutex, configure_hud_window, is_cursor_near_island,
-        is_primary_mouse_down, position_hud_window, show_workbench,
+        HudMonitor, HudPeekEvent, acquire_hud_mutex, configure_hud_window, cursor_bezel_state,
+        is_cursor_near_island, is_hud_suppressed, is_primary_mouse_down, position_hud_window,
+        set_hud_visible, show_workbench,
     },
 };
 use crate::{
+    config::{AppConfig, HudSettings},
     events::{StepItem, StepStatus, StepSummary},
+    hud_sensor::EdgeDwellTracker,
     live_agents::{
         self, CompletedAgentEntry, LiveAgentEntry, LiveAgentSnapshot, format_duration_short,
     },
@@ -40,15 +44,17 @@ use crate::{
 };
 
 const HUD_WINDOW_W: f32 = 396.0;
-const HUD_COMPACT_WIN_H: f32 = 66.0;
-const HUD_COMPACT_H: f32 = 40.0;
-const HUD_EXPANDED_W: f32 = 376.0;
-const HUD_TOP_REST_Y: f32 = 10.0;
-const HUD_TOP_HIDDEN_Y: f32 = -48.0;
-const HUD_LEAVE_GRACE_MS: u64 = 440;
+const HUD_RESTING_WIN_H: f32 = 10.0;
+const HUD_COMPACT_WIN_H: f32 = 52.0;
+const HUD_COMPACT_H: f32 = 36.0;
+const HUD_EXPANDED_W: f32 = 368.0;
+const HUD_TOP_REST_Y: f32 = 4.0;
+const HUD_TOP_HIDDEN_Y: f32 = -42.0;
+const HUD_LEAVE_GRACE_MS: u64 = 260;
 const HUD_AUTO_PEEK_MS: u64 = 3_000;
 const HUD_RECENT_DONE_WINDOW_MS: i64 = 20_000;
 const HUD_REFRESH_INTERVAL_MS: u64 = 500;
+const HUD_CONFIG_REFRESH_MS: u64 = 3_000;
 const HUD_MAX_VISIBLE_AGENTS: usize = 6;
 const HUD_MAX_EXPANDED_H: f32 = 540.0;
 
@@ -158,11 +164,21 @@ impl HudAgentRow {
     }
 }
 
+#[derive(Clone, Debug)]
+struct HudRecentItem {
+    provider_slug: String,
+    provider_name: String,
+    project: String,
+    subline: String,
+    last_seen_ms: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HudMode {
+    Resting,
     Compact,
     Expanded,
-    Exiting,
+    Tucking,
 }
 
 pub fn run_hud(peek: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -170,24 +186,38 @@ pub fn run_hud(peek: bool) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
     let monitor = HudMonitor::for_cursor();
+    let initial_h = if peek {
+        HUD_COMPACT_WIN_H
+    } else {
+        HUD_RESTING_WIN_H
+    };
+    let initial_click_through = !peek;
     let error = Arc::new(Mutex::new(None));
     let result = error.clone();
 
     Application::new().run(move |cx: &mut App| {
+        let (phys_x, phys_y, _, _) = monitor.top_center_rect(HUD_WINDOW_W, initial_h, 0.0);
         let bounds = Bounds::new(
-            point(px(0.), px(0.)),
-            size(px(HUD_WINDOW_W), px(HUD_COMPACT_WIN_H)),
+            point(
+                px(phys_x as f32 / monitor.scale),
+                px(phys_y as f32 / monitor.scale),
+            ),
+            size(px(HUD_WINDOW_W), px(initial_h)),
         );
+        // Use `WindowBackgroundAppearance::Opaque` (`ACCENT_DISABLED`) rather than
+        // `Transparent` (`ACCENT_ENABLE_TRANSPARENTGRADIENT`) so Windows DWM does not
+        // paint a tinted glass sheet behind the HWND; GPUI's DirectComposition swapchain
+        // (`DXGI_ALPHA_MODE_PREMULTIPLIED`, cleared to `[0,0,0,0]`) supplies pure per-pixel alpha.
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
             focus: false,
-            show: false,
+            show: true,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
+            window_background: WindowBackgroundAppearance::Opaque,
             ..Default::default()
         };
 
@@ -206,7 +236,13 @@ pub fn run_hud(peek: bool) -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
 
-        configure_hud_window(&monitor, HUD_WINDOW_W, HUD_COMPACT_WIN_H, 0.0);
+        configure_hud_window(
+            &monitor,
+            HUD_WINDOW_W,
+            initial_h,
+            0.0,
+            initial_click_through,
+        );
     });
 
     if let Some(error) = error
@@ -224,38 +260,54 @@ struct HudView {
     assets: Assets,
     monitor: HudMonitor,
     live_path: Option<PathBuf>,
+    hud_settings: HudSettings,
+    peek_event: Option<HudPeekEvent>,
+    dwell: EdgeDwellTracker,
+    dwell_progress: f32,
     rows: Vec<HudAgentRow>,
+    recent_history: Vec<HudRecentItem>,
     today_cost_usd: Option<f64>,
     mode: HudMode,
     peek_mode: bool,
     peek_hovered: bool,
+    peek_started_at: Instant,
+    fullscreen_hidden: bool,
     expanded_steps: BTreeSet<String>,
     opened_at: Instant,
+    unfurled_at: Instant,
     last_frame: Instant,
     last_refresh: Instant,
+    last_config_refresh: Instant,
     left_hover_at: Option<Instant>,
     last_window_h: f32,
+    last_click_through: bool,
     was_outside_mouse_down: bool,
     slide_y: SpringState,
     island_w: SpringState,
     island_h: SpringState,
+    lip_w: SpringState,
 }
 
 impl HudView {
     fn new(_window: &mut Window, cx: &mut Context<Self>, monitor: HudMonitor, peek: bool) -> Self {
         let live_path = live_agents::resolve_default_live_path().ok();
-        let today_cost_usd = load_today_cost_usd();
+        let hud_settings = load_hud_settings();
         let now_ms = crate::now_ms();
-        let rows = live_path
+        let live_snap = live_path
             .as_deref()
-            .and_then(live_agents::load_live_snapshot_checked)
-            .map(|snap| build_hud_rows(&snap, now_ms, peek))
+            .and_then(live_agents::load_live_snapshot_checked);
+        let rows = live_snap
+            .as_ref()
+            .map(|snap| build_hud_rows(snap, now_ms, peek))
             .unwrap_or_default();
+        let (today_cost_usd, recent_history) = load_today_and_recent(live_snap.as_ref());
 
         let compact_w = estimate_compact_width(&rows, today_cost_usd);
         let mut slide_y = SpringState::default();
         slide_y.snap_to(HUD_TOP_HIDDEN_Y);
-        slide_y.set_target(HUD_TOP_REST_Y);
+        if peek {
+            slide_y.set_target(HUD_TOP_REST_Y);
+        }
 
         let mut island_w = SpringState::default();
         island_w.snap_to(compact_w);
@@ -263,32 +315,60 @@ impl HudView {
         let mut island_h = SpringState::default();
         island_h.snap_to(HUD_COMPACT_H);
 
+        let mut lip_w = SpringState::default();
+        lip_w.snap_to(64.0);
+
         let now = Instant::now();
         let view = Self {
             focus_handle: cx.focus_handle(),
             assets: Assets::load(),
             monitor,
             live_path,
+            hud_settings,
+            peek_event: HudPeekEvent::open_or_create(),
+            dwell: EdgeDwellTracker::new(),
+            dwell_progress: 0.0,
             rows,
+            recent_history,
             today_cost_usd,
-            mode: HudMode::Compact,
+            mode: if peek {
+                HudMode::Compact
+            } else {
+                HudMode::Resting
+            },
             peek_mode: peek,
             peek_hovered: false,
+            peek_started_at: now,
+            fullscreen_hidden: false,
             expanded_steps: BTreeSet::new(),
             opened_at: now,
+            unfurled_at: now,
             last_frame: now,
             last_refresh: now,
+            last_config_refresh: now,
             left_hover_at: None,
-            last_window_h: HUD_COMPACT_WIN_H,
+            last_window_h: if peek {
+                HUD_COMPACT_WIN_H
+            } else {
+                HUD_RESTING_WIN_H
+            },
+            last_click_through: !peek,
             was_outside_mouse_down: false,
             slide_y,
             island_w,
             island_h,
+            lip_w,
         };
 
         cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(Duration::from_millis(16)).await;
+                let resting = this
+                    .read_with(cx, |view, _| {
+                        view.mode == HudMode::Resting && view.dwell_progress <= 0.001
+                    })
+                    .unwrap_or(false);
+                let interval = if resting { 25 } else { 16 };
+                Timer::after(Duration::from_millis(interval)).await;
                 let keep_going = this
                     .update(cx, |view, cx| view.on_tick(cx))
                     .unwrap_or(false);
@@ -308,6 +388,11 @@ impl HudView {
             && let Some(snap) = live_agents::load_live_snapshot_checked(path)
         {
             self.rows = build_hud_rows(&snap, now_ms, self.peek_mode);
+            let (cost, recent) = load_today_and_recent(Some(&snap));
+            if cost.is_some() {
+                self.today_cost_usd = cost;
+            }
+            self.recent_history = recent;
         }
         let valid_ids: BTreeSet<&str> = self.rows.iter().map(|r| r.id.as_str()).collect();
         self.expanded_steps
@@ -320,24 +405,35 @@ impl HudView {
     }
 
     fn expanded_target_height(&self) -> f32 {
+        if self.rows.is_empty() && !self.recent_history.is_empty() {
+            let count = self.recent_history.len().min(3) as f32;
+            return (40.0 + count * 64.0 + 8.0).clamp(112.0, HUD_MAX_EXPANDED_H);
+        }
         estimate_expanded_height(&self.rows, &self.expanded_steps)
     }
 
     fn sync_targets(&mut self, cx: &mut Context<Self>) {
         match self.mode {
+            HudMode::Resting => {
+                self.slide_y.set_target(HUD_TOP_HIDDEN_Y);
+                self.island_w.set_target(self.compact_target_width());
+                self.island_h.set_target(HUD_COMPACT_H);
+                self.ensure_window_state(HUD_RESTING_WIN_H, true, cx);
+            }
             HudMode::Compact => {
                 self.slide_y.set_target(HUD_TOP_REST_Y);
                 self.island_w.set_target(self.compact_target_width());
                 self.island_h.set_target(HUD_COMPACT_H);
+                self.ensure_window_state(HUD_COMPACT_WIN_H, false, cx);
             }
             HudMode::Expanded => {
                 let target_h = self.expanded_target_height();
                 self.slide_y.set_target(HUD_TOP_REST_Y);
                 self.island_w.set_target(HUD_EXPANDED_W);
                 self.island_h.set_target(target_h);
-                self.ensure_window_height((target_h + 26.0).max(HUD_COMPACT_WIN_H), cx);
+                self.ensure_window_state((target_h + 26.0).max(HUD_COMPACT_WIN_H), false, cx);
             }
-            HudMode::Exiting => {
+            HudMode::Tucking => {
                 self.slide_y.set_target(HUD_TOP_HIDDEN_Y);
             }
         }
@@ -345,20 +441,40 @@ impl HudView {
 
     /// Defers Win32 `SetWindowPos` onto GPUI's foreground executor so `WM_SIZE` never
     /// re-enters `Window::bounds_changed` while `App` is borrowed by an event or timer handler.
-    fn ensure_window_height(&mut self, desired_h: f32, cx: &mut Context<Self>) {
-        if (self.last_window_h - desired_h).abs() >= 1.5 {
+    fn ensure_window_state(&mut self, desired_h: f32, click_through: bool, cx: &mut Context<Self>) {
+        if (self.last_window_h - desired_h).abs() >= 1.5 || self.last_click_through != click_through
+        {
             self.last_window_h = desired_h;
+            self.last_click_through = click_through;
             let monitor = self.monitor;
             cx.foreground_executor()
                 .spawn(async move {
-                    position_hud_window(&monitor, HUD_WINDOW_W, desired_h, 0.0);
+                    position_hud_window(&monitor, HUD_WINDOW_W, desired_h, 0.0, click_through);
                 })
                 .detach();
         }
     }
 
+    fn unfurl(&mut self, peek: bool, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        self.mode = HudMode::Compact;
+        self.peek_mode = peek;
+        self.peek_hovered = false;
+        self.peek_started_at = now;
+        self.unfurled_at = now;
+        self.left_hover_at = None;
+        self.dwell_progress = 0.0;
+        self.reload_live(cx);
+        self.slide_y.snap_to(HUD_TOP_HIDDEN_Y);
+        self.slide_y.set_target(HUD_TOP_REST_Y);
+        self.island_w.snap_to(self.compact_target_width());
+        self.island_h.snap_to(HUD_COMPACT_H);
+        self.sync_targets(cx);
+        cx.notify();
+    }
+
     fn expand(&mut self, cx: &mut Context<Self>) {
-        if self.mode == HudMode::Exiting {
+        if self.mode == HudMode::Tucking || self.mode == HudMode::Resting {
             return;
         }
         self.mode = HudMode::Expanded;
@@ -378,11 +494,12 @@ impl HudView {
         cx.notify();
     }
 
-    fn begin_exit(&mut self, cx: &mut Context<Self>) {
-        if self.mode == HudMode::Exiting {
+    fn begin_tuck(&mut self, cx: &mut Context<Self>) {
+        if self.mode == HudMode::Tucking || self.mode == HudMode::Resting {
             return;
         }
-        self.mode = HudMode::Exiting;
+        self.mode = HudMode::Tucking;
+        self.expanded_steps.clear();
         self.slide_y.set_target(HUD_TOP_HIDDEN_Y);
         cx.notify();
     }
@@ -400,25 +517,126 @@ impl HudView {
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.05);
         self.last_frame = now;
 
+        if now.duration_since(self.last_config_refresh)
+            >= Duration::from_millis(HUD_CONFIG_REFRESH_MS)
+        {
+            self.last_config_refresh = now;
+            self.hud_settings = load_hud_settings();
+            let live_snap = self
+                .live_path
+                .as_deref()
+                .and_then(live_agents::load_live_snapshot_checked);
+            let (cost, recent) = load_today_and_recent(live_snap.as_ref());
+            self.today_cost_usd = cost;
+            self.recent_history = recent;
+            if !self.hud_settings.enabled {
+                cx.quit();
+                return false;
+            }
+        }
+
         if now.duration_since(self.last_refresh) >= Duration::from_millis(HUD_REFRESH_INTERVAL_MS) {
             self.last_refresh = now;
             self.reload_live(cx);
         }
 
-        // Apple Calm spring physics: weighted deceleration on enter/morph, crisp tuck on exit.
-        let (y_omega, y_zeta) = if self.mode == HudMode::Exiting {
-            (12.5, 0.98)
+        // Check for external auto-peek trigger from the tray worker.
+        if self
+            .peek_event
+            .as_ref()
+            .is_some_and(HudPeekEvent::poll_signaled)
+            && self.mode == HudMode::Resting
+            && self.hud_settings.auto_peek
+            && !is_hud_suppressed()
+        {
+            self.unfurl(true, cx);
+            return true;
+        }
+
+        // Hide the resting bezel bar automatically during fullscreen games/videos or drags.
+        let suppressed = is_hud_suppressed();
+        if self.mode == HudMode::Resting {
+            if suppressed != self.fullscreen_hidden {
+                self.fullscreen_hidden = suppressed;
+                let visible = !suppressed;
+                cx.foreground_executor()
+                    .spawn(async move {
+                        set_hud_visible(visible);
+                    })
+                    .detach();
+            }
+
+            let (cursor_mon, in_zone) = cursor_bezel_state();
+            if in_zone && !suppressed && cursor_mon.left != self.monitor.left {
+                self.monitor = cursor_mon;
+                let monitor = self.monitor;
+                cx.foreground_executor()
+                    .spawn(async move {
+                        position_hud_window(&monitor, HUD_WINDOW_W, HUD_RESTING_WIN_H, 0.0, true);
+                    })
+                    .detach();
+            }
+
+            let now_ms = crate::now_ms();
+            let triggered = self.dwell.tick(
+                in_zone,
+                suppressed,
+                false,
+                now_ms,
+                self.hud_settings.hover_delay_ms,
+            );
+            self.dwell_progress = self
+                .dwell
+                .progress(now_ms, self.hud_settings.hover_delay_ms);
+            self.lip_w.set_target(64.0 + self.dwell_progress * 58.0);
+            let lip_moving = self.lip_w.step(dt, 22.0, 0.90);
+
+            if triggered {
+                self.unfurl(false, cx);
+                return true;
+            }
+            if lip_moving || self.dwell_progress > 0.0 || !self.rows.is_empty() {
+                cx.notify();
+            }
+            return true;
+        }
+
+        if self.fullscreen_hidden {
+            self.fullscreen_hidden = false;
+            cx.foreground_executor()
+                .spawn(async move {
+                    set_hud_visible(true);
+                })
+                .detach();
+        }
+
+        // Crisp Apple Dynamic Island spring physics (~260-300ms settle).
+        let (y_omega, y_zeta) = if self.mode == HudMode::Tucking {
+            (20.0, 0.96)
         } else {
-            (9.2, 0.88)
+            (17.5, 0.84)
         };
         let y_moving = self.slide_y.step(dt, y_omega, y_zeta);
-        let w_moving = self.island_w.step(dt, 10.5, 0.88);
-        let h_moving = self.island_h.step(dt, 10.5, 0.88);
+        let w_moving = self.island_w.step(dt, 18.5, 0.85);
+        let h_moving = self.island_h.step(dt, 18.5, 0.85);
 
-        if self.mode == HudMode::Exiting {
-            if !y_moving || self.slide_y.value <= HUD_TOP_HIDDEN_Y + 1.5 {
-                cx.quit();
-                return false;
+        if self.mode == HudMode::Tucking {
+            if !y_moving || self.slide_y.value <= HUD_TOP_HIDDEN_Y + 2.5 {
+                self.mode = HudMode::Resting;
+                self.peek_mode = false;
+                self.dwell_progress = 0.0;
+                self.lip_w.snap_to(64.0);
+                // Disarm dwell tracker until cursor leaves top edge so it won't bounce back open.
+                self.dwell.tick(
+                    false,
+                    false,
+                    true,
+                    crate::now_ms(),
+                    self.hud_settings.hover_delay_ms,
+                );
+                self.sync_targets(cx);
+                cx.notify();
+                return true;
             }
             cx.notify();
             return true;
@@ -429,7 +647,7 @@ impl HudView {
             && !h_moving
             && self.last_window_h > HUD_COMPACT_WIN_H + 1.0
         {
-            self.ensure_window_height(HUD_COMPACT_WIN_H, cx);
+            self.ensure_window_state(HUD_COMPACT_WIN_H, false, cx);
         }
 
         let near = is_cursor_near_island(
@@ -448,13 +666,13 @@ impl HudView {
                     } else if self.peek_hovered {
                         let since = *self.left_hover_at.get_or_insert(now);
                         if now.duration_since(since) >= Duration::from_millis(HUD_LEAVE_GRACE_MS) {
-                            self.begin_exit(cx);
+                            self.begin_tuck(cx);
                             return true;
                         }
-                    } else if now.duration_since(self.opened_at)
+                    } else if now.duration_since(self.peek_started_at)
                         >= Duration::from_millis(HUD_AUTO_PEEK_MS)
                     {
-                        self.begin_exit(cx);
+                        self.begin_tuck(cx);
                         return true;
                     }
                 } else if near {
@@ -462,7 +680,7 @@ impl HudView {
                 } else {
                     let since = *self.left_hover_at.get_or_insert(now);
                     if now.duration_since(since) >= Duration::from_millis(HUD_LEAVE_GRACE_MS) {
-                        self.begin_exit(cx);
+                        self.begin_tuck(cx);
                         return true;
                     }
                 }
@@ -477,12 +695,12 @@ impl HudView {
                     4.0,
                 );
                 if mouse_down && outside && !self.was_outside_mouse_down {
-                    self.begin_exit(cx);
+                    self.begin_tuck(cx);
                     return true;
                 }
                 self.was_outside_mouse_down = mouse_down && outside;
             }
-            HudMode::Exiting => {}
+            HudMode::Resting | HudMode::Tucking => {}
         }
 
         let _ = (y_moving, w_moving, h_moving);
@@ -490,7 +708,41 @@ impl HudView {
         true
     }
 
+    fn render_resting_bar(&self, t_secs: f32) -> impl IntoElement {
+        let primary_kind = self.rows.first().map(|r| r.kind).unwrap_or(HudKind::Idle);
+        let dwell = self.dwell_progress;
+        let pulse = 0.5 + 0.5 * (t_secs * 2.0).sin();
+        // Delicate translucent top-edge hairline at rest; brightens cleanly during dwell prelude.
+        let (bar_color, bar_alpha) = match primary_kind {
+            HudKind::Input => (
+                COLOR_INPUT,
+                (64.0 + 36.0 * pulse + dwell * 100.0).min(205.0) as u8,
+            ),
+            HudKind::Run | HudKind::Done => (
+                COLOR_RUN,
+                (52.0 + 30.0 * pulse + dwell * 100.0).min(190.0) as u8,
+            ),
+            HudKind::Plan => (
+                COLOR_PLAN,
+                (48.0 + 26.0 * pulse + dwell * 100.0).min(185.0) as u8,
+            ),
+            HudKind::Idle => (0xFFFFFF, (32.0 + dwell * 110.0).min(165.0) as u8),
+        };
+        let bar_w = self.lip_w.value.clamp(60.0, 128.0);
+        let bar_h = 3.0 + dwell * 0.8;
+
+        div().w_full().pt(px(1.)).flex().justify_center().child(
+            div()
+                .w(px(bar_w))
+                .h(px(bar_h))
+                .rounded(px(99.))
+                .bg(rgba(with_alpha(bar_color, bar_alpha))),
+        )
+    }
+
     fn render_compact_contents(&self, t_secs: f32) -> impl IntoElement {
+        let content_alpha =
+            ((self.unfurled_at.elapsed().as_secs_f32() - 0.02) / 0.11).clamp(0.0, 1.0);
         if let Some(primary) = self.rows.first() {
             let step_chip =
                 StepSummary::from_steps(&primary.steps).map(|s| format!("{}/{}", s.done, s.total));
@@ -504,34 +756,40 @@ impl HudView {
 
             div()
                 .size_full()
-                .px(px(14.))
+                .opacity(content_alpha)
+                .px(px(13.))
                 .flex()
                 .items_center()
-                .gap(px(9.))
-                .child(render_state_indicator(primary.kind, t_secs))
+                .justify_between()
+                .gap(px(10.))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(8.))
+                        .child(render_state_indicator(primary.kind, t_secs))
                         .child(
                             div()
+                                .pb(px(1.))
                                 .text_size(px(12.5))
+                                .line_height(px(16.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xFFFFFF))
+                                .text_color(rgb(0xF4F4F5))
                                 .truncate()
                                 .child(primary.project.clone()),
                         )
                         .child(
                             div()
+                                .pb(px(1.))
                                 .flex_shrink_0()
-                                .text_size(px(11.5))
+                                .text_size(px(12.))
+                                .line_height(px(16.))
                                 .text_color(rgb(if primary.kind == HudKind::Input {
                                     COLOR_INPUT_TEXT
                                 } else {
-                                    0x8E8E93
+                                    0x8B8B90
                                 }))
                                 .child(primary.kind.status_label()),
                         )
@@ -543,8 +801,8 @@ impl HudView {
                                     .py(px(1.))
                                     .rounded(px(99.))
                                     .bg(rgba(0xFFFFFF14))
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(10.))
+                                    .text_size(px(10.5))
+                                    .line_height(px(13.))
                                     .text_color(rgb(0xD1D1D6))
                                     .child(chip),
                             )
@@ -553,25 +811,30 @@ impl HudView {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .font_family(FONT_MONO)
-                        .text_size(px(11.5))
-                        .text_color(rgb(0x98989D))
-                        .child(format_duration_short(primary.elapsed_ms)),
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .pb(px(1.))
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(rgb(0x8B8B90))
+                                .child(format_duration_short(primary.elapsed_ms)),
+                        )
+                        .when(!secondary_dots.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .children(secondary_dots.into_iter().map(|color| {
+                                        div().size(px(6.)).rounded(px(99.)).bg(rgb(color))
+                                    })),
+                            )
+                        }),
                 )
-                .when(!secondary_dots.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .children(
-                                secondary_dots.into_iter().map(|color| {
-                                    div().size(px(6.)).rounded(px(99.)).bg(rgb(color))
-                                }),
-                            ),
-                    )
-                })
                 .into_any_element()
         } else {
             let spend = self
@@ -580,36 +843,53 @@ impl HudView {
                 .map(|c| format!("${c:.2} today"));
             div()
                 .size_full()
+                .opacity(content_alpha)
                 .px(px(14.))
                 .flex()
                 .items_center()
-                .gap(px(9.))
-                .child(
-                    img(self.assets.brand.clone())
-                        .size(px(16.))
-                        .rounded(px(4.))
-                        .object_fit(ObjectFit::Contain),
-                )
+                .justify_between()
+                .gap(px(12.))
                 .child(
                     div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xFFFFFF))
-                        .child("Discodex"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(rgb(0x8E8E93))
-                        .child("Idle"),
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            img(self.assets.hud_brand_icon())
+                                .size(px(16.))
+                                .flex_shrink_0()
+                                .rounded(px(4.))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .child(
+                            div()
+                                .pb(px(1.))
+                                .flex_shrink_0()
+                                .text_size(px(12.5))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xF4F4F5))
+                                .child("Discodex"),
+                        )
+                        .child(
+                            div()
+                                .pb(px(1.))
+                                .flex_shrink_0()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(rgb(0x8B8B90))
+                                .child("Idle"),
+                        ),
                 )
                 .when_some(spend, |d, label| {
                     d.child(
                         div()
-                            .ml_auto()
-                            .font_family(FONT_MONO)
-                            .text_size(px(11.))
-                            .text_color(rgb(0x98989D))
+                            .pb(px(1.))
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(rgb(0x8B8B90))
                             .child(label),
                     )
                 })
@@ -634,6 +914,8 @@ impl HudView {
             format!("{active_count} agents working")
         } else if !self.rows.is_empty() {
             "Recently finished".to_string()
+        } else if !self.recent_history.is_empty() {
+            "Recent history".to_string()
         } else {
             "No active agents".to_string()
         };
@@ -641,10 +923,10 @@ impl HudView {
         let header = div()
             .w_full()
             .flex_shrink_0()
-            .px(px(16.))
-            .py(px(11.))
+            .px(px(15.))
+            .py(px(9.))
             .border_b_1()
-            .border_color(rgba(0xFFFFFF14))
+            .border_color(rgba(0xFFFFFF12))
             .flex()
             .items_center()
             .justify_between()
@@ -658,15 +940,19 @@ impl HudView {
                     .gap(px(6.))
                     .child(
                         div()
+                            .pb(px(1.))
                             .text_size(px(12.))
+                            .line_height(px(16.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xF5F5F7))
+                            .text_color(rgb(0x8B8B90))
                             .child(header_title),
                     )
                     .when(waiting_count > 0, |d| {
                         d.child(
                             div()
+                                .pb(px(1.))
                                 .text_size(px(11.5))
+                                .line_height(px(16.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(COLOR_INPUT_TEXT))
                                 .child(format!("· {waiting_count} waiting on you")),
@@ -682,22 +968,24 @@ impl HudView {
                     .child(
                         div()
                             .id("hud-open-discodex")
-                            .px(px(8.))
-                            .py(px(3.))
-                            .rounded(px(7.))
-                            .bg(rgba(0xFFFFFF0D))
-                            .hover(|s| s.bg(rgba(0xFFFFFF1C)).text_color(rgb(0xFFFFFF)))
+                            .h(px(26.))
+                            .px(px(10.))
+                            .rounded(px(13.))
+                            .flex()
+                            .items_center()
+                            .hover(|s| s.bg(rgb(0x1C1C1F)).text_color(rgb(0xFFFFFF)))
                             .cursor_pointer()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xD1D1D6))
+                            .pb(px(1.))
+                            .text_size(px(11.5))
+                            .line_height(px(15.))
+                            .text_color(rgb(0x77777D))
                             .child("Open Discodex")
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|view, _, _, cx| {
                                     cx.stop_propagation();
                                     let _ = show_workbench();
-                                    view.begin_exit(cx);
+                                    view.begin_tuck(cx);
                                 }),
                             ),
                     )
@@ -705,15 +993,15 @@ impl HudView {
                         div()
                             .id("hud-collapse")
                             .size(px(26.))
-                            .rounded(px(8.))
+                            .rounded(px(13.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(rgba(0xFFFFFF16)).text_color(rgb(0xFFFFFF)))
+                            .hover(|s| s.bg(rgb(0x1C1C1F)).text_color(rgb(0xFFFFFF)))
                             .cursor_pointer()
                             .font_family(FONT_ICON)
                             .text_size(px(10.))
-                            .text_color(rgb(0x8E8E93))
+                            .text_color(rgb(0x77777D))
                             .child("\u{E70E}")
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -725,22 +1013,159 @@ impl HudView {
                     ),
             );
 
-        let body = if self.rows.is_empty() {
+        let body = if self.rows.is_empty() && !self.recent_history.is_empty() {
+            let now_ms = crate::now_ms();
+            let mut hist_col = div().w_full().flex_shrink_0().flex().flex_col();
+            for (idx, item) in self.recent_history.iter().take(3).enumerate() {
+                let icon = self.assets.hud_provider_icon(&item.provider_slug);
+                let fallback_letter = item
+                    .provider_name
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string();
+                let focus_slug = item.provider_slug.clone();
+                let focus_project = item.project.clone();
+                let rel = format_relative_time(item.last_seen_ms, now_ms);
+
+                hist_col = hist_col.child(
+                    div()
+                        .w_full()
+                        .px(px(16.))
+                        .py(px(11.))
+                        .when(idx > 0, |d| d.border_t_1().border_color(rgba(0xFFFFFF10)))
+                        .child(
+                            div()
+                                .id(("hud-recent-row", idx))
+                                .w_full()
+                                .px(px(6.))
+                                .py(px(4.))
+                                .mx(px(-6.))
+                                .my(px(-4.))
+                                .rounded(px(12.))
+                                .hover(|s| s.bg(rgba(0xFFFFFF0A)))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let slug = focus_slug.clone();
+                                        let project = focus_project.clone();
+                                        cx.foreground_executor()
+                                            .spawn(async move {
+                                                if !crate::foreground::focus_provider_window(
+                                                    &slug, &project,
+                                                ) {
+                                                    let _ = show_workbench();
+                                                }
+                                            })
+                                            .detach();
+                                        view.begin_tuck(cx);
+                                    }),
+                                )
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .child(match icon {
+                                    Some(src) => img(src)
+                                        .size(px(36.))
+                                        .flex_shrink_0()
+                                        .rounded(px(9.))
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any_element(),
+                                    None => div()
+                                        .size(px(36.))
+                                        .flex_shrink_0()
+                                        .rounded(px(9.))
+                                        .bg(rgb(0x000000))
+                                        .border_1()
+                                        .border_color(rgba(0xFFFFFF18))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xE5E5EA))
+                                        .child(fallback_letter)
+                                        .into_any_element(),
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xF4F4F5))
+                                                .truncate()
+                                                .child(item.project.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(11.))
+                                                .text_color(rgb(0x77777D))
+                                                .truncate()
+                                                .child(item.subline.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_col()
+                                        .items_end()
+                                        .gap(px(3.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(0x8B8B90))
+                                                .child(rel),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(0x6E6E73))
+                                                .child(item.provider_name.clone()),
+                                        ),
+                                ),
+                        ),
+                );
+            }
+            hist_col.into_any_element()
+        } else if self.rows.is_empty() {
             let spend = self
                 .today_cost_usd
                 .filter(|c| *c > 0.0)
                 .map(|c| format!("Today's spend: ${c:.2}"))
                 .unwrap_or_else(|| "Watching all 23 local AI harnesses".to_string());
             div()
+                .id("hud-idle-card")
                 .w_full()
+                .flex_shrink_0()
                 .px(px(16.))
-                .py(px(18.))
+                .py(px(16.))
+                .hover(|s| s.bg(rgba(0xFFFFFF08)))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, cx| {
+                        cx.stop_propagation();
+                        let _ = show_workbench();
+                        view.begin_tuck(cx);
+                    }),
+                )
                 .flex()
                 .items_center()
                 .gap(px(12.))
                 .child(
-                    img(self.assets.brand.clone())
-                        .size(px(36.))
+                    img(self.assets.hud_brand_icon())
+                        .size(px(38.))
                         .rounded(px(9.))
                         .object_fit(ObjectFit::Contain),
                 )
@@ -800,9 +1225,35 @@ impl HudView {
         let step_summary = StepSummary::from_steps(&row.steps);
         let steps_open = self.expanded_steps.contains(&row.id);
         let row_id = row.id.clone();
+        let focus_slug = row.provider_slug.clone();
+        let focus_project = row.project.clone();
 
         let main_line = div()
+            .id(("hud-agent-row", idx))
             .w_full()
+            .px(px(6.))
+            .py(px(4.))
+            .mx(px(-6.))
+            .my(px(-4.))
+            .rounded(px(12.))
+            .hover(|s| s.bg(rgba(0xFFFFFF0A)))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _, _, cx| {
+                    cx.stop_propagation();
+                    let slug = focus_slug.clone();
+                    let project = focus_project.clone();
+                    cx.foreground_executor()
+                        .spawn(async move {
+                            if !crate::foreground::focus_provider_window(&slug, &project) {
+                                let _ = show_workbench();
+                            }
+                        })
+                        .detach();
+                    view.begin_tuck(cx);
+                }),
+            )
             .flex()
             .items_center()
             .gap(px(12.))
@@ -883,9 +1334,10 @@ impl HudView {
                             .child(render_state_indicator(row.kind, t_secs))
                             .child(
                                 div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(0xD1D1D6))
+                                    .pb(px(1.))
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .text_color(rgb(0x8B8B90))
                                     .child(format_duration_short(row.elapsed_ms)),
                             ),
                     )
@@ -988,12 +1440,22 @@ impl HudView {
 impl Render for HudView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t_secs = self.opened_at.elapsed().as_secs_f32();
-        let w = self.island_w.value.clamp(190.0, HUD_EXPANDED_W);
+        if self.mode == HudMode::Resting {
+            return div()
+                .size_full()
+                .bg(rgba(0x00000000))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(self.render_resting_bar(t_secs))
+                .into_any_element();
+        }
+
+        let w = self.island_w.value.clamp(150.0, HUD_EXPANDED_W);
         let h = self.island_h.value.clamp(HUD_COMPACT_H, HUD_MAX_EXPANDED_H);
         let y = self.slide_y.value;
         let show_expanded = self.mode == HudMode::Expanded || h > HUD_COMPACT_H + 22.0;
-        let radius = if show_expanded { 22.0 } else { 20.0 };
-
+        let radius = if show_expanded { 22.0 } else { 18.0 };
         let slide_alpha =
             ((y - HUD_TOP_HIDDEN_Y) / (HUD_TOP_REST_Y - HUD_TOP_HIDDEN_Y)).clamp(0.0, 1.0);
 
@@ -1031,7 +1493,7 @@ impl Render for HudView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
-                    view.begin_exit(cx);
+                    view.begin_tuck(cx);
                 }
             }))
             .size_full()
@@ -1041,6 +1503,7 @@ impl Render for HudView {
             .flex_col()
             .items_center()
             .child(island)
+            .into_any_element()
     }
 }
 
@@ -1187,7 +1650,6 @@ fn paint_state_indicator(bounds: Bounds<Pixels>, kind: HudKind, t: f32, window: 
 
     match kind {
         HudKind::Run => {
-            // Track ring + smooth emerald comet arc.
             paint_ring(cx, cy, 4.6, 6.2, 0.0, TAU, rgba(0xFFFFFF24), window);
             let head = -FRAC_PI_2 + (t * 3.4) % TAU;
             let segments = 10;
@@ -1211,7 +1673,6 @@ fn paint_state_indicator(bounds: Bounds<Pixels>, kind: HudKind, t: f32, window: 
             }
         }
         HudKind::Plan => {
-            // Warm amber breathing outer ring + calm center dot.
             let pulse = 0.5 + 0.5 * (t * 2.4).sin();
             let r_outer = 5.6 + 1.0 * pulse;
             let outer_alpha = (255.0 * (0.28 + 0.34 * pulse)).round() as u8;
@@ -1228,7 +1689,6 @@ fn paint_state_indicator(bounds: Bounds<Pixels>, kind: HudKind, t: f32, window: 
             paint_disc(cx, cy, 2.35, rgb(COLOR_PLAN), window);
         }
         HudKind::Input => {
-            // Sky-blue outward attention ping + crisp inner ring + center dot.
             let cycle = (t / 2.1).fract();
             let ease = 1.0 - (1.0 - cycle).powi(3);
             let ping_r = 4.6 + 3.2 * ease;
@@ -1249,7 +1709,6 @@ fn paint_state_indicator(bounds: Bounds<Pixels>, kind: HudKind, t: f32, window: 
             paint_disc(cx, cy, 1.9, rgb(COLOR_INPUT), window);
         }
         HudKind::Done => {
-            // Emerald completion ring + crisp checkmark.
             paint_disc(cx, cy, 6.2, rgba(with_alpha(COLOR_RUN, 0x26)), window);
             paint_ring(cx, cy, 4.9, 6.3, 0.0, TAU, rgb(COLOR_RUN), window);
             let mut check = PathBuilder::stroke(px(1.6));
@@ -1359,17 +1818,17 @@ fn estimate_compact_width(rows: &[HudAgentRow], today_cost_usd: Option<f64>) -> 
         let step_extra = if primary.steps.is_empty() { 0.0 } else { 36.0 };
         let dots_extra = rows.len().saturating_sub(1).min(4) as f32 * 10.0
             + if rows.len() > 1 { 8.0 } else { 0.0 };
-        (110.0 + proj_chars * 7.2 + status_chars * 6.4 + step_extra + dots_extra)
-            .clamp(224.0, HUD_EXPANDED_W)
+        (104.0 + proj_chars * 7.0 + status_chars * 6.2 + step_extra + dots_extra)
+            .clamp(212.0, HUD_EXPANDED_W)
     } else if today_cost_usd.is_some_and(|c| c > 0.0) {
-        244.0
+        232.0
     } else {
-        196.0
+        152.0
     }
 }
 
 fn estimate_expanded_height(rows: &[HudAgentRow], expanded_steps: &BTreeSet<String>) -> f32 {
-    let header_h = 46.0;
+    let header_h = 40.0;
     if rows.is_empty() {
         return header_h + 78.0;
     }
@@ -1387,30 +1846,113 @@ fn estimate_expanded_height(rows: &[HudAgentRow], expanded_steps: &BTreeSet<Stri
     (header_h + body_h + 8.0).clamp(124.0, HUD_MAX_EXPANDED_H)
 }
 
-fn load_today_cost_usd() -> Option<f64> {
-    let config_path = crate::config::AppConfig::path().ok()?;
-    let (rates_path, cache_path) = usage_cache::paths_from_config(&config_path);
-    let scope_key = crate::usage::usage_scope_key(&crate::provider::session_sources(), &rates_path);
-    let cached = usage_cache::load_cache(&cache_path, &scope_key)?;
-    let today = usage_cache::current_local_date();
-    let cost = cached
-        .bundle
-        .week
-        .daily
-        .iter()
-        .find(|d| d.date == today)
-        .and_then(|d| d.estimated_cost_usd)
-        .or_else(|| {
-            let sum: f64 = cached
-                .bundle
-                .last_24h
-                .rows
-                .iter()
-                .filter_map(|r| r.estimated_cost_usd)
-                .sum();
-            (sum > 0.0).then_some(sum)
-        })?;
-    (cost.is_finite() && cost > 0.0).then_some(cost)
+fn load_hud_settings() -> HudSettings {
+    AppConfig::path()
+        .ok()
+        .and_then(|path| AppConfig::load(&path).ok())
+        .map(|cfg| cfg.hud)
+        .unwrap_or_default()
+}
+
+fn load_today_and_recent(
+    live_snap: Option<&LiveAgentSnapshot>,
+) -> (Option<f64>, Vec<HudRecentItem>) {
+    let mut recent: Vec<HudRecentItem> = Vec::new();
+    if let Some(snap) = live_snap {
+        for done in &snap.recent_completed {
+            let mut parts = Vec::new();
+            if let Some(agent) = done.agent.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(agent.to_string());
+            }
+            if done.duration_ms > 0 {
+                parts.push(format_duration_short(done.duration_ms));
+            }
+            if parts.is_empty() {
+                parts.push("Completed run".to_string());
+            }
+            recent.push(HudRecentItem {
+                provider_slug: done.provider_slug.clone(),
+                provider_name: done.provider_name.clone(),
+                project: done.project.clone(),
+                subline: parts.join(" · "),
+                last_seen_ms: done.completed_at_ms,
+            });
+        }
+    }
+
+    let cost = AppConfig::path().ok().and_then(|config_path| {
+        let (rates_path, cache_path) = usage_cache::paths_from_config(&config_path);
+        let scope_key =
+            crate::usage::usage_scope_key(&crate::provider::session_sources(), &rates_path);
+        let cached = usage_cache::load_cache(&cache_path, &scope_key)?;
+        let today = usage_cache::current_local_date();
+        let cost = cached
+            .bundle
+            .week
+            .daily
+            .iter()
+            .find(|d| d.date == today)
+            .and_then(|d| d.estimated_cost_usd)
+            .or_else(|| {
+                let sum: f64 = cached
+                    .bundle
+                    .last_24h
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.estimated_cost_usd)
+                    .sum();
+                (sum > 0.0).then_some(sum)
+            })
+            .filter(|c| c.is_finite() && *c > 0.0);
+
+        let mut sessions = cached.bundle.week.sessions;
+        sessions.sort_by_key(|b| std::cmp::Reverse(b.last_seen_ms));
+        for s in sessions.into_iter().take(6) {
+            let provider_name = provider_display(&s.provider);
+            let project = if s.project.trim().is_empty() {
+                provider_name.clone()
+            } else {
+                s.project
+            };
+            let mut parts = Vec::new();
+            if !s.primary_model.is_empty() {
+                parts.push(s.primary_model);
+            }
+            if let Some(c) = s.estimated_cost_usd.filter(|c| c.is_finite() && *c > 0.0) {
+                parts.push(format_cost((Some(c), s.cost_partial)));
+            }
+            if parts.is_empty() {
+                parts.push("Recent session".to_string());
+            }
+            recent.push(HudRecentItem {
+                provider_slug: s.provider,
+                provider_name,
+                project,
+                subline: parts.join(" · "),
+                last_seen_ms: s.last_seen_ms,
+            });
+        }
+        cost
+    });
+
+    recent.sort_by_key(|b| std::cmp::Reverse(b.last_seen_ms));
+    // Keep distinct recent entries (avoid showing back-to-back duplicate runs for same project).
+    let mut deduped: Vec<HudRecentItem> = Vec::new();
+    for item in recent {
+        let dup = deduped.iter().any(|existing| {
+            existing.provider_slug == item.provider_slug
+                && existing.project == item.project
+                && existing.last_seen_ms.abs_diff(item.last_seen_ms) < 60_000
+        });
+        if !dup {
+            deduped.push(item);
+            if deduped.len() >= 3 {
+                break;
+            }
+        }
+    }
+
+    (cost, deduped)
 }
 
 #[cfg(test)]

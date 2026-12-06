@@ -29,6 +29,7 @@ pub(crate) fn supported(provider: Provider) -> Option<&'static str> {
         Provider::Zed => Some("zed"),
         Provider::Crush => Some("crush"),
         Provider::Aider => Some("aider"),
+        Provider::T3Code => Some("t3-code"),
         Provider::ZCode => Some("zcode"),
         _ => None,
     }
@@ -53,6 +54,7 @@ pub(crate) fn is_supported_provider_slug(slug: &str) -> bool {
             | "zed"
             | "crush"
             | "aider"
+            | "t3-code"
             | "zcode"
     )
 }
@@ -147,7 +149,7 @@ pub(crate) fn expand_sources_with_base(
                 && source.root == home.join(".gemini").join("antigravity").join("brain")
             {
                 expanded.push(SessionSource {
-                    provider: Provider::Antigravity,
+                    provider: Provider::T3Code,
                     root: absolutize_path(
                         home.join(".t3")
                             .join("userdata")
@@ -157,6 +159,17 @@ pub(crate) fn expand_sources_with_base(
                     ),
                     store: SessionStore::LogFiles,
                 });
+            }
+            if source.provider == Provider::T3Code && source.store == SessionStore::Sqlite {
+                expanded.push(SessionSource {
+                    provider: Provider::T3Code,
+                    root: absolutize_path(
+                        source.root.join("providers").join("antigravity"),
+                        base_dir,
+                    ),
+                    store: SessionStore::LogFiles,
+                });
+                continue;
             }
             source.root = absolutize_path(source.root, base_dir);
         }
@@ -430,7 +443,7 @@ pub(crate) fn should_skip_dir(provider: &str, path: &Path) -> bool {
         return false;
     };
     match provider {
-        "antigravity" => {
+        "antigravity" | "t3-code" => {
             name.eq_ignore_ascii_case("browser_sandbox")
                 || name.eq_ignore_ascii_case("scratch")
                 || name.eq_ignore_ascii_case("steps")
@@ -464,7 +477,7 @@ pub(crate) fn is_matching_file(provider: &str, path: &Path, root: &Path) -> bool
                 || lower.ends_with(".jsonl.zstd")
         }
         "claude-code" | "copilot-cli" => lower.ends_with(".jsonl"),
-        "antigravity" => lower == "transcript.jsonl",
+        "antigravity" | "t3-code" => lower == "transcript.jsonl",
         "deepseek-harness" => lower == "session.v4.jsonl" || lower == "session.v4.jsonl.zstd",
         "gemini-cli" => {
             has_relative_ancestor(path, root, "chats")

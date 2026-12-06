@@ -1,10 +1,10 @@
-//! Lightweight Win32 top-edge dwell sensor for the Dynamic Island HUD.
+//! Lifecycle manager and dwell geometry for the Top-Edge Dynamic Island HUD.
 //!
-//! When the HUD is enabled, this background thread watches cursor position every
-//! ~40ms with negligible CPU cost and spawns `discodex --hud` once the cursor
-//! rests in the top-center bezel (`~280px × 6px` on the active monitor) for
-//! `hover_delay_ms`. Automatically suppresses during fullscreen apps/games and
-//! while a mouse button is held (e.g., Windows Snap window dragging).
+//! When `hud.enabled` is true, keeps a single warm, click-through `--hud`
+//! process alive so the top-center `3px` bezel lip is immediately responsive
+//! with zero cold-start latency. Signals `Local\Discodex.Hud.Peek` for brief
+//! auto-peeks when an agent finishes or waits on user input, and closes the HUD
+//! cleanly when disabled or when the tray exits.
 
 use std::{
     sync::{
@@ -15,23 +15,9 @@ use std::{
     time::Duration,
 };
 
-use windows::Win32::{
-    Foundation::POINT,
-    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
-    UI::{
-        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
-        Shell::{
-            QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-            SHQueryUserNotificationState,
-        },
-        WindowsAndMessaging::GetCursorPos,
-    },
-};
-
 use crate::config::HudSettings;
 
-const POLL_ENABLED_MS: u64 = 40;
-const POLL_DISABLED_MS: u64 = 250;
+const SUPERVISOR_POLL_MS: u64 = 400;
 const HOT_ZONE_HALF_WIDTH_PX: i32 = 140;
 const HOT_ZONE_HEIGHT_PX: i32 = 6;
 const MIN_DWELL_MS: u64 = 120;
@@ -63,7 +49,7 @@ impl SharedHudConfig {
     }
 }
 
-/// Handle to the background top-edge dwell sensor owned by `worker_loop`.
+/// Handle to the background HUD supervisor owned by `worker_loop`.
 pub struct HudSensor {
     shared: Arc<SharedHudConfig>,
     thread: Option<JoinHandle<()>>,
@@ -74,14 +60,17 @@ impl HudSensor {
         let shared = Arc::new(SharedHudConfig::from_settings(settings));
         let worker_shared = Arc::clone(&shared);
         let thread = thread::Builder::new()
-            .name("discodex-hud-sensor".into())
-            .spawn(move || sensor_loop(&worker_shared))
+            .name("discodex-hud-supervisor".into())
+            .spawn(move || supervisor_loop(&worker_shared))
             .ok();
         Self { shared, thread }
     }
 
     pub fn update(&self, settings: &HudSettings) {
         self.shared.update(settings);
+        if !settings.enabled {
+            crate::dashboard::close_hud_window();
+        }
     }
 
     /// Triggers a non-activating brief HUD peek when an agent finishes or needs user input.
@@ -91,10 +80,9 @@ impl HudSensor {
         {
             return;
         }
-        if is_suppressed() || crate::dashboard::is_hud_open() {
-            return;
-        }
-        if let Err(error) = crate::dashboard::show_hud(true) {
+        if crate::dashboard::is_hud_open() {
+            crate::dashboard::signal_hud_peek();
+        } else if let Err(error) = crate::dashboard::show_hud(true) {
             crate::log_line(&format!("Could not show HUD auto-peek: {error}"));
         }
     }
@@ -103,71 +91,29 @@ impl HudSensor {
 impl Drop for HudSensor {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
+        crate::dashboard::close_hud_window();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
     }
 }
 
-fn sensor_loop(shared: &SharedHudConfig) {
-    let mut tracker = EdgeDwellTracker::new();
+fn supervisor_loop(shared: &SharedHudConfig) {
+    let mut last_spawn_ms = i64::MIN / 4;
     while !shared.stop.load(Ordering::Relaxed) {
-        if !shared.enabled.load(Ordering::Relaxed) {
-            tracker.reset();
-            thread::sleep(Duration::from_millis(POLL_DISABLED_MS));
-            continue;
+        if shared.enabled.load(Ordering::Relaxed) {
+            let now = crate::now_ms();
+            if !crate::dashboard::is_hud_open() && now.saturating_sub(last_spawn_ms) >= 1_500 {
+                last_spawn_ms = now;
+                if let Err(error) = crate::dashboard::show_hud(false) {
+                    crate::log_line(&format!("Could not start top-edge HUD: {error}"));
+                }
+            }
+        } else if crate::dashboard::is_hud_open() {
+            crate::dashboard::close_hud_window();
         }
-
-        let delay_ms = shared.hover_delay_ms.load(Ordering::Relaxed);
-        let hud_open = crate::dashboard::is_hud_open();
-        let suppressed = is_suppressed();
-        let in_zone = !suppressed && !hud_open && cursor_in_top_center_hot_zone();
-
-        if tracker.tick(in_zone, suppressed, hud_open, crate::now_ms(), delay_ms)
-            && let Err(error) = crate::dashboard::show_hud(false)
-        {
-            crate::log_line(&format!("Could not show top-edge HUD: {error}"));
-        }
-
-        thread::sleep(Duration::from_millis(POLL_ENABLED_MS));
+        thread::sleep(Duration::from_millis(SUPERVISOR_POLL_MS));
     }
-}
-
-fn is_suppressed() -> bool {
-    unsafe {
-        if GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 {
-            return true;
-        }
-        if let Ok(state) = SHQueryUserNotificationState()
-            && matches!(
-                state,
-                QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
-            )
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn cursor_in_top_center_hot_zone() -> bool {
-    let mut pt = POINT::default();
-    if unsafe { GetCursorPos(&mut pt) }.is_err() {
-        return false;
-    }
-    let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-    if monitor.is_invalid() {
-        return false;
-    }
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        return false;
-    }
-    let rc = info.rcMonitor;
-    is_in_hot_zone(pt.x, pt.y, rc.left, rc.top, rc.right)
 }
 
 pub(crate) fn is_in_hot_zone(x: i32, y: i32, left: i32, top: i32, right: i32) -> bool {
@@ -194,9 +140,12 @@ impl EdgeDwellTracker {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
-        self.dwell_start_ms = None;
-        self.armed = true;
+    pub(crate) fn progress(&self, now_ms: i64, delay_ms: u64) -> f32 {
+        let Some(start) = self.dwell_start_ms else {
+            return 0.0;
+        };
+        let threshold = delay_ms.clamp(MIN_DWELL_MS, MAX_DWELL_MS) as f32;
+        (now_ms.saturating_sub(start).max(0) as f32 / threshold).clamp(0.0, 1.0)
     }
 
     pub(crate) fn tick(
@@ -262,7 +211,9 @@ mod tests {
         // Quick fly-by (300ms < 480ms): never fires.
         assert!(!tracker.tick(true, false, false, 1_000, 480));
         assert!(!tracker.tick(true, false, false, 1_300, 480));
+        assert!(tracker.progress(1_300, 480) > 0.5);
         assert!(!tracker.tick(false, false, false, 1_350, 480));
+        assert_eq!(tracker.progress(1_350, 480), 0.0);
 
         // Sustained dwell (480ms): fires once.
         assert!(!tracker.tick(true, false, false, 2_000, 480));

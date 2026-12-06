@@ -123,6 +123,46 @@ pub struct LiveAgentTracker {
 }
 
 impl LiveAgentTracker {
+    /// Seeds `recent_completed` from an existing `live-agents.json` on disk so
+    /// tray restarts preserve recent completed runs without resurrecting stale actives.
+    pub fn from_existing(path: &Path) -> Self {
+        let mut recent_completed = load_live_snapshot(path)
+            .map(|snap| snap.recent_completed)
+            .unwrap_or_default();
+        recent_completed.truncate(MAX_RECENT_COMPLETED);
+        Self {
+            recent_completed,
+            ..Self::default()
+        }
+    }
+
+    /// Merges historical completed runs (e.g. cold-start T3 Code history) into
+    /// `recent_completed` under current privacy rules without emitting alerts.
+    pub fn seed_history(&mut self, entries: Vec<CompletedAgentEntry>, privacy: &PrivacySettings) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for entry in entries {
+            let redacted = entry.redacted(privacy);
+            let duplicate = self.recent_completed.iter().any(|existing| {
+                existing.provider_slug == redacted.provider_slug
+                    && existing.project == redacted.project
+                    && existing.completed_at_ms.abs_diff(redacted.completed_at_ms) < 5_000
+            });
+            if !duplicate {
+                self.recent_completed.push(redacted);
+                changed = true;
+            }
+        }
+        if changed {
+            self.recent_completed
+                .sort_by_key(|b| std::cmp::Reverse(b.completed_at_ms));
+            self.recent_completed.truncate(MAX_RECENT_COMPLETED);
+            self.pending_publish = true;
+        }
+    }
+
     /// Updates tracker state from the current active list and explicit completion transitions.
     ///
     /// Callers must call [`Self::mark_published`] after persisting the returned snapshot so

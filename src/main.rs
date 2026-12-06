@@ -397,8 +397,8 @@ fn worker_loop(
     usage_preloader: Option<usage_cache::UsagePreloaderHandle>,
 ) {
     let mut activity = ActivityState::default();
-    let mut live_tracker = live_agents::LiveAgentTracker::default();
     let live_path = live_agents::live_snapshot_path(&config_path);
+    let mut live_tracker = live_agents::LiveAgentTracker::from_existing(&live_path);
     let mut schedule = Schedule::new(&session_sources);
     let mut ingestion = Ingestion::new(session_sources);
     let mut effective_application_ids = config.effective_discord_application_ids();
@@ -407,6 +407,13 @@ fn worker_loop(
     let startup_now = now_ms();
     activity.expire_terminal_candidates(startup_now);
     activity.discard_stale_active(startup_now, SESSION_ACTIVE_TIMEOUT_MS);
+    let mut historical_completed = activity.take_completed_live_agents();
+    for source in ingestion.sources() {
+        if source.provider == Provider::T3Code {
+            historical_completed.extend(sources::t3_code::recent_completed_runs(&source.root, 12));
+        }
+    }
+    live_tracker.seed_history(historical_completed, &config.privacy);
     activity.clear_bootstrap_completion_state();
     log_line(&format!(
         "read historical logs. Initial presence: {:?}",

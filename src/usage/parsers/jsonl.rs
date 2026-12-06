@@ -271,18 +271,35 @@ pub(super) fn parse_claude_file(path: &Path) -> io::Result<ParsedFile> {
 
 fn antigravity_session_id(path: &Path, root: &Path) -> String {
     if let Ok(rel) = path.strip_prefix(root) {
-        let mut comps = rel.components();
-        if let (Some(first), Some(_)) = (comps.next(), comps.next()) {
-            let s = first.as_os_str().to_string_lossy().to_string();
-            if !s.is_empty() && s.len() <= 256 {
-                return s;
-            }
+        let parts: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        // T3 Code nests transcripts at `<profile_hash>/antigravity-acp/brain/<conversation_id>/...`;
+        // extract `<conversation_id>` after `brain` so each thread stays its own session.
+        if let Some(brain_idx) = parts.iter().position(|p| p.eq_ignore_ascii_case("brain"))
+            && let Some(conv_id) = parts.get(brain_idx + 1)
+            && parts.len() > brain_idx + 2
+            && !conv_id.is_empty()
+            && conv_id.len() <= 256
+        {
+            return conv_id.clone();
+        }
+        if parts.len() >= 2 && !parts[0].is_empty() && parts[0].len() <= 256 {
+            return parts[0].clone();
         }
     }
     "antigravity-session".to_owned()
 }
 
-pub(super) fn parse_antigravity_file(path: &Path, root: &Path) -> io::Result<ParsedFile> {
+pub(super) fn parse_antigravity_file(
+    path: &Path,
+    root: &Path,
+    provider: &str,
+) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
     let reader = BufReader::new(File::open(path)?.take(MAX_FILE_BYTES + 1));
     let session = antigravity_session_id(path, root);
@@ -291,7 +308,7 @@ pub(super) fn parse_antigravity_file(path: &Path, root: &Path) -> io::Result<Par
     let mut warnings = std::mem::take(&mut parsed.warnings);
     for_each_jsonl_value(
         reader,
-        "antigravity",
+        provider,
         &mut warnings,
         |sequence, value, warnings| {
             if !parsed.session_projects.contains_key(&session) {
@@ -329,8 +346,8 @@ pub(super) fn parse_antigravity_file(path: &Path, root: &Path) -> io::Result<Par
             }
             if parsed.records.len() >= MAX_RECORDS {
                 warnings.insert(format!(
-                "antigravity metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."
-            ));
+                    "{provider} metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."
+                ));
                 return false;
             }
             let cached = number(&value, "cache_read_tokens");
@@ -800,4 +817,36 @@ pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
     };
     parsed.warnings = warnings;
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_session_id_extracts_conversation_uuid_for_t3_code_and_standalone() {
+        let t3_root = Path::new(r"C:\Users\PC\.t3\userdata\providers\antigravity");
+        let t3_conv_a = t3_root.join(
+            r"ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32\antigravity-acp\brain\aebabebe-f15d-4b30-9b42-4601edeac78f\.system_generated\logs\transcript.jsonl",
+        );
+        let t3_conv_b = t3_root.join(
+            r"ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32\antigravity-acp\brain\11111111-2222-3333-4444-555555555555\.system_generated\logs\transcript.jsonl",
+        );
+        assert_eq!(
+            antigravity_session_id(&t3_conv_a, t3_root),
+            "aebabebe-f15d-4b30-9b42-4601edeac78f"
+        );
+        assert_eq!(
+            antigravity_session_id(&t3_conv_b, t3_root),
+            "11111111-2222-3333-4444-555555555555"
+        );
+
+        let ag_root = Path::new(r"C:\Users\PC\.gemini\antigravity\brain");
+        let ag_conv = ag_root
+            .join(r"d4c6dbde-4628-46be-935e-64a5b4c7eb79\.system_generated\logs\transcript.jsonl");
+        assert_eq!(
+            antigravity_session_id(&ag_conv, ag_root),
+            "d4c6dbde-4628-46be-935e-64a5b4c7eb79"
+        );
+    }
 }

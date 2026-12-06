@@ -30,7 +30,7 @@ min_duration_secs = 30
 
 [hud]
 enabled = true
-hover_delay_ms = 480
+hover_delay_ms = 240
 auto_peek = true
 
 [budgets]
@@ -133,7 +133,7 @@ During reload, omitted fields retain their current values. An empty or partially
 | Setting | Default | Behavior |
 | --- | --- | --- |
 | `enabled` | `true` | Enable the top-edge bezel dwell sensor for the Dynamic Island HUD (`--hud`). Can also be toggled from the tray menu (**Top-Edge HUD**). |
-| `hover_delay_ms` | `480` | How long (in milliseconds, clamped to `120..=2000`) the cursor must rest on the top-center monitor bezel before the HUD glides down. |
+| `hover_delay_ms` | `240` | How long (in milliseconds, clamped to `120..=2000`) the cursor must rest on the top-center monitor bezel before the HUD glides down. |
 | `auto_peek` | `true` | Briefly glide down a non-activating 3-second peek when a run finishes or enters `Needs input`. Suppressed automatically during fullscreen apps or mouse drags. |
 
 ### `[budgets]`

@@ -340,6 +340,11 @@ impl Dashboard {
                         .child(render_live_view(
                             LiveViewParams {
                                 snapshot: self.live_snapshot.as_ref(),
+                                recent_sessions: self
+                                    .bundle
+                                    .as_ref()
+                                    .map(|b| b.week.sessions.as_slice())
+                                    .unwrap_or(&[]),
                                 assets: &self.assets,
                                 notify_on_complete: self
                                     .presence
