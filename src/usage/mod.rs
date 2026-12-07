@@ -10,7 +10,8 @@ mod types;
 mod tests;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    hash::{Hash, Hasher},
     io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -128,6 +129,47 @@ use self::{
     types::MAX_LINE_BYTES,
 };
 
+/// Outcome of a conditional incremental usage scan.
+pub enum IncrementalScanOutcome {
+    Cancelled,
+    Unchanged,
+    Updated(Box<UsageBundle>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SummariesSignature {
+    sources_fingerprint: String,
+    archive_revision: u64,
+    rates_exists: bool,
+    rates_bytes: u64,
+    rates_modified: Option<SystemTime>,
+}
+
+type SummaryKey = (bool, String, String);
+
+fn session_summary_hash(s: &SessionSummary) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.archived.hash(&mut hasher);
+    s.provider.hash(&mut hasher);
+    s.session_id.hash(&mut hasher);
+    s.project.hash(&mut hasher);
+    s.primary_model.hash(&mut hasher);
+    s.effort.hash(&mut hasher);
+    s.started_at_ms.hash(&mut hasher);
+    s.last_seen_ms.hash(&mut hasher);
+    s.task_time_ms.hash(&mut hasher);
+    s.requests.hash(&mut hasher);
+    s.input_tokens.hash(&mut hasher);
+    s.cached_input_tokens.hash(&mut hasher);
+    s.cache_write_tokens.hash(&mut hasher);
+    s.output_tokens.hash(&mut hasher);
+    s.reasoning_tokens.hash(&mut hasher);
+    s.estimated_cost_usd.map(f64::to_bits).hash(&mut hasher);
+    s.cache_savings_usd.map(f64::to_bits).hash(&mut hasher);
+    s.cost_partial.hash(&mut hasher);
+    hasher.finish()
+}
+
 pub struct UsageScanner {
     sources: Vec<SessionSource>,
     rates_path: PathBuf,
@@ -135,6 +177,8 @@ pub struct UsageScanner {
     scope_key: String,
     cache: BTreeMap<(String, PathBuf), CachedFile>,
     store: Option<UsageStore>,
+    last_summaries_sig: Option<SummariesSignature>,
+    last_written_summaries: Option<HashMap<SummaryKey, u64>>,
     #[cfg(test)]
     last_disk_parses: usize,
 }
@@ -164,6 +208,8 @@ impl UsageScanner {
             scope_key,
             cache: BTreeMap::new(),
             store,
+            last_summaries_sig: None,
+            last_written_summaries: None,
             #[cfg(test)]
             last_disk_parses: 0,
         }
@@ -191,8 +237,41 @@ impl UsageScanner {
     }
 
     /// Scans all four usage periods in a single pass, aborting early if `cancel` is set.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn scan_all_periods_cancellable(&mut self, cancel: &AtomicBool) -> Option<UsageBundle> {
         self.scan_all_periods_at(now_ms(), Some(cancel))
+    }
+
+    /// Scans sources incrementally and short-circuits aggregation, SQLite summary writes,
+    /// and cache publication when `sources_fingerprint` and `archive_revision` match
+    /// `unchanged_if` and `force_rebuild` is false.
+    pub fn scan_all_periods_incremental(
+        &mut self,
+        cancel: &AtomicBool,
+        unchanged_if: Option<(&str, u64)>,
+        force_rebuild: bool,
+    ) -> IncrementalScanOutcome {
+        let Some(prepared) = self.prepare_scan(Some(cancel)) else {
+            return IncrementalScanOutcome::Cancelled;
+        };
+        if is_cancelled(Some(cancel)) {
+            return IncrementalScanOutcome::Cancelled;
+        }
+        let current_archive_rev = self
+            .store
+            .as_ref()
+            .map_or(0, UsageStore::archive_revision);
+        if !force_rebuild
+            && let Some((prev_fp, prev_rev)) = unchanged_if
+            && prepared.sources_fingerprint.as_deref() == Some(prev_fp)
+            && current_archive_rev == prev_rev
+        {
+            return IncrementalScanOutcome::Unchanged;
+        }
+        let Some(bundle) = self.finalize_bundle(now_ms(), &prepared, Some(cancel)) else {
+            return IncrementalScanOutcome::Cancelled;
+        };
+        IncrementalScanOutcome::Updated(Box::new(bundle))
     }
 
     /// Snapshots all currently live sessions into the local SQLite archive so they
@@ -223,6 +302,8 @@ impl UsageScanner {
             .expect("uncancelled bundle build must succeed");
         if let Some(store) = self.store.as_mut() {
             let _ = store.replace_session_summaries(&bundle.all.sessions);
+            self.last_written_summaries = None;
+            self.last_summaries_sig = None;
         }
         Ok(bundle)
     }
@@ -232,6 +313,8 @@ impl UsageScanner {
     pub fn purge_archive(&mut self) -> io::Result<UsageBundle> {
         let store = self.ensure_store()?;
         store.purge_archive()?;
+        self.last_written_summaries = None;
+        self.last_summaries_sig = None;
         Ok(self.scan_all_periods())
     }
 
@@ -278,6 +361,15 @@ impl UsageScanner {
         if is_cancelled(cancel) {
             return None;
         }
+        self.finalize_bundle(refreshed_at_ms, &prepared, cancel)
+    }
+
+    fn finalize_bundle(
+        &mut self,
+        refreshed_at_ms: i64,
+        prepared: &PreparedScan,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<UsageBundle> {
         let (archived, last_saved_at_ms, archive_revision) = self.load_archive_state();
         let claude_records = reconcile_claude(&self.cache, &archived);
         let (sessions, saved_only_sessions) =
@@ -288,9 +380,50 @@ impl UsageScanner {
             last_saved_at_ms,
             archive_revision,
         };
-        let bundle = build_bundle(&sessions, refreshed_at_ms, &prepared, &archive, cancel)?;
-        if let Some(store) = self.store.as_mut() {
-            let _ = store.replace_session_summaries(&bundle.all.sessions);
+        let bundle = build_bundle(&sessions, refreshed_at_ms, prepared, &archive, cancel)?;
+        let (rates_exists, rates_bytes, rates_modified) = std::fs::metadata(&self.rates_path)
+            .map_or((false, 0, None), |m| (true, m.len(), m.modified().ok()));
+        let next_sig = prepared
+            .sources_fingerprint
+            .as_ref()
+            .map(|fp| SummariesSignature {
+                sources_fingerprint: fp.clone(),
+                archive_revision,
+                rates_exists,
+                rates_bytes,
+                rates_modified,
+            });
+        let summaries_unchanged = next_sig.is_some() && next_sig == self.last_summaries_sig;
+        if !summaries_unchanged && let Some(store) = self.store.as_mut() {
+            let mut next_hashes = HashMap::with_capacity(bundle.all.sessions.len());
+            for s in &bundle.all.sessions {
+                let key = (s.archived, s.provider.clone(), s.session_id.clone());
+                next_hashes.insert(key, session_summary_hash(s));
+            }
+            let write_ok = if let Some(prev) = &self.last_written_summaries {
+                let upserts: Vec<&SessionSummary> = bundle
+                    .all
+                    .sessions
+                    .iter()
+                    .filter(|s| {
+                        let key = (s.archived, s.provider.clone(), s.session_id.clone());
+                        let next_h = next_hashes.get(&key).copied();
+                        prev.get(&key).copied() != next_h
+                    })
+                    .collect();
+                let deletes: Vec<SummaryKey> = prev
+                    .keys()
+                    .filter(|key| !next_hashes.contains_key(*key))
+                    .cloned()
+                    .collect();
+                store.sync_session_summaries_delta(&upserts, &deletes).is_ok()
+            } else {
+                store.replace_session_summaries(&bundle.all.sessions).is_ok()
+            };
+            if write_ok {
+                self.last_written_summaries = Some(next_hashes);
+                self.last_summaries_sig = next_sig;
+            }
         }
         Some(bundle)
     }

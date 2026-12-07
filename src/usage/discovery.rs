@@ -340,6 +340,36 @@ pub(crate) fn collect_source(
     };
     let mut pending = vec![(source.root.clone(), 0usize)];
     while let Some((directory, depth)) = pending.pop() {
+        // At max depth for Aider, probe `.aider.chat.history.md` directly with 1 stat
+        // instead of enumerating every source file inside every workspace subdirectory.
+        if provider == "aider" && depth == max_depth {
+            let candidate = directory.join(".aider.chat.history.md");
+            if let Ok(meta) = fs::metadata(&candidate)
+                && meta.is_file()
+            {
+                *entries += 1;
+                if *entries > MAX_ENTRIES {
+                    warnings.insert(format!(
+                        "Coverage traversal capped at {MAX_ENTRIES} directory entries."
+                    ));
+                    return;
+                }
+                files.insert(
+                    (provider.to_owned(), candidate),
+                    DiscoveredSource {
+                        fingerprint: Fingerprint {
+                            bytes: meta.len(),
+                            modified: meta.modified().ok(),
+                            extra_bytes: 0,
+                            extra_modified: None,
+                        },
+                        root: source.root.clone(),
+                        store: source.store,
+                    },
+                );
+            }
+            continue;
+        }
         let children = match fs::read_dir(directory) {
             Ok(children) => children,
             Err(_) => {
@@ -385,6 +415,60 @@ pub(crate) fn collect_source(
             }
             let child_path = child.path();
             if kind.is_dir() && depth < max_depth && !should_skip_dir(provider, &child_path) {
+                if matches!(provider, "antigravity" | "t3-code") {
+                    let is_sysgen = child_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(".system_generated"));
+                    if is_sysgen {
+                        let candidate = child_path.join("logs").join("transcript.jsonl");
+                        if let Ok(meta) = fs::metadata(&candidate)
+                            && meta.is_file()
+                        {
+                            files.insert(
+                                (provider.to_owned(), candidate),
+                                DiscoveredSource {
+                                    fingerprint: Fingerprint {
+                                        bytes: meta.len(),
+                                        modified: meta.modified().ok(),
+                                        extra_bytes: 0,
+                                        extra_modified: None,
+                                    },
+                                    root: source.root.clone(),
+                                    store: source.store,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    // For standard Antigravity conversation folders under `brain/`, probe
+                    // `.system_generated/logs/transcript.jsonl` directly instead of calling
+                    // `read_dir` on thousands of artifact/step/media directories.
+                    if provider == "antigravity" && depth == 0 {
+                        let sysgen = child_path.join(".system_generated");
+                        if sysgen.is_dir() {
+                            let candidate = sysgen.join("logs").join("transcript.jsonl");
+                            if let Ok(meta) = fs::metadata(&candidate)
+                                && meta.is_file()
+                            {
+                                files.insert(
+                                    (provider.to_owned(), candidate),
+                                    DiscoveredSource {
+                                        fingerprint: Fingerprint {
+                                            bytes: meta.len(),
+                                            modified: meta.modified().ok(),
+                                            extra_bytes: 0,
+                                            extra_modified: None,
+                                        },
+                                        root: source.root.clone(),
+                                        store: source.store,
+                                    },
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                }
                 pending.push((child_path, depth + 1));
                 continue;
             }
@@ -447,6 +531,16 @@ pub(crate) fn should_skip_dir(provider: &str, path: &Path) -> bool {
             name.eq_ignore_ascii_case("browser_sandbox")
                 || name.eq_ignore_ascii_case("scratch")
                 || name.eq_ignore_ascii_case("steps")
+                || name.eq_ignore_ascii_case("chunks")
+                || name.eq_ignore_ascii_case("media")
+                || name.eq_ignore_ascii_case("messages")
+                || name.eq_ignore_ascii_case("tasks")
+                || name.eq_ignore_ascii_case("subagents")
+                || name.eq_ignore_ascii_case("swarm")
+                || name.eq_ignore_ascii_case("browser_evidence")
+                || name.eq_ignore_ascii_case("screenshots")
+                || name.eq_ignore_ascii_case(".user_uploaded")
+                || name.eq_ignore_ascii_case(".tempmediaStorage")
                 || name.eq_ignore_ascii_case("cache")
                 || name.eq_ignore_ascii_case("bin")
                 || name.eq_ignore_ascii_case("builtin")

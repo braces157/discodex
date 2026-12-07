@@ -29,16 +29,18 @@ use windows::{
 use crate::{
     config::AppConfig,
     provider::SessionSource,
-    usage::{UsageBundle, UsageScanner, current_hour_start_ms, usage_scope_key},
+    usage::{
+        IncrementalScanOutcome, UsageBundle, UsageScanner, current_hour_start_ms, usage_scope_key,
+    },
 };
 
 pub const CACHE_SCHEMA_VERSION: u32 = 5;
 pub const CACHE_FILE_NAME: &str = "usage-cache.json";
 pub const RATES_FILE_NAME: &str = "usage-rates.toml";
 
-pub const DIRTY_DEBOUNCE: Duration = Duration::from_secs(5);
-pub const DIRTY_MAX_WAIT: Duration = Duration::from_secs(20);
-pub const PERIODIC_REFRESH: Duration = Duration::from_secs(180);
+pub const DIRTY_DEBOUNCE: Duration = Duration::from_secs(30);
+pub const DIRTY_MAX_WAIT: Duration = Duration::from_secs(90);
+pub const PERIODIC_REFRESH: Duration = Duration::from_secs(300);
 pub const FRESH_CACHE_MAX_AGE_MS: i64 = 10_000;
 const MAX_WAIT_SLICE: Duration = Duration::from_secs(30);
 const CACHE_LOCK_TIMEOUT_MS: u32 = 2_000;
@@ -307,7 +309,45 @@ fn is_under_win_dir(path: &Path, dir: &Path) -> bool {
     p.starts_with(&prefix)
 }
 
+fn is_ignored_noise_path(path: &Path) -> bool {
+    let lower = normalized_win_path(path);
+    let file_name = lower.rsplit('\\').next().unwrap_or("");
+    if file_name.ends_with("-shm")
+        || file_name.ends_with(".tmp")
+        || file_name.ends_with(".lock")
+        || file_name.ends_with(".trace.ndjson")
+        || file_name == "transcript_full.jsonl"
+    {
+        return true;
+    }
+    let mut prev_system_generated = false;
+    for segment in lower.split('\\') {
+        if matches!(
+            segment,
+            "browser_sandbox"
+                | "scratch"
+                | "steps"
+                | "chunks"
+                | "media"
+                | "subagents"
+                | "swarm"
+                | ".tempmediastorage"
+                | ".user_uploaded"
+                | "browser_evidence"
+                | "screenshots"
+        ) {
+            return true;
+        }
+        if prev_system_generated && matches!(segment, "messages" | "tasks") {
+            return true;
+        }
+        prev_system_generated = segment == ".system_generated";
+    }
+    false
+}
+
 /// Classifies filesystem notifications, ignoring Discodex's own config/log/cache artifacts
+/// and non-usage noise files (SQLite `-shm`, temp/lock/trace files, Antigravity scratch/steps/chunks)
 /// while escalating `usage-rates.toml` updates and external session directory writes.
 pub fn classify_changed_paths(
     paths: &[PathBuf],
@@ -321,6 +361,9 @@ pub fn classify_changed_paths(
             return PathChange::RatesChanged;
         }
         if config_dir.is_some_and(|dir| is_under_win_dir(path, dir)) {
+            continue;
+        }
+        if is_ignored_noise_path(path) {
             continue;
         }
         dirty = true;
@@ -516,7 +559,7 @@ impl UsagePreloaderHandle {
                 || !state.has_completed_scan
                 || state
                     .last_scan_completed_at
-                    .is_none_or(|t| t.elapsed() >= DIRTY_DEBOUNCE)
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(FRESH_CACHE_MAX_AGE_MS as u64))
                 || rates_fingerprint(&self.rates_path) != state.last_scan_rates
                 || current_local_date() != state.last_scan_local_date
                 || current_hour_start_ms(crate::now_ms()) != state.last_scan_hour_start_ms
@@ -679,9 +722,25 @@ fn run_preloader_loop(
 ) {
     set_current_thread_below_normal();
     let mut scanner = UsageScanner::new(sources, rates_path.clone());
-    let mut generation = load_cache(&cache_path, &scope_key).map_or(0, |c| c.generation);
+    let existing_cache = load_cache(&cache_path, &scope_key);
+    let mut generation = existing_cache.as_ref().map_or(0, |c| c.generation);
+    let mut last_published_sources_fp: Option<String> = existing_cache
+        .as_ref()
+        .and_then(|c| c.bundle.sources_fingerprint.clone());
+    let mut last_published_archive_rev: Option<u64> = existing_cache
+        .as_ref()
+        .map(|c| c.bundle.all.archive.archive_revision);
+    let mut last_published_rates_fp: Option<RatesFingerprint> = existing_cache
+        .as_ref()
+        .map(|c| c.rates_fingerprint.clone());
+    let mut last_published_date: Option<String> = existing_cache
+        .as_ref()
+        .map(|c| c.local_date.clone());
+    let mut last_published_hour_ms: Option<i64> = existing_cache
+        .as_ref()
+        .and_then(|c| current_hour_start_ms(c.bundle.refreshed_at_ms()));
 
-    let run_scan = |scanner: &mut UsageScanner, generation: &mut u64| -> Instant {
+    let mut run_scan = |scanner: &mut UsageScanner, generation: &mut u64| -> Instant {
         {
             let mut state = shared
                 .lock()
@@ -690,14 +749,40 @@ fn run_preloader_loop(
         }
         let started = Instant::now();
         let rates_fp = rates_fingerprint(&rates_path);
+        let today = current_local_date();
+        let now_hour = current_hour_start_ms(crate::now_ms());
+        let force_rebuild = !cache_path.exists()
+            || last_published_rates_fp.as_ref() != Some(&rates_fp)
+            || last_published_date.as_deref() != Some(today.as_str())
+            || last_published_hour_ms != now_hour;
+        let unchanged_if = last_published_sources_fp
+            .as_deref()
+            .zip(last_published_archive_rev);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scanner.scan_all_periods_cancellable(&cancel)
+            scanner.scan_all_periods_incremental(&cancel, unchanged_if, force_rebuild)
         })) {
-            Ok(Some(bundle)) => {
+            Ok(IncrementalScanOutcome::Unchanged) => {
+                let mut state = shared
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.has_completed_scan = true;
+                state.last_scan_completed_at = Some(Instant::now());
+                state.last_scan_rates = rates_fp;
+                state.last_scan_local_date = today;
+                state.last_scan_hour_start_ms = now_hour;
+            }
+            Ok(IncrementalScanOutcome::Updated(bundle)) => {
+                let bundle = *bundle;
                 let fallback_refreshed_at_ms = bundle.refreshed_at_ms();
                 let fallback_date =
                     local_date_for_ms(fallback_refreshed_at_ms).unwrap_or_else(current_local_date);
-                let (applied_rates, applied_date, applied_refreshed_at_ms) = match publish_cache(
+                let (
+                    applied_rates,
+                    applied_date,
+                    applied_refreshed_at_ms,
+                    applied_sources_fp,
+                    applied_archive_rev,
+                ) = match publish_cache(
                     &cache_path,
                     &scope_key,
                     rates_fp.clone(),
@@ -716,6 +801,8 @@ fn run_preloader_loop(
                             cached.rates_fingerprint,
                             cached.local_date,
                             cached.bundle.refreshed_at_ms(),
+                            cached.bundle.sources_fingerprint,
+                            Some(cached.bundle.all.archive.archive_revision),
                         )
                     }
                     Ok(PublishOutcome::Superseded(existing)) => {
@@ -729,13 +816,21 @@ fn run_preloader_loop(
                             existing.rates_fingerprint,
                             existing.local_date,
                             existing.bundle.refreshed_at_ms(),
+                            existing.bundle.sources_fingerprint,
+                            Some(existing.bundle.all.archive.archive_revision),
                         )
                     }
                     Err(err) => {
                         crate::log_line(&format!("usage preloader failed to save cache: {err}"));
-                        (rates_fp, fallback_date, fallback_refreshed_at_ms)
+                        (rates_fp, fallback_date, fallback_refreshed_at_ms, None, None)
                     }
                 };
+                let applied_hour = current_hour_start_ms(applied_refreshed_at_ms);
+                last_published_sources_fp = applied_sources_fp;
+                last_published_archive_rev = applied_archive_rev;
+                last_published_rates_fp = Some(applied_rates.clone());
+                last_published_date = Some(applied_date.clone());
+                last_published_hour_ms = applied_hour;
                 let mut state = shared
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -743,9 +838,9 @@ fn run_preloader_loop(
                 state.last_scan_completed_at = Some(Instant::now());
                 state.last_scan_rates = applied_rates;
                 state.last_scan_local_date = applied_date;
-                state.last_scan_hour_start_ms = current_hour_start_ms(applied_refreshed_at_ms);
+                state.last_scan_hour_start_ms = applied_hour;
             }
-            Ok(None) => {}
+            Ok(IncrementalScanOutcome::Cancelled) => {}
             Err(_) => {
                 crate::log_line("usage preloader scan panicked; continuing");
             }
@@ -1003,6 +1098,43 @@ mod tests {
             ),
             PathChange::RatesChanged
         );
+
+        // SQLite `-shm` sidecars, temp/trace/lock files, and Antigravity scratch/steps/chunks
+        // must not mark the usage preloader dirty.
+        assert_eq!(
+            classify_changed_paths(
+                &[
+                    dir.0.join(".zcode/cli/db/db.sqlite-shm"),
+                    dir.0.join(".local/share/opencode/opencode.db-shm"),
+                    dir.0.join(".t3/userdata/server.trace.ndjson"),
+                    dir.0.join(".gemini/antigravity/brain/conv-1/.system_generated/steps/01/out.txt"),
+                    dir.0.join(".gemini/antigravity/brain/conv-1/.system_generated/logs/chunks/01.json"),
+                    dir.0.join(".gemini/antigravity/brain/conv-1/.system_generated/logs/transcript_full.jsonl"),
+                    dir.0.join(".gemini/antigravity/brain/conv-1/.system_generated/tasks/t1.log"),
+                ],
+                &config_path,
+                &rates_path
+            ),
+            PathChange::None
+        );
+
+        // Real transcript, WAL, and Cline/Roo `tasks/` writes still mark dirty.
+        assert_eq!(
+            classify_changed_paths(
+                &[dir.0.join(".gemini/antigravity/brain/conv-1/.system_generated/logs/transcript.jsonl")],
+                &config_path,
+                &rates_path
+            ),
+            PathChange::SessionDirty
+        );
+        assert_eq!(
+            classify_changed_paths(
+                &[dir.0.join("globalStorage/rooveterinaryinc.roo-cline/tasks/123/ui_messages.json")],
+                &config_path,
+                &rates_path
+            ),
+            PathChange::SessionDirty
+        );
     }
 
     #[test]
@@ -1148,18 +1280,18 @@ mod tests {
         let t0 = Instant::now();
         assert!(!dirty_scan_due(
             Some(t0),
-            Some(t0 + Duration::from_secs(19)),
-            t0 + Duration::from_secs(19)
+            Some(t0 + DIRTY_MAX_WAIT - Duration::from_secs(1)),
+            t0 + DIRTY_MAX_WAIT - Duration::from_secs(1)
         ));
         assert!(dirty_scan_due(
             Some(t0),
-            Some(t0 + Duration::from_secs(20)),
-            t0 + Duration::from_secs(20)
+            Some(t0 + DIRTY_MAX_WAIT),
+            t0 + DIRTY_MAX_WAIT
         ));
         assert!(dirty_scan_due(
             Some(t0),
             Some(t0 + Duration::from_secs(1)),
-            t0 + Duration::from_secs(6)
+            t0 + Duration::from_secs(1) + DIRTY_DEBOUNCE
         ));
     }
 
