@@ -17,7 +17,7 @@ use std::{
 
 use crate::config::HudSettings;
 
-const SUPERVISOR_POLL_MS: u64 = 400;
+const SUPERVISOR_POLL_MS: u64 = 1_500;
 const HOT_ZONE_HALF_WIDTH_PX: i32 = 140;
 const HOT_ZONE_HEIGHT_PX: i32 = 6;
 const MIN_DWELL_MS: u64 = 120;

@@ -55,6 +55,9 @@ const HUD_AUTO_PEEK_MS: u64 = 4_000;
 const HUD_RECENT_DONE_WINDOW_MS: i64 = 12_000;
 const HUD_REFRESH_INTERVAL_MS: u64 = 500;
 const HUD_CONFIG_REFRESH_MS: u64 = 3_000;
+const HUD_SUPPRESS_POLL_MS: u64 = 250;
+const HUD_RESTING_TICK_MS: u64 = 100;
+const HUD_RESTING_PULSE_MS: u64 = 200;
 const HUD_MAX_VISIBLE_AGENTS: usize = 6;
 const HUD_MAX_EXPANDED_H: f32 = 540.0;
 
@@ -265,11 +268,24 @@ struct HudView {
     focus_handle: FocusHandle,
     assets: Assets,
     monitor: HudMonitor,
+    config_path: Option<PathBuf>,
+    config_stamp: Option<usage_cache::CacheStamp>,
     live_path: Option<PathBuf>,
+    live_stamp: Option<usage_cache::CacheStamp>,
+    last_live_snap: Option<LiveAgentSnapshot>,
+    usage_cache_path: Option<PathBuf>,
+    usage_scope_key: Option<String>,
+    usage_stamp: Option<(usage_cache::CacheStamp, String)>,
+    cached_usage_cost: Option<f64>,
+    cached_usage_recent: Vec<HudRecentItem>,
     hud_settings: HudSettings,
     peek_event: Option<HudPeekEvent>,
     dwell: EdgeDwellTracker,
     dwell_progress: f32,
+    resting_in_zone: bool,
+    cached_suppressed: bool,
+    last_suppressed_check: Instant,
+    last_resting_pulse: Instant,
     rows: Vec<HudAgentRow>,
     recent_history: Vec<HudRecentItem>,
     today_cost_usd: Option<f64>,
@@ -297,18 +313,50 @@ struct HudView {
 
 impl HudView {
     fn new(_window: &mut Window, cx: &mut Context<Self>, monitor: HudMonitor, peek: bool) -> Self {
+        let config_path = AppConfig::path().ok();
+        let config_stamp = config_path
+            .as_deref()
+            .and_then(usage_cache::cache_file_stamp);
+        let hud_settings = config_path
+            .as_deref()
+            .and_then(|path| AppConfig::load(path).ok())
+            .map(|cfg| cfg.hud)
+            .unwrap_or_default();
+        let (usage_cache_path, usage_scope_key) = config_path
+            .as_deref()
+            .map(|cfg| {
+                let (rates_path, cache_path) = usage_cache::paths_from_config(cfg);
+                let scope_key =
+                    crate::usage::usage_scope_key(&crate::provider::session_sources(), &rates_path);
+                (Some(cache_path), Some(scope_key))
+            })
+            .unwrap_or((None, None));
         let live_path = live_agents::resolve_default_live_path().ok();
-        let hud_settings = load_hud_settings();
+        let live_stamp = live_path.as_deref().and_then(usage_cache::cache_file_stamp);
         let now_ms = crate::now_ms();
-        let live_snap = live_path
+        let last_live_snap = live_path
             .as_deref()
             .and_then(|path| live_agents::try_load_live_snapshot_checked(path).ok());
-        let rows = live_snap
+        let rows = last_live_snap
             .as_ref()
             .map(|snap| build_hud_rows(snap, now_ms, peek))
             .unwrap_or_default();
-        let (loaded_cost, recent_history) = load_today_and_recent(live_snap.as_ref());
-        let today_cost_usd = loaded_cost.flatten();
+        let today = usage_cache::current_local_date();
+        let (cached_usage_cost, cached_usage_recent, usage_stamp) = match (
+            usage_cache_path.as_deref(),
+            usage_scope_key.as_deref(),
+        ) {
+            (Some(cache_path), Some(scope_key)) => {
+                let (loaded, stamp) = usage_cache::load_cache_with_stamp(cache_path, scope_key);
+                let (cost, recent) = loaded
+                    .map(|cached| extract_usage_cost_and_recent(cached, &today))
+                    .unwrap_or((None, Vec::new()));
+                (cost, recent, stamp.map(|s| (s, today)))
+            }
+            _ => (None, Vec::new(), None),
+        };
+        let recent_history = merge_recent_history(last_live_snap.as_ref(), &cached_usage_recent);
+        let today_cost_usd = cached_usage_cost;
 
         let compact_w = estimate_compact_width(&rows, today_cost_usd);
         let mut slide_y = SpringState::default();
@@ -327,7 +375,8 @@ impl HudView {
         lip_w.snap_to(64.0);
 
         let now = Instant::now();
-        if peek && hud_settings.sound && !is_hud_suppressed() {
+        let initial_suppressed = is_hud_suppressed();
+        if peek && hud_settings.sound && !initial_suppressed {
             let primary_kind = rows.first().map(|r| r.kind).unwrap_or(HudKind::Done);
             play_hud_chime(primary_kind);
         }
@@ -335,11 +384,24 @@ impl HudView {
             focus_handle: cx.focus_handle(),
             assets: Assets::load(),
             monitor,
+            config_path,
+            config_stamp,
             live_path,
+            live_stamp,
+            last_live_snap,
+            usage_cache_path,
+            usage_scope_key,
+            usage_stamp,
+            cached_usage_cost,
+            cached_usage_recent,
             hud_settings,
             peek_event: HudPeekEvent::open_or_create(),
             dwell: EdgeDwellTracker::new(),
             dwell_progress: 0.0,
+            resting_in_zone: false,
+            cached_suppressed: initial_suppressed,
+            last_suppressed_check: now,
+            last_resting_pulse: now,
             rows,
             recent_history,
             today_cost_usd,
@@ -375,12 +437,20 @@ impl HudView {
 
         cx.spawn(async move |this, cx| {
             loop {
-                let resting = this
+                let resting_settled = this
                     .read_with(cx, |view, _| {
-                        view.mode == HudMode::Resting && view.dwell_progress <= 0.001
+                        view.mode == HudMode::Resting
+                            && view.dwell_progress <= 0.001
+                            && !view.resting_in_zone
+                            && (view.lip_w.value - 64.0).abs() <= 0.25
+                            && view.lip_w.velocity.abs() <= 0.25
                     })
                     .unwrap_or(false);
-                let interval = if resting { 25 } else { 16 };
+                let interval = if resting_settled {
+                    HUD_RESTING_TICK_MS
+                } else {
+                    16
+                };
                 Timer::after(Duration::from_millis(interval)).await;
                 let keep_going = this
                     .update(cx, |view, cx| view.on_tick(cx))
@@ -395,22 +465,85 @@ impl HudView {
         view
     }
 
-    fn reload_live(&mut self, cx: &mut Context<Self>) {
-        let now_ms = crate::now_ms();
-        if let Some(path) = self.live_path.as_deref()
-            && let Ok(snap) = live_agents::try_load_live_snapshot_checked(path)
-        {
-            self.rows = build_hud_rows(&snap, now_ms, self.show_recent_done);
-            let (loaded_cost, recent) = load_today_and_recent(Some(&snap));
-            if let Some(cost) = loaded_cost {
-                self.today_cost_usd = cost;
-            }
-            self.recent_history = recent;
+    fn refresh_config_if_changed(&mut self) {
+        let Some(path) = self.config_path.as_deref() else {
+            return;
+        };
+        let stamp = usage_cache::cache_file_stamp(path);
+        if stamp == self.config_stamp {
+            return;
         }
-        let valid_ids: BTreeSet<&str> = self.rows.iter().map(|r| r.id.as_str()).collect();
-        self.expanded_steps
-            .retain(|id| valid_ids.contains(id.as_str()));
-        self.sync_targets(cx);
+        self.config_stamp = stamp;
+        if let Ok(cfg) = AppConfig::load(path) {
+            self.hud_settings = cfg.hud;
+        }
+    }
+
+    fn refresh_usage_if_changed(&mut self) -> bool {
+        let (Some(cache_path), Some(scope_key)) = (
+            self.usage_cache_path.as_deref(),
+            self.usage_scope_key.as_deref(),
+        ) else {
+            return false;
+        };
+        let Some(stamp) = usage_cache::cache_file_stamp(cache_path) else {
+            return false;
+        };
+        let today = usage_cache::current_local_date();
+        if self
+            .usage_stamp
+            .as_ref()
+            .is_some_and(|(prev_stamp, prev_date)| *prev_stamp == stamp && *prev_date == today)
+        {
+            return false;
+        }
+        let (loaded, stable_stamp) = usage_cache::load_cache_with_stamp(cache_path, scope_key);
+        if let Some(cached) = loaded {
+            let (cost, recent) = extract_usage_cost_and_recent(cached, &today);
+            self.cached_usage_cost = cost;
+            self.today_cost_usd = cost;
+            self.cached_usage_recent = recent;
+            if let Some(stable) = stable_stamp {
+                self.usage_stamp = Some((stable, today));
+            }
+            return true;
+        }
+        false
+    }
+
+    fn reload_live(&mut self, force_usage: bool, force_rebuild: bool, cx: &mut Context<Self>) -> bool {
+        let mut live_changed = false;
+        if let Some(path) = self.live_path.as_deref() {
+            let stamp = usage_cache::cache_file_stamp(path);
+            if stamp != self.live_stamp
+                && let Ok(snap) = live_agents::try_load_live_snapshot_checked(path)
+            {
+                self.live_stamp = stamp;
+                self.last_live_snap = Some(snap);
+                live_changed = true;
+            }
+        }
+        let usage_changed = if force_usage {
+            self.refresh_usage_if_changed()
+        } else {
+            false
+        };
+        let needs_elapsed_tick = self.mode != HudMode::Resting && !self.rows.is_empty();
+        if live_changed || force_rebuild || needs_elapsed_tick {
+            let now_ms = crate::now_ms();
+            if let Some(snap) = self.last_live_snap.as_ref() {
+                self.rows = build_hud_rows(snap, now_ms, self.show_recent_done);
+            }
+        }
+        if live_changed || usage_changed || force_rebuild {
+            self.recent_history =
+                merge_recent_history(self.last_live_snap.as_ref(), &self.cached_usage_recent);
+            let valid_ids: BTreeSet<&str> = self.rows.iter().map(|r| r.id.as_str()).collect();
+            self.expanded_steps
+                .retain(|id| valid_ids.contains(id.as_str()));
+            self.sync_targets(cx);
+        }
+        live_changed || usage_changed
     }
 
     fn compact_target_width(&self) -> f32 {
@@ -478,7 +611,8 @@ impl HudView {
         self.unfurled_at = now;
         self.left_hover_at = None;
         self.dwell_progress = 0.0;
-        self.reload_live(cx);
+        self.resting_in_zone = false;
+        self.reload_live(true, true, cx);
         if peek && self.hud_settings.sound {
             let primary_kind = self.rows.first().map(|r| r.kind).unwrap_or(HudKind::Done);
             play_hud_chime(primary_kind);
@@ -535,20 +669,18 @@ impl HudView {
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.05);
         self.last_frame = now;
 
+        let mut data_changed = false;
         if now.duration_since(self.last_config_refresh)
             >= Duration::from_millis(HUD_CONFIG_REFRESH_MS)
         {
             self.last_config_refresh = now;
-            self.hud_settings = load_hud_settings();
-            let live_snap = self
-                .live_path
-                .as_deref()
-                .and_then(|path| live_agents::try_load_live_snapshot_checked(path).ok());
-            let (loaded_cost, recent) = load_today_and_recent(live_snap.as_ref());
-            if let Some(cost) = loaded_cost {
-                self.today_cost_usd = cost;
+            self.refresh_config_if_changed();
+            if self.refresh_usage_if_changed() {
+                self.recent_history =
+                    merge_recent_history(self.last_live_snap.as_ref(), &self.cached_usage_recent);
+                self.sync_targets(cx);
+                data_changed = true;
             }
-            self.recent_history = recent;
             if !self.hud_settings.enabled {
                 cx.quit();
                 return false;
@@ -557,7 +689,10 @@ impl HudView {
 
         if now.duration_since(self.last_refresh) >= Duration::from_millis(HUD_REFRESH_INTERVAL_MS) {
             self.last_refresh = now;
-            self.reload_live(cx);
+            let check_usage = self.mode != HudMode::Resting;
+            if self.reload_live(check_usage, false, cx) {
+                data_changed = true;
+            }
         }
 
         // Check for external auto-peek trigger from the tray worker.
@@ -576,7 +711,7 @@ impl HudView {
                 HudMode::Compact => {
                     self.show_recent_done = true;
                     self.peek_started_at = now;
-                    self.reload_live(cx);
+                    self.reload_live(true, true, cx);
                     if self.hud_settings.sound {
                         let primary_kind =
                             self.rows.first().map(|r| r.kind).unwrap_or(HudKind::Done);
@@ -586,7 +721,7 @@ impl HudView {
                     return true;
                 }
                 HudMode::Expanded => {
-                    self.reload_live(cx);
+                    self.reload_live(true, true, cx);
                     if self.hud_settings.sound {
                         let primary_kind =
                             self.rows.first().map(|r| r.kind).unwrap_or(HudKind::Done);
@@ -599,8 +734,17 @@ impl HudView {
         }
 
         // Hide the resting bezel bar automatically during fullscreen games/videos or drags.
-        let suppressed = is_hud_suppressed();
         if self.mode == HudMode::Resting {
+            let (cursor_mon, in_zone) = cursor_bezel_state();
+            self.resting_in_zone = in_zone;
+            if in_zone
+                || now.duration_since(self.last_suppressed_check)
+                    >= Duration::from_millis(HUD_SUPPRESS_POLL_MS)
+            {
+                self.last_suppressed_check = now;
+                self.cached_suppressed = is_hud_suppressed();
+            }
+            let suppressed = self.cached_suppressed;
             if suppressed != self.fullscreen_hidden {
                 self.fullscreen_hidden = suppressed;
                 let visible = !suppressed;
@@ -611,7 +755,6 @@ impl HudView {
                     .detach();
             }
 
-            let (cursor_mon, in_zone) = cursor_bezel_state();
             if in_zone && !suppressed && cursor_mon.left != self.monitor.left {
                 self.monitor = cursor_mon;
                 let monitor = self.monitor;
@@ -640,11 +783,18 @@ impl HudView {
                 self.unfurl(false, cx);
                 return true;
             }
-            if lip_moving || self.dwell_progress > 0.0 || !self.rows.is_empty() {
+            let pulse_due = !self.rows.is_empty()
+                && now.duration_since(self.last_resting_pulse)
+                    >= Duration::from_millis(HUD_RESTING_PULSE_MS);
+            if data_changed || lip_moving || self.dwell_progress > 0.0 || pulse_due {
+                if pulse_due {
+                    self.last_resting_pulse = now;
+                }
                 cx.notify();
             }
             return true;
         }
+        self.resting_in_zone = false;
 
         if self.fullscreen_hidden {
             self.fullscreen_hidden = false;
@@ -2020,18 +2170,55 @@ fn synthesize_chime_wav(notes: &[(f32, f32, f32)]) -> Vec<u8> {
     buf
 }
 
-fn load_hud_settings() -> HudSettings {
-    AppConfig::path()
-        .ok()
-        .and_then(|path| AppConfig::load(&path).ok())
-        .map(|cfg| cfg.hud)
-        .unwrap_or_default()
+fn extract_usage_cost_and_recent(
+    cached: usage_cache::CachedUsage,
+    today: &str,
+) -> (Option<f64>, Vec<HudRecentItem>) {
+    let cost = cached
+        .bundle
+        .week
+        .daily
+        .iter()
+        .find(|d| d.date == today)
+        .and_then(|d| d.estimated_cost_usd)
+        .filter(|c| c.is_finite() && *c > 0.0);
+
+    let mut sessions = cached.bundle.week.sessions;
+    sessions.sort_by_key(|b| std::cmp::Reverse(b.last_seen_ms));
+    let mut recent = Vec::new();
+    for s in sessions.into_iter().take(6) {
+        let provider_name = provider_display(&s.provider);
+        let project = if s.project.trim().is_empty() {
+            provider_name.clone()
+        } else {
+            s.project
+        };
+        let mut parts = Vec::new();
+        if !s.primary_model.is_empty() {
+            parts.push(s.primary_model);
+        }
+        if let Some(c) = s.estimated_cost_usd.filter(|c| c.is_finite() && *c > 0.0) {
+            parts.push(format_cost((Some(c), s.cost_partial)));
+        }
+        if parts.is_empty() {
+            parts.push("Recent session".to_string());
+        }
+        recent.push(HudRecentItem {
+            provider_slug: s.provider,
+            provider_name,
+            project,
+            subline: parts.join(" · "),
+            last_seen_ms: s.last_seen_ms,
+        });
+    }
+    (cost, recent)
 }
 
-fn load_today_and_recent(
+fn merge_recent_history(
     live_snap: Option<&LiveAgentSnapshot>,
-) -> (Option<Option<f64>>, Vec<HudRecentItem>) {
-    let mut recent: Vec<HudRecentItem> = Vec::new();
+    usage_recent: &[HudRecentItem],
+) -> Vec<HudRecentItem> {
+    let mut recent: Vec<HudRecentItem> = Vec::with_capacity(usage_recent.len() + 6);
     if let Some(snap) = live_snap {
         for done in &snap.recent_completed {
             let mut parts = Vec::new();
@@ -2053,51 +2240,7 @@ fn load_today_and_recent(
             });
         }
     }
-
-    let cost = AppConfig::path().ok().and_then(|config_path| {
-        let (rates_path, cache_path) = usage_cache::paths_from_config(&config_path);
-        let scope_key =
-            crate::usage::usage_scope_key(&crate::provider::session_sources(), &rates_path);
-        let cached = usage_cache::load_cache(&cache_path, &scope_key)?;
-        let today = usage_cache::current_local_date();
-        let cost = cached
-            .bundle
-            .week
-            .daily
-            .iter()
-            .find(|d| d.date == today)
-            .and_then(|d| d.estimated_cost_usd)
-            .filter(|c| c.is_finite() && *c > 0.0);
-
-        let mut sessions = cached.bundle.week.sessions;
-        sessions.sort_by_key(|b| std::cmp::Reverse(b.last_seen_ms));
-        for s in sessions.into_iter().take(6) {
-            let provider_name = provider_display(&s.provider);
-            let project = if s.project.trim().is_empty() {
-                provider_name.clone()
-            } else {
-                s.project
-            };
-            let mut parts = Vec::new();
-            if !s.primary_model.is_empty() {
-                parts.push(s.primary_model);
-            }
-            if let Some(c) = s.estimated_cost_usd.filter(|c| c.is_finite() && *c > 0.0) {
-                parts.push(format_cost((Some(c), s.cost_partial)));
-            }
-            if parts.is_empty() {
-                parts.push("Recent session".to_string());
-            }
-            recent.push(HudRecentItem {
-                provider_slug: s.provider,
-                provider_name,
-                project,
-                subline: parts.join(" · "),
-                last_seen_ms: s.last_seen_ms,
-            });
-        }
-        Some(cost)
-    });
+    recent.extend(usage_recent.iter().cloned());
 
     recent.sort_by_key(|b| std::cmp::Reverse(b.last_seen_ms));
     // Keep distinct recent entries (avoid showing back-to-back duplicate runs for same project).
@@ -2116,7 +2259,7 @@ fn load_today_and_recent(
         }
     }
 
-    (cost, deduped)
+    deduped
 }
 
 #[cfg(test)]
