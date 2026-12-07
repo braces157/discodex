@@ -176,12 +176,20 @@ fn collect_logs(
     if depth > max_depth {
         return;
     }
+    if provider == Provider::Aider && depth == max_depth {
+        let candidate = dir.join(".aider.chat.history.md");
+        if candidate.is_file() {
+            files.push(candidate);
+        }
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let is_dir = entry.file_type().map_or_else(|_| path.is_dir(), |ft| ft.is_dir());
+        if is_dir {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if (name_str.starts_with('.') && name_str != ".system_generated")
@@ -190,8 +198,34 @@ fn collect_logs(
                 || name_str == "scratch"
                 || name_str == "steps"
                 || name_str == "tasks"
+                || name_str == "chunks"
+                || name_str == "media"
+                || name_str == "messages"
+                || name_str == "subagents"
+                || name_str == "swarm"
+                || name_str == "browser_sandbox"
+                || name_str == "cache"
             {
                 continue;
+            }
+            if provider == Provider::Antigravity {
+                if name_str.eq_ignore_ascii_case(".system_generated") {
+                    let candidate = path.join("logs").join("transcript.jsonl");
+                    if candidate.is_file() {
+                        files.push(candidate);
+                    }
+                    continue;
+                }
+                if depth == 0 {
+                    let sysgen = path.join(".system_generated");
+                    if sysgen.is_dir() {
+                        let candidate = sysgen.join("logs").join("transcript.jsonl");
+                        if candidate.is_file() {
+                            files.push(candidate);
+                        }
+                        continue;
+                    }
+                }
             }
             collect_logs(&path, provider, files, depth + 1, max_depth);
         } else if provider::is_session_log(provider, &path) {

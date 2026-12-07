@@ -33,7 +33,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::{StoreEvent, column_json, column_text_opt, open_database};
+use super::{StoreEvent, column_json, column_text_opt};
+#[cfg(test)]
+use super::open_database;
 use crate::events::{
     ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
     project_name, timestamp_ms,
@@ -186,20 +188,24 @@ fn alternative_roots() -> Vec<PathBuf> {
 /// The `seen` set holds the row keys that were already reported. Every key
 /// is namespaced (`event:`, `msg:`, `part:`, `meta:`, `model:`, `call:`) so
 /// the bookkeeping of a conversation never collides with the row cursor.
+#[cfg(test)]
 pub fn poll(db: &Path, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
     let Ok(connection) = open_database(db) else {
         return Vec::new();
     };
+    poll_connection(&connection, seen)
+}
 
-    let sessions = read_sessions(&connection);
+pub(crate) fn poll_connection(connection: &Connection, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
+    let sessions = read_sessions(connection);
 
     // The durable event log is the canonical source. The message stream is
     // only read when the log is missing or empty, so that a single action is
     // never reported twice.
-    let records = read_event_records(&connection)
+    let records = read_event_records(connection)
         .filter(|records| !records.is_empty())
-        .or_else(|| read_message_records(&connection))
-        .or_else(|| read_part_records(&connection));
+        .or_else(|| read_message_records(connection))
+        .or_else(|| read_part_records(connection));
     let Some(records) = records else {
         return Vec::new();
     };

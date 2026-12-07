@@ -26,7 +26,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::{StoreEvent, column_json, column_text_opt, open_database};
+use super::{StoreEvent, column_json, column_text_opt};
+#[cfg(test)]
+use super::open_database;
 use crate::events::{
     ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
     project_name, timestamp_ms,
@@ -105,14 +107,23 @@ pub fn databases(root: &Path) -> Vec<PathBuf> {
 /// namespaced (`row:`, `meta:`, `model:`, `sub:`, `task:`, `reason:`,
 /// `call:`, `result:`, `finish:`) so the conversation scoped bookkeeping never
 /// collides with the row cursor.
+#[cfg(test)]
 pub fn poll(db: &Path, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
     let Ok(connection) = open_database(db) else {
         return Vec::new();
     };
-    let Some(rows) = read_messages(&connection) else {
+    poll_connection(&connection, db, seen)
+}
+
+pub(crate) fn poll_connection(
+    connection: &Connection,
+    db: &Path,
+    seen: &mut HashSet<String>,
+) -> Vec<StoreEvent> {
+    let Some(rows) = read_messages(connection) else {
         return Vec::new();
     };
-    let parents = read_parents(&connection);
+    let parents = read_parents(connection);
     let workspace = workspace_of_database(db);
 
     let mut events = Vec::new();

@@ -231,8 +231,8 @@ fn collect_recent_completed_from_db(
 }
 
 /// Poll the T3 Code database for orchestration events written since the last poll.
-pub fn poll(db: &Path, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
-    poll_at(db, seen, crate::now_ms())
+pub(crate) fn poll_connection(connection: &Connection, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
+    poll_connection_at(connection, seen, crate::now_ms())
 }
 
 struct PollContext<'a> {
@@ -361,10 +361,19 @@ impl<'a> PollContext<'a> {
     }
 }
 
+#[cfg(test)]
 fn poll_at(db: &Path, seen: &mut HashSet<String>, now_ms: i64) -> Vec<StoreEvent> {
     let Ok(connection) = open_database(db) else {
         return Vec::new();
     };
+    poll_connection_at(&connection, seen, now_ms)
+}
+
+fn poll_connection_at(
+    connection: &Connection,
+    seen: &mut HashSet<String>,
+    now_ms: i64,
+) -> Vec<StoreEvent> {
     // Hold a single deferred read transaction across projection and event queries so
     // WAL reads observe one consistent snapshot (preventing a newly committed wake run
     // from being overwritten by a PR watch heartbeat from an earlier snapshot).
@@ -372,10 +381,10 @@ fn poll_at(db: &Path, seen: &mut HashSet<String>, now_ms: i64) -> Vec<StoreEvent
 
     let existing_cursor = parse_cursor(seen);
     let initial_poll = existing_cursor.is_none() && seen.is_empty();
-    let active_pr_watches = load_active_pr_watches(&connection, now_ms);
-    let active_run_threads = load_active_run_threads(&connection);
+    let active_pr_watches = load_active_pr_watches(connection, now_ms);
+    let active_run_threads = load_active_run_threads(connection);
     let mut ctx = PollContext {
-        connection: &connection,
+        connection,
         seen,
         thread_cache: HashMap::new(),
         project_cache: HashMap::new(),

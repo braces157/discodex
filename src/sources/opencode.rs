@@ -37,7 +37,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::{StoreEvent, column_json, column_text_opt, open_database};
+use super::{StoreEvent, column_json, column_text_opt};
+#[cfg(test)]
+use super::open_database;
 use crate::events::{
     ParsedEvent, ToolActivity, basename, classify_tool, detect_project_root, extract_file_basename,
     language_from_file, project_name, timestamp_ms,
@@ -118,18 +120,22 @@ pub fn databases(root: &Path) -> Vec<PathBuf> {
 /// The `seen` set holds the row keys that were already reported. Every key is
 /// namespaced (`event:`, `msg:`, `meta:`, `agent:`) so the conversation scoped
 /// bookkeeping never collides with the row cursor.
+#[cfg(test)]
 pub fn poll(db: &Path, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
     let Ok(connection) = open_database(db) else {
         return Vec::new();
     };
+    poll_connection(&connection, seen)
+}
 
+pub(crate) fn poll_connection(connection: &Connection, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
     let mut events = Vec::new();
     let mut cache: HashMap<String, Option<SessionInfo>> = HashMap::new();
 
     // The durable event log is the primary source; the message projection is
     // only read when the log does not exist.
-    if !poll_event_log(&connection, &mut cache, seen, &mut events) {
-        poll_messages(&connection, &mut cache, seen, &mut events);
+    if !poll_event_log(connection, &mut cache, seen, &mut events) {
+        poll_messages(connection, &mut cache, seen, &mut events);
     }
 
     events
