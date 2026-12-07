@@ -132,20 +132,33 @@ pub fn parse_jsonl_snapshot_at(
     }
 }
 
-/// Poll a provider database for rows that were written since the last poll.
-///
-/// `seen` holds the row keys that were already reported for this database.
-pub fn poll_database(provider: Provider, db: &Path, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
+/// Poll an already-opened provider database connection to avoid redundant SQLite opens
+/// and WAL-index (`-shm`) churn.
+pub(crate) fn poll_database_connection(
+    provider: Provider,
+    db: &Path,
+    connection: &rusqlite::Connection,
+    seen: &mut HashSet<String>,
+) -> Vec<StoreEvent> {
     match provider {
-        Provider::Goose => goose::poll(db, seen),
-        Provider::Crush => crush::poll(db, seen),
-        Provider::OpenCode => opencode::poll(db, seen),
-        Provider::Zed => zed::poll(db, seen),
-        Provider::KiloCode => kilo_code::poll(db, seen),
-        Provider::T3Code => t3_code::poll(db, seen),
-        Provider::ZCode => zcode::poll(db, seen),
+        Provider::Goose => goose::poll_connection(connection, seen),
+        Provider::Crush => crush::poll_connection(connection, db, seen),
+        Provider::OpenCode => opencode::poll_connection(connection, seen),
+        Provider::Zed => zed::poll_connection(connection, seen),
+        Provider::KiloCode => kilo_code::poll_connection(connection, seen),
+        Provider::T3Code => t3_code::poll_connection(connection, seen),
+        Provider::ZCode => zcode::poll_connection(connection, seen),
         _ => Vec::new(),
     }
+}
+
+/// Returns true when a SQLite provider tracks wall-clock heartbeats or timers that
+/// still require periodic re-evaluation even if the database files have not changed.
+pub(crate) fn sqlite_has_active_timer(provider: Provider, seen: &HashSet<String>) -> bool {
+    provider == Provider::T3Code
+        && seen
+            .iter()
+            .any(|key| key.starts_with("pr_watch_active:") || key.starts_with("run_active:"))
 }
 
 /// Databases that hold the activity of the provider below the given root.

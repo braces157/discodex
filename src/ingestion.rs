@@ -13,7 +13,40 @@ use crate::{
 };
 
 const RECENT_DOCUMENTS: usize = 12;
+const WATCHED_DOC_RESCAN_MS: i64 = 30_000;
+const AIDER_IDLE_RESCAN_MS: i64 = 120_000;
+const SQLITE_ACTIVE_TIMER_POLL_MS: i64 = 25_000;
+const SQLITE_ERROR_RETRY_MS: i64 = 10_000;
 type DocumentState = (SystemTime, HashSet<String>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DbFileStamp {
+    db_len: u64,
+    db_mtime: Option<SystemTime>,
+    wal_len: u64,
+    wal_mtime: Option<SystemTime>,
+}
+
+fn sqlite_file_stamp(db: &Path) -> Option<DbFileStamp> {
+    let meta = std::fs::metadata(db).ok()?;
+    let mut wal = db.as_os_str().to_os_string();
+    wal.push("-wal");
+    let (wal_len, wal_mtime) = std::fs::metadata(Path::new(&wal)).map_or((0, None), |wal_meta| {
+        (wal_meta.len(), wal_meta.modified().ok())
+    });
+    Some(DbFileStamp {
+        db_len: meta.len(),
+        db_mtime: meta.modified().ok(),
+        wal_len,
+        wal_mtime,
+    })
+}
+
+fn is_sqlite_shm_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with("-shm"))
+}
 
 #[derive(Debug)]
 pub struct ReadObservation {
@@ -28,6 +61,11 @@ pub struct Ingestion {
     tailer: LogTailer,
     documents: HashMap<PathBuf, DocumentState>,
     databases: HashMap<PathBuf, HashSet<String>>,
+    db_stamps: HashMap<PathBuf, (DbFileStamp, i64)>,
+    watched_doc_roots: HashSet<PathBuf>,
+    last_doc_scan_ms: HashMap<PathBuf, i64>,
+    aider_found_any: bool,
+    last_aider_scan_ms: i64,
     antigravity_workspace_checked: HashSet<PathBuf>,
     pub observations: HashMap<(PathBuf, PathBuf), ReadObservation>,
 }
@@ -39,9 +77,20 @@ impl Ingestion {
             tailer: LogTailer::default(),
             documents: HashMap::new(),
             databases: HashMap::new(),
+            db_stamps: HashMap::new(),
+            watched_doc_roots: HashSet::new(),
+            last_doc_scan_ms: HashMap::new(),
+            aider_found_any: false,
+            last_aider_scan_ms: 0,
             antigravity_workspace_checked: HashSet::new(),
             observations: HashMap::new(),
         }
+    }
+
+    /// Marks `root` as actively monitored by the OS filesystem watcher so periodic
+    /// `JsonFiles`/`JsonLineSnapshot` directory walks can fall back to a low-frequency rescan.
+    pub fn mark_watched_root(&mut self, root: &Path) {
+        self.watched_doc_roots.insert(root.to_path_buf());
     }
 
     pub fn sources(&self) -> &[SessionSource] {
@@ -64,7 +113,7 @@ impl Ingestion {
                     }
                 }
             } else {
-                self.poll_source(activity, &source);
+                self.poll_source(activity, &source, true);
             }
         }
     }
@@ -72,19 +121,30 @@ impl Ingestion {
     pub fn poll_stores(&mut self, activity: &mut ActivityState) {
         for source in self.sources.clone() {
             if source.store != SessionStore::LogFiles {
-                self.poll_source(activity, &source);
+                self.poll_source(activity, &source, false);
             }
         }
     }
 
     pub fn poll_aider(&mut self, activity: &mut ActivityState) {
+        let now = now_ms();
+        if !self.aider_found_any
+            && self.last_aider_scan_ms > 0
+            && now.saturating_sub(self.last_aider_scan_ms) < AIDER_IDLE_RESCAN_MS
+        {
+            return;
+        }
+        self.last_aider_scan_ms = now;
+        let mut found = false;
         for source in self.sources.clone() {
             if source.provider == Provider::Aider {
                 for path in recent_logs(&source) {
+                    found = true;
                     self.read_log(activity, &source, &path, None);
                 }
             }
         }
+        self.aider_found_any = found;
     }
 
     pub fn handle_path(&mut self, activity: &mut ActivityState, path: &Path) {
@@ -96,7 +156,14 @@ impl Ingestion {
             SessionStore::JsonFiles | SessionStore::JsonLineSnapshot => {
                 self.read_document(activity, &source, path);
             }
-            SessionStore::Sqlite => self.poll_source(activity, &source),
+            SessionStore::Sqlite => {
+                // SQLite WAL readers (including Discodex itself) create/touch `-shm`
+                // index files on open; ignoring `-shm` prevents self-triggering poll loops.
+                if is_sqlite_shm_path(path) {
+                    return;
+                }
+                self.poll_source(activity, &source, true);
+            }
         }
     }
 
@@ -212,32 +279,84 @@ impl Ingestion {
         self.observe(path, source, result);
     }
 
-    fn poll_source(&mut self, activity: &mut ActivityState, source: &SessionSource) {
+    fn poll_source(&mut self, activity: &mut ActivityState, source: &SessionSource, force: bool) {
+        let now = now_ms();
         if source.store != SessionStore::Sqlite {
+            if !force && self.watched_doc_roots.contains(&source.root) {
+                let has_pending_retry = self
+                    .observations
+                    .iter()
+                    .any(|((root, _), obs)| root == &source.root && obs.result.is_err());
+                if !has_pending_retry
+                    && self
+                        .last_doc_scan_ms
+                        .get(&source.root)
+                        .is_some_and(|&ts| now.saturating_sub(ts) < WATCHED_DOC_RESCAN_MS)
+                {
+                    return;
+                }
+            }
+            self.last_doc_scan_ms.insert(source.root.clone(), now);
             for path in watcher::recent_documents(&source.root, source.provider, RECENT_DOCUMENTS) {
                 self.read_document(activity, source, &path);
             }
             return;
         }
         for database in sources::databases(source.provider, &source.root) {
+            let current_stamp = sqlite_file_stamp(&database);
+            if !force
+                && let Some(stamp) = &current_stamp
+                && stamp.db_mtime.is_some()
+                && let Some((prev_stamp, last_polled_ms)) = self.db_stamps.get(&database)
+                && prev_stamp == stamp
+            {
+                let obs_key = (source.root.clone(), database.clone());
+                let prev_ok = self
+                    .observations
+                    .get(&obs_key)
+                    .is_some_and(|obs| obs.result.is_ok());
+                let age_ms = now.saturating_sub(*last_polled_ms);
+                if prev_ok {
+                    let needs_timer = self.databases.get(&database).is_some_and(|seen| {
+                        sources::sqlite_has_active_timer(source.provider, seen)
+                    });
+                    if !needs_timer || age_ms < SQLITE_ACTIVE_TIMER_POLL_MS {
+                        continue;
+                    }
+                } else if age_ms < SQLITE_ERROR_RETRY_MS {
+                    continue;
+                }
+            }
+
             let result = sources::open_database(&database)
                 .and_then(|connection| {
-                    connection.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+                    connection
+                        .query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))?;
+                    Ok(connection)
                 })
                 .map_err(|_| {
                     "Database cannot be read (access, lock, or invalid SQLite store)".to_string()
                 })
-                .map(|_| {
+                .map(|connection| {
                     let seen = self.databases.entry(database.clone()).or_default();
-                    let events = sources::poll_database(source.provider, &database, seen);
+                    let events = sources::poll_database_connection(
+                        source.provider,
+                        &database,
+                        &connection,
+                        seen,
+                    );
                     let count = events.len();
+                    let observed = now_ms();
                     for event in events {
                         let key =
                             PathBuf::from(format!("{}#{}", database.display(), event.session));
-                        activity.apply(&key, source.provider, event.event, now_ms());
+                        activity.apply(&key, source.provider, event.event, observed);
                     }
                     count
                 });
+            if let Some(stamp) = sqlite_file_stamp(&database).or(current_stamp) {
+                self.db_stamps.insert(database.clone(), (stamp, now_ms()));
+            }
             self.observe(&database, source, result);
         }
     }
@@ -759,5 +878,59 @@ mod tests {
         assert!(activity.selected_presence().is_none());
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sqlite_poll_skips_unchanged_db_and_ignores_shm_events() {
+        let root = std::env::temp_dir().join(format!(
+            "discodex-ingestion-sqlite-skip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("db.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL, path TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+             CREATE TABLE turn_usage (session_id TEXT NOT NULL, turn_id TEXT NOT NULL, status TEXT NOT NULL, started_at INTEGER NOT NULL, completed_at INTEGER, PRIMARY KEY (session_id, turn_id));
+             CREATE TABLE model_usage (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, model_id TEXT NOT NULL, variant TEXT, status TEXT NOT NULL, started_at INTEGER NOT NULL);
+             CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let source = SessionSource {
+            provider: Provider::ZCode,
+            root: root.clone(),
+            store: SessionStore::Sqlite,
+        };
+        let mut ingestion = Ingestion::new(vec![source]);
+        let mut activity = ActivityState::default();
+        ingestion.bootstrap(&mut activity);
+        let key = (root.clone(), db.clone());
+        let first_read_ms = ingestion.observations[&key].last_read_ms;
+
+        std::thread::sleep(Duration::from_millis(20));
+        // Unchanged DB must be skipped during periodic store polling and `-shm` watcher noise.
+        ingestion.poll_stores(&mut activity);
+        assert_eq!(ingestion.observations[&key].last_read_ms, first_read_ms);
+
+        ingestion.handle_path(&mut activity, &root.join("db.sqlite-shm"));
+        assert_eq!(ingestion.observations[&key].last_read_ms, first_read_ms);
+
+        // A real write to the DB updates metadata and is polled immediately.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let ts = now_ms();
+        conn.execute(
+            "INSERT INTO session VALUES ('s1', ?1, NULL, ?2, ?2)",
+            rusqlite::params![env!("CARGO_MANIFEST_DIR"), ts],
+        )
+        .unwrap();
+        drop(conn);
+        std::thread::sleep(Duration::from_millis(20));
+        ingestion.poll_stores(&mut activity);
+        assert!(ingestion.observations[&key].last_read_ms > first_read_ms);
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

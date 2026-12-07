@@ -449,6 +449,7 @@ fn worker_loop(
     let extra_usage_roots = usage::extra_usage_watch_roots(ingestion.sources());
     let mut extra_usage_watched: HashMap<PathBuf, bool> = HashMap::new();
     if let Some(watcher) = fs_watcher.as_mut() {
+        let mut newly_watched = Vec::new();
         for source in ingestion.sources() {
             if source.provider == Provider::Aider || source.provider == Provider::T3Code {
                 // Aider writes into the working tree of a repository, and T3 Code's
@@ -457,13 +458,17 @@ fn worker_loop(
                 continue;
             }
             if source.root.exists() {
-                watch_status.insert(
-                    source.root.clone(),
-                    watcher
-                        .watch(&source.root, RecursiveMode::Recursive)
-                        .map_err(|_| "Could not subscribe to filesystem changes".to_string()),
-                );
+                let res = watcher
+                    .watch(&source.root, RecursiveMode::Recursive)
+                    .map_err(|_| "Could not subscribe to filesystem changes".to_string());
+                if res.is_ok() {
+                    newly_watched.push(source.root.clone());
+                }
+                watch_status.insert(source.root.clone(), res);
             }
+        }
+        for root in newly_watched {
+            ingestion.mark_watched_root(&root);
         }
         for root in &extra_usage_roots {
             if root.exists() {
@@ -500,18 +505,23 @@ fn worker_loop(
         }
 
         if let Some(watcher) = fs_watcher.as_mut() {
+            let mut newly_watched = Vec::new();
             for source in ingestion.sources() {
                 if source.provider == Provider::Aider || source.provider == Provider::T3Code {
                     continue;
                 }
                 if source.root.exists() && !matches!(watch_status.get(&source.root), Some(Ok(()))) {
-                    watch_status.insert(
-                        source.root.clone(),
-                        watcher
-                            .watch(&source.root, RecursiveMode::Recursive)
-                            .map_err(|_| "Could not subscribe to filesystem changes".to_string()),
-                    );
+                    let res = watcher
+                        .watch(&source.root, RecursiveMode::Recursive)
+                        .map_err(|_| "Could not subscribe to filesystem changes".to_string());
+                    if res.is_ok() {
+                        newly_watched.push(source.root.clone());
+                    }
+                    watch_status.insert(source.root.clone(), res);
                 }
+            }
+            for root in newly_watched {
+                ingestion.mark_watched_root(&root);
             }
             for root in &extra_usage_roots {
                 if root.exists() && !extra_usage_watched.get(root).copied().unwrap_or(false) {

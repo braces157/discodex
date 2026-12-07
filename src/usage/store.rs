@@ -257,27 +257,32 @@ impl UsageStore {
         upserts: &[(String, String, Fingerprint, &ParsedFile)],
         now_ms: i64,
     ) -> io::Result<()> {
-        let tx = self.conn.transaction().map_err(sqlite_io_err)?;
+        let mut stale_keys = Vec::new();
         {
-            let mut existing_keys = Vec::new();
-            {
-                let mut stmt = tx
-                    .prepare("SELECT source_key FROM source_files WHERE scope_key = ?1")
-                    .map_err(sqlite_io_err)?;
-                let mut rows = stmt.query(params![scope_key]).map_err(sqlite_io_err)?;
-                while let Some(row) = rows.next().map_err(sqlite_io_err)? {
-                    if let Ok(key) = row.get::<_, String>(0) {
-                        existing_keys.push(key);
-                    }
+            let mut stmt = self
+                .conn
+                .prepare("SELECT source_key FROM source_files WHERE scope_key = ?1")
+                .map_err(sqlite_io_err)?;
+            let mut rows = stmt.query(params![scope_key]).map_err(sqlite_io_err)?;
+            while let Some(row) = rows.next().map_err(sqlite_io_err)? {
+                if let Ok(key) = row.get::<_, String>(0)
+                    && !live_keys.contains(&key)
+                {
+                    stale_keys.push(key);
                 }
             }
+        }
+        if stale_keys.is_empty() && upserts.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self.conn.transaction().map_err(sqlite_io_err)?;
+        if !stale_keys.is_empty() {
             let mut del_stmt = tx
                 .prepare("DELETE FROM source_files WHERE source_key = ?1")
                 .map_err(sqlite_io_err)?;
-            for key in existing_keys {
-                if !live_keys.contains(&key) {
-                    del_stmt.execute(params![key]).map_err(sqlite_io_err)?;
-                }
+            for key in stale_keys {
+                del_stmt.execute(params![key]).map_err(sqlite_io_err)?;
             }
         }
 
@@ -456,6 +461,72 @@ impl UsageStore {
                 )
                 .map_err(sqlite_io_err)?;
             for s in summaries {
+                let origin = if s.archived { "archived" } else { "live" };
+                stmt.execute(params![
+                    origin,
+                    s.provider,
+                    s.session_id,
+                    s.project,
+                    s.primary_model,
+                    s.effort,
+                    s.started_at_ms,
+                    s.last_seen_ms,
+                    s.task_time_ms.map(|v| v.min(i64::MAX as u64) as i64),
+                    s.requests.min(i64::MAX as u64) as i64,
+                    s.input_tokens.map(|v| v.min(i64::MAX as u64) as i64),
+                    s.cached_input_tokens.map(|v| v.min(i64::MAX as u64) as i64),
+                    s.cache_write_tokens.map(|v| v.min(i64::MAX as u64) as i64),
+                    s.output_tokens.map(|v| v.min(i64::MAX as u64) as i64),
+                    s.reasoning_tokens.map(|v| v.min(i64::MAX as u64) as i64),
+                    s.estimated_cost_usd,
+                    s.cache_savings_usd,
+                    i32::from(s.cost_partial),
+                    Option::<i64>::None,
+                ])
+                .map_err(sqlite_io_err)?;
+            }
+        }
+        tx.commit().map_err(sqlite_io_err)
+    }
+
+    /// Incrementally updates only changed or removed `session_summaries` rows so active
+    /// sessions avoid deleting and rewriting the entire table on every debounced refresh.
+    pub(crate) fn sync_session_summaries_delta(
+        &mut self,
+        upserts: &[&SessionSummary],
+        deletes: &[(bool, String, String)],
+    ) -> io::Result<()> {
+        if upserts.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction().map_err(sqlite_io_err)?;
+        if !deletes.is_empty() {
+            let mut del_stmt = tx
+                .prepare(
+                    "DELETE FROM session_summaries
+                     WHERE origin = ?1 AND provider = ?2 AND session_id = ?3",
+                )
+                .map_err(sqlite_io_err)?;
+            for (archived, provider, session_id) in deletes {
+                let origin = if *archived { "archived" } else { "live" };
+                del_stmt
+                    .execute(params![origin, provider, session_id])
+                    .map_err(sqlite_io_err)?;
+            }
+        }
+        if !upserts.is_empty() {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO session_summaries
+                     (origin, provider, session_id, project_label, primary_model, effort,
+                      started_at_ms, last_seen_ms, task_time_ms, requests,
+                      input_tokens, cached_input_tokens, cache_write_tokens,
+                      output_tokens, reasoning_tokens, estimated_cost_usd, cache_savings_usd,
+                      cost_partial, archived_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                )
+                .map_err(sqlite_io_err)?;
+            for s in upserts {
                 let origin = if s.archived { "archived" } else { "live" };
                 stmt.execute(params![
                     origin,

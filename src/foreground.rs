@@ -41,18 +41,30 @@ fn foreground_executable(window: windows::Win32::Foundation::HWND) -> Option<Str
         }
 
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).ok()?;
-        let mut buffer = vec![0_u16; 32_768];
-        let mut length = buffer.len() as u32;
+        let mut stack_buf = [0_u16; 512];
+        let mut length = stack_buf.len() as u32;
         let result = QueryFullProcessImageNameW(
             process,
             PROCESS_NAME_WIN32,
-            PWSTR(buffer.as_mut_ptr()),
+            PWSTR(stack_buf.as_mut_ptr()),
             &mut length,
         );
-        let _ = CloseHandle(process);
-        result.ok()?;
-
-        let path = String::from_utf16_lossy(&buffer[..length as usize]);
+        let path = if result.is_ok() {
+            let _ = CloseHandle(process);
+            String::from_utf16_lossy(&stack_buf[..length as usize])
+        } else {
+            let mut heap_buf = vec![0_u16; 32_768];
+            let mut heap_len = heap_buf.len() as u32;
+            let retry = QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(heap_buf.as_mut_ptr()),
+                &mut heap_len,
+            );
+            let _ = CloseHandle(process);
+            retry.ok()?;
+            String::from_utf16_lossy(&heap_buf[..heap_len as usize])
+        };
         Path::new(&path)
             .file_name()
             .and_then(|name| name.to_str())

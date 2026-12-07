@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::{StoreEvent, column_json, column_text_opt, open_database};
+#[cfg(test)]
+use super::open_database;
+use super::{StoreEvent, column_json, column_text_opt};
 use crate::events::{
     ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
     project_name, timestamp_ms,
@@ -38,8 +40,11 @@ pub fn databases(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Poll the ZCode SQLite database for newly written session/turn/tool activity.
-pub fn poll(db: &Path, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
-    poll_at(db, seen, crate::now_ms())
+pub(crate) fn poll_connection(
+    connection: &Connection,
+    seen: &mut HashSet<String>,
+) -> Vec<StoreEvent> {
+    poll_connection_at(connection, seen, crate::now_ms())
 }
 
 #[derive(Default)]
@@ -48,18 +53,27 @@ struct SessionTurnStatus {
     latest_terminal_ms: i64,
 }
 
+#[cfg(test)]
 fn poll_at(db: &Path, seen: &mut HashSet<String>, now_ms: i64) -> Vec<StoreEvent> {
     let Ok(connection) = open_database(db) else {
         return Vec::new();
     };
+    poll_connection_at(&connection, seen, now_ms)
+}
+
+fn poll_connection_at(
+    connection: &Connection,
+    seen: &mut HashSet<String>,
+    now_ms: i64,
+) -> Vec<StoreEvent> {
     let initial_poll = !seen.contains(BOOTSTRAP_MARKER);
-    let sessions = load_session_dirs(&connection);
+    let sessions = load_session_dirs(connection);
     let mut start_events = Vec::new();
     let mut completion_events = Vec::new();
     let mut turn_statuses = HashMap::<String, SessionTurnStatus>::new();
 
     let turns_ok = poll_turns(
-        &connection,
+        connection,
         &sessions,
         seen,
         initial_poll,
@@ -69,7 +83,7 @@ fn poll_at(db: &Path, seen: &mut HashSet<String>, now_ms: i64) -> Vec<StoreEvent
         &mut completion_events,
     );
     let models_ok = poll_models(
-        &connection,
+        connection,
         &sessions,
         &turn_statuses,
         seen,
@@ -78,7 +92,7 @@ fn poll_at(db: &Path, seen: &mut HashSet<String>, now_ms: i64) -> Vec<StoreEvent
         &mut start_events,
     );
     let parts_ok = poll_tool_parts(
-        &connection,
+        connection,
         &sessions,
         &turn_statuses,
         seen,
@@ -397,11 +411,23 @@ fn poll_tool_parts(
     now_ms: i64,
     out: &mut Vec<StoreEvent>,
 ) -> bool {
-    let Ok(mut stmt) = connection.prepare(
+    // `part` has no index on `time_updated`; scanning by `rowid DESC` uses the
+    // primary B-tree in O(LIMIT) (~0.2ms instead of a full multi-MB table scan)
+    // while falling back to `time_updated DESC` only for `WITHOUT ROWID` schemas.
+    let mut stmt = match connection.prepare(
         "SELECT id, session_id, time_updated, data \
-         FROM part ORDER BY time_updated DESC LIMIT ?1",
-    ) else {
-        return false;
+         FROM part ORDER BY rowid DESC LIMIT ?1",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => {
+            let Ok(stmt) = connection.prepare(
+                "SELECT id, session_id, time_updated, data \
+                 FROM part ORDER BY time_updated DESC LIMIT ?1",
+            ) else {
+                return false;
+            };
+            stmt
+        }
     };
     let Ok(mut rows) = stmt.query([ROW_LIMIT]) else {
         return false;
@@ -430,6 +456,7 @@ fn poll_tool_parts(
         }
     }
     records.reverse();
+    records.sort_by_key(|(_, _, updated_ms, _)| *updated_ms);
 
     for (id, session_id, updated_ms, data) in records {
         let Some(part_type) = data.get("type").and_then(Value::as_str) else {
