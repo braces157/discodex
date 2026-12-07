@@ -231,7 +231,10 @@ fn collect_recent_completed_from_db(
 }
 
 /// Poll the T3 Code database for orchestration events written since the last poll.
-pub(crate) fn poll_connection(connection: &Connection, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
+pub(crate) fn poll_connection(
+    connection: &Connection,
+    seen: &mut HashSet<String>,
+) -> Vec<StoreEvent> {
     poll_connection_at(connection, seen, crate::now_ms())
 }
 

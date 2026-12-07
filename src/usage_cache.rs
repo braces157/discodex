@@ -557,9 +557,9 @@ impl UsagePreloaderHandle {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.dirty
                 || !state.has_completed_scan
-                || state
-                    .last_scan_completed_at
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(FRESH_CACHE_MAX_AGE_MS as u64))
+                || state.last_scan_completed_at.is_none_or(|t| {
+                    t.elapsed() >= Duration::from_millis(FRESH_CACHE_MAX_AGE_MS as u64)
+                })
                 || rates_fingerprint(&self.rates_path) != state.last_scan_rates
                 || current_local_date() != state.last_scan_local_date
                 || current_hour_start_ms(crate::now_ms()) != state.last_scan_hour_start_ms
@@ -730,12 +730,10 @@ fn run_preloader_loop(
     let mut last_published_archive_rev: Option<u64> = existing_cache
         .as_ref()
         .map(|c| c.bundle.all.archive.archive_revision);
-    let mut last_published_rates_fp: Option<RatesFingerprint> = existing_cache
-        .as_ref()
-        .map(|c| c.rates_fingerprint.clone());
-    let mut last_published_date: Option<String> = existing_cache
-        .as_ref()
-        .map(|c| c.local_date.clone());
+    let mut last_published_rates_fp: Option<RatesFingerprint> =
+        existing_cache.as_ref().map(|c| c.rates_fingerprint.clone());
+    let mut last_published_date: Option<String> =
+        existing_cache.as_ref().map(|c| c.local_date.clone());
     let mut last_published_hour_ms: Option<i64> = existing_cache
         .as_ref()
         .and_then(|c| current_hour_start_ms(c.bundle.refreshed_at_ms()));
@@ -822,7 +820,13 @@ fn run_preloader_loop(
                     }
                     Err(err) => {
                         crate::log_line(&format!("usage preloader failed to save cache: {err}"));
-                        (rates_fp, fallback_date, fallback_refreshed_at_ms, None, None)
+                        (
+                            rates_fp,
+                            fallback_date,
+                            fallback_refreshed_at_ms,
+                            None,
+                            None,
+                        )
                     }
                 };
                 let applied_hour = current_hour_start_ms(applied_refreshed_at_ms);
@@ -1121,7 +1125,9 @@ mod tests {
         // Real transcript, WAL, and Cline/Roo `tasks/` writes still mark dirty.
         assert_eq!(
             classify_changed_paths(
-                &[dir.0.join(".gemini/antigravity/brain/conv-1/.system_generated/logs/transcript.jsonl")],
+                &[dir.0.join(
+                    ".gemini/antigravity/brain/conv-1/.system_generated/logs/transcript.jsonl"
+                )],
                 &config_path,
                 &rates_path
             ),
@@ -1129,7 +1135,9 @@ mod tests {
         );
         assert_eq!(
             classify_changed_paths(
-                &[dir.0.join("globalStorage/rooveterinaryinc.roo-cline/tasks/123/ui_messages.json")],
+                &[dir
+                    .0
+                    .join("globalStorage/rooveterinaryinc.roo-cline/tasks/123/ui_messages.json")],
                 &config_path,
                 &rates_path
             ),

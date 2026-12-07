@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::{StoreEvent, column_json, column_text_opt};
 #[cfg(test)]
 use super::open_database;
+use super::{StoreEvent, column_json, column_text_opt};
 use crate::events::{
     ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
     project_name, timestamp_ms,
@@ -80,7 +80,10 @@ pub fn poll(db: &Path, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
     poll_connection(&connection, seen)
 }
 
-pub(crate) fn poll_connection(connection: &Connection, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
+pub(crate) fn poll_connection(
+    connection: &Connection,
+    seen: &mut HashSet<String>,
+) -> Vec<StoreEvent> {
     let Some(rows) = read_rows(connection) else {
         return Vec::new();
     };

@@ -257,10 +257,7 @@ impl UsageScanner {
         if is_cancelled(Some(cancel)) {
             return IncrementalScanOutcome::Cancelled;
         }
-        let current_archive_rev = self
-            .store
-            .as_ref()
-            .map_or(0, UsageStore::archive_revision);
+        let current_archive_rev = self.store.as_ref().map_or(0, UsageStore::archive_revision);
         if !force_rebuild
             && let Some((prev_fp, prev_rev)) = unchanged_if
             && prepared.sources_fingerprint.as_deref() == Some(prev_fp)
@@ -416,9 +413,13 @@ impl UsageScanner {
                     .filter(|key| !next_hashes.contains_key(*key))
                     .cloned()
                     .collect();
-                store.sync_session_summaries_delta(&upserts, &deletes).is_ok()
+                store
+                    .sync_session_summaries_delta(&upserts, &deletes)
+                    .is_ok()
             } else {
-                store.replace_session_summaries(&bundle.all.sessions).is_ok()
+                store
+                    .replace_session_summaries(&bundle.all.sessions)
+                    .is_ok()
             };
             if write_ok {
                 self.last_written_summaries = Some(next_hashes);

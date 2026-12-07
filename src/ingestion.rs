@@ -31,8 +31,9 @@ fn sqlite_file_stamp(db: &Path) -> Option<DbFileStamp> {
     let meta = std::fs::metadata(db).ok()?;
     let mut wal = db.as_os_str().to_os_string();
     wal.push("-wal");
-    let (wal_len, wal_mtime) = std::fs::metadata(Path::new(&wal))
-        .map_or((0, None), |wal_meta| (wal_meta.len(), wal_meta.modified().ok()));
+    let (wal_len, wal_mtime) = std::fs::metadata(Path::new(&wal)).map_or((0, None), |wal_meta| {
+        (wal_meta.len(), wal_meta.modified().ok())
+    });
     Some(DbFileStamp {
         db_len: meta.len(),
         db_mtime: meta.modified().ok(),
@@ -316,10 +317,9 @@ impl Ingestion {
                     .is_some_and(|obs| obs.result.is_ok());
                 let age_ms = now.saturating_sub(*last_polled_ms);
                 if prev_ok {
-                    let needs_timer = self
-                        .databases
-                        .get(&database)
-                        .is_some_and(|seen| sources::sqlite_has_active_timer(source.provider, seen));
+                    let needs_timer = self.databases.get(&database).is_some_and(|seen| {
+                        sources::sqlite_has_active_timer(source.provider, seen)
+                    });
                     if !needs_timer || age_ms < SQLITE_ACTIVE_TIMER_POLL_MS {
                         continue;
                     }
@@ -330,7 +330,8 @@ impl Ingestion {
 
             let result = sources::open_database(&database)
                 .and_then(|connection| {
-                    connection.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))?;
+                    connection
+                        .query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))?;
                     Ok(connection)
                 })
                 .map_err(|_| {

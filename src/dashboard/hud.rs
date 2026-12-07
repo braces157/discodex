@@ -342,19 +342,17 @@ impl HudView {
             .map(|snap| build_hud_rows(snap, now_ms, peek))
             .unwrap_or_default();
         let today = usage_cache::current_local_date();
-        let (cached_usage_cost, cached_usage_recent, usage_stamp) = match (
-            usage_cache_path.as_deref(),
-            usage_scope_key.as_deref(),
-        ) {
-            (Some(cache_path), Some(scope_key)) => {
-                let (loaded, stamp) = usage_cache::load_cache_with_stamp(cache_path, scope_key);
-                let (cost, recent) = loaded
-                    .map(|cached| extract_usage_cost_and_recent(cached, &today))
-                    .unwrap_or((None, Vec::new()));
-                (cost, recent, stamp.map(|s| (s, today)))
-            }
-            _ => (None, Vec::new(), None),
-        };
+        let (cached_usage_cost, cached_usage_recent, usage_stamp) =
+            match (usage_cache_path.as_deref(), usage_scope_key.as_deref()) {
+                (Some(cache_path), Some(scope_key)) => {
+                    let (loaded, stamp) = usage_cache::load_cache_with_stamp(cache_path, scope_key);
+                    let (cost, recent) = loaded
+                        .map(|cached| extract_usage_cost_and_recent(cached, &today))
+                        .unwrap_or((None, Vec::new()));
+                    (cost, recent, stamp.map(|s| (s, today)))
+                }
+                _ => (None, Vec::new(), None),
+            };
         let recent_history = merge_recent_history(last_live_snap.as_ref(), &cached_usage_recent);
         let today_cost_usd = cached_usage_cost;
 
@@ -511,7 +509,12 @@ impl HudView {
         false
     }
 
-    fn reload_live(&mut self, force_usage: bool, force_rebuild: bool, cx: &mut Context<Self>) -> bool {
+    fn reload_live(
+        &mut self,
+        force_usage: bool,
+        force_rebuild: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let mut live_changed = false;
         if let Some(path) = self.live_path.as_deref() {
             let stamp = usage_cache::cache_file_stamp(path);

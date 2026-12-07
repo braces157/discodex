@@ -188,7 +188,9 @@ fn collect_logs(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let is_dir = entry.file_type().map_or_else(|_| path.is_dir(), |ft| ft.is_dir());
+        let is_dir = entry
+            .file_type()
+            .map_or_else(|_| path.is_dir(), |ft| ft.is_dir());
         if is_dir {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();

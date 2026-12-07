@@ -26,9 +26,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::{StoreEvent, column_json, column_text_opt};
 #[cfg(test)]
 use super::open_database;
+use super::{StoreEvent, column_json, column_text_opt};
 use crate::events::{
     ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
     project_name, timestamp_ms,

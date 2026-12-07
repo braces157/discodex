@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::{StoreEvent, column_json, column_text_opt};
 #[cfg(test)]
 use super::open_database;
+use super::{StoreEvent, column_json, column_text_opt};
 use crate::events::{
     ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
     project_name, timestamp_ms,
@@ -40,7 +40,10 @@ pub fn databases(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Poll the ZCode SQLite database for newly written session/turn/tool activity.
-pub(crate) fn poll_connection(connection: &Connection, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
+pub(crate) fn poll_connection(
+    connection: &Connection,
+    seen: &mut HashSet<String>,
+) -> Vec<StoreEvent> {
     poll_connection_at(connection, seen, crate::now_ms())
 }
 
