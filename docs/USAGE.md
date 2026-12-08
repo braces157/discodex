@@ -64,7 +64,7 @@ Supported local stores include:
 - **Claude Code** (`claude-code`) — project `.jsonl` logs (`CLAUDE_CONFIG_DIR` supported)
 - **Google Antigravity** (`antigravity`) — `transcript.jsonl` conversation logs under `~\.gemini\antigravity\brain`
 - **T3 Code** (`t3-code`) — ACP provider `transcript.jsonl` conversation logs under `~\.t3\userdata\providers\antigravity` (each thread tracked as its own session)
-- **DeepSeek Harness** (`deepseek-harness`) — `session.v4.jsonl` and compressed `session.v4.jsonl.zstd` logs
+- **DeepSeek Harness** (`deepseek-harness`) — `session.v4.jsonl` and compressed `session.v4.jsonl.zstd` logs (`DSH_HOME` / `DEEPSEEK_HARNESS_HOME` supported)
 - **Gemini CLI** (`gemini-cli`) — `chats/*.json` and `chats/*.jsonl` transcripts
 - **Qwen Code** (`qwen-code`) — `chats/*.jsonl` telemetry and assistant logs
 - **OpenCode** (`opencode`) — SQLite `opencode*.db` message tables (deduplicated across v1/v2 tables)
