@@ -22,6 +22,7 @@ pub mod continue_dev;
 pub mod copilot_cli;
 pub mod crush;
 pub mod cursor;
+pub mod deepseek;
 pub mod droid;
 pub mod gemini_cli;
 pub mod goose;
@@ -61,6 +62,7 @@ pub struct StoreEvent {
 pub fn parse_log_line(provider: Provider, line: &str) -> Vec<ParsedEvent> {
     match provider {
         Provider::GeminiCli => gemini_cli::parse_line(line),
+        Provider::DeepSeekHarness => deepseek::parse_line(line),
         Provider::QwenCode => qwen_code::parse_line(line),
         Provider::CopilotCli => copilot_cli::parse_line(line),
         Provider::FactoryDroid => droid::parse_line(line),

@@ -59,9 +59,57 @@ impl RateIndex {
     }
 
     pub(crate) fn resolve(&self, provider: &str, model: &str) -> Option<&Rate> {
-        self.resolve_direct(provider, model).or_else(|| {
-            strip_effort_suffix(model).and_then(|base| self.resolve_direct(provider, base))
-        })
+        if let Some(rate) = self.resolve_direct(provider, model) {
+            return Some(rate);
+        }
+        let lower = model.to_ascii_lowercase();
+        let mut candidates = Vec::with_capacity(6);
+        let mut push_candidate = |candidate: &str| {
+            if !candidate.is_empty()
+                && candidate != model
+                && !candidates
+                    .iter()
+                    .any(|existing: &String| existing == candidate)
+            {
+                candidates.push(candidate.to_owned());
+            }
+        };
+
+        push_candidate(&lower);
+        if let Some(base) = strip_effort_suffix(&lower) {
+            push_candidate(base);
+        }
+        let stripped_ns = lower
+            .rsplit_once('/')
+            .map(|(_, tail)| tail)
+            .unwrap_or(&lower);
+        push_candidate(stripped_ns);
+        let stripped_route = strip_routing_suffixes(stripped_ns);
+        push_candidate(stripped_route);
+        if let Some(base) = strip_effort_suffix(stripped_route) {
+            push_candidate(base);
+        }
+
+        for candidate in &candidates {
+            if let Some(rate) = self.resolve_direct(provider, candidate) {
+                return Some(rate);
+            }
+        }
+        None
+    }
+}
+
+fn strip_routing_suffixes(mut model: &str) -> &str {
+    loop {
+        if let Some(base) = model
+            .strip_suffix(":free")
+            .or_else(|| model.strip_suffix("-free"))
+            .or_else(|| model.strip_suffix("-sg"))
+        {
+            model = base;
+        } else {
+            return model;
+        }
     }
 }
 

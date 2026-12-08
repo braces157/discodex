@@ -440,10 +440,38 @@ output_per_million = 1.20
 
 [[rates]]
 provider = "deepseek-harness"
+model = "deepseek-v4.1-flash"
+input_per_million = 0.30
+cached_input_per_million = 0.006
+output_per_million = 1.20
+
+[[rates]]
+provider = "deepseek-harness"
+model = "deepseek-v4-flash"
+input_per_million = 0.30
+cached_input_per_million = 0.006
+output_per_million = 1.20
+
+[[rates]]
+provider = "deepseek-harness"
 model = "deepseek-v4-pro"
 input_per_million = 1.32
 cached_input_per_million = 0.044
 output_per_million = 3.96
+
+[[rates]]
+provider = "deepseek-harness"
+model = "minimax-m3.1-flash"
+input_per_million = 0.15
+cached_input_per_million = 0.015
+output_per_million = 0.60
+
+[[rates]]
+provider = "deepseek-harness"
+model = "kimi-k3.1-pro"
+input_per_million = 2.00
+cached_input_per_million = 0.20
+output_per_million = 10.00
 
 [[rates]]
 provider = "qwen-code"

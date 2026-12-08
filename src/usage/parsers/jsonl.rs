@@ -430,8 +430,34 @@ fn parse_deepseek_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::R
                     }
                     in_seed = value["isSeeded"].as_bool() == Some(true);
                 }
+                "working-directory/change" => {
+                    if let Some(sess) = &session
+                        && let Some(proj) = extract_project_from_fields(
+                            &value,
+                            &["/data/cwd", "/data/workspace"],
+                            &mut resolver,
+                        )
+                    {
+                        parsed.session_projects.insert(sess.clone(), proj);
+                    }
+                }
                 "session/end-seed" => {
                     in_seed = false;
+                }
+                "model/selection" => {
+                    let model = label(&value["data"]["model"], 128);
+                    if !model.is_empty() {
+                        if context.model != model {
+                            context.effort.clear();
+                        }
+                        context.model = model;
+                    }
+                }
+                "subagent/descriptor" => {
+                    let model = label(&value["data"]["agentModel"], 128);
+                    if !model.is_empty() && context.model.is_empty() {
+                        context.model = model;
+                    }
                 }
                 "request/header" => {
                     let cfg = &value["data"]["header"]["config"];
