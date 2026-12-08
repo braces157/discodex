@@ -1,6 +1,6 @@
 //! Top-Edge Dynamic Island HUD (`--hud` / `--hud --peek`).
 //!
-//! Renders a pure `#000000`, zero-rectangle-backdrop Apple Calm island anchored
+//! Renders a flat matte `#0E0E11`, zero-rectangle-backdrop Apple Calm island anchored
 //! to the top center of the active monitor. At rest, displays only a subtle
 //! click-through `3.5px` top-edge bezel bar (automatically hidden during
 //! fullscreen apps/games). Resting the cursor on the top-center bezel widens
@@ -26,7 +26,7 @@ use gpui::{
 use super::{
     chart_math::SpringState,
     format::{format_cost, format_relative_time},
-    theme::{Assets, FONT_ICON, FONT_MONO, FONT_UI, provider_display, with_alpha},
+    theme::{Assets, FONT_ICON, FONT_UI, provider_display, with_alpha},
     window::{
         HudMonitor, HudPeekEvent, acquire_hud_mutex, configure_hud_window, cursor_bezel_state,
         is_cursor_near_island, is_hud_suppressed, is_primary_mouse_down, position_hud_window,
@@ -43,11 +43,11 @@ use crate::{
     usage_cache,
 };
 
-const HUD_WINDOW_W: f32 = 396.0;
+const HUD_WINDOW_W: f32 = 424.0;
 const HUD_RESTING_WIN_H: f32 = 10.0;
 const HUD_COMPACT_WIN_H: f32 = 52.0;
 const HUD_COMPACT_H: f32 = 36.0;
-const HUD_EXPANDED_W: f32 = 368.0;
+const HUD_EXPANDED_W: f32 = 396.0;
 const HUD_TOP_REST_Y: f32 = 4.0;
 const HUD_TOP_HIDDEN_Y: f32 = -42.0;
 const HUD_LEAVE_GRACE_MS: u64 = 260;
@@ -60,6 +60,18 @@ const HUD_RESTING_TICK_MS: u64 = 100;
 const HUD_RESTING_PULSE_MS: u64 = 200;
 const HUD_MAX_VISIBLE_AGENTS: usize = 6;
 const HUD_MAX_EXPANDED_H: f32 = 540.0;
+
+const HUD_BG: u32 = 0x0E0E11;
+const HUD_PILL_BG: u32 = 0x1A1A20;
+const HUD_PILL_HOVER: u32 = 0x24242C;
+const HUD_STEPS_BG: u32 = 0x15151A;
+const HUD_DIVIDER: u32 = 0xFFFFFF0F;
+const HUD_ROW_HOVER: u32 = 0xFFFFFF0C;
+const HUD_TEXT_PRIMARY: u32 = 0xFAFAFA;
+const HUD_TEXT_SECONDARY: u32 = 0x9898A4;
+const HUD_TEXT_MUTED: u32 = 0x6C6C78;
+const HUD_CTA_BLUE: u32 = 0x2F74FF;
+const HUD_CTA_BLUE_HOVER: u32 = 0x3F81FF;
 
 const COLOR_RUN: u32 = 0x3EE08F;
 const COLOR_PLAN: u32 = 0xF5B74A;
@@ -102,16 +114,6 @@ impl HudKind {
     fn accent(self) -> u32 {
         match self {
             Self::Input => COLOR_INPUT,
-            Self::Done | Self::Run => COLOR_RUN,
-            Self::Plan => COLOR_PLAN,
-            Self::Waiting => COLOR_WAITING,
-            Self::Idle => COLOR_IDLE,
-        }
-    }
-
-    fn text_accent(self) -> u32 {
-        match self {
-            Self::Input => COLOR_INPUT_TEXT,
             Self::Done | Self::Run => COLOR_RUN,
             Self::Plan => COLOR_PLAN,
             Self::Waiting => COLOR_WAITING,
@@ -435,20 +437,18 @@ impl HudView {
 
         cx.spawn(async move |this, cx| {
             loop {
-                let resting_settled = this
-                    .read_with(cx, |view, _| {
-                        view.mode == HudMode::Resting
-                            && view.dwell_progress <= 0.001
-                            && !view.resting_in_zone
-                            && (view.lip_w.value - 64.0).abs() <= 0.25
-                            && view.lip_w.velocity.abs() <= 0.25
+                let interval = this
+                    .read_with(cx, |view, _| match view.mode {
+                        HudMode::Resting => {
+                            if view.resting_in_zone || view.dwell_progress > 0.001 {
+                                25
+                            } else {
+                                HUD_RESTING_TICK_MS
+                            }
+                        }
+                        HudMode::Compact | HudMode::Expanded | HudMode::Tucking => 40,
                     })
-                    .unwrap_or(false);
-                let interval = if resting_settled {
-                    HUD_RESTING_TICK_MS
-                } else {
-                    16
-                };
+                    .unwrap_or(HUD_RESTING_TICK_MS);
                 Timer::after(Duration::from_millis(interval)).await;
                 let keep_going = this
                     .update(cx, |view, cx| view.on_tick(cx))
@@ -546,7 +546,7 @@ impl HudView {
                 .retain(|id| valid_ids.contains(id.as_str()));
             self.sync_targets(cx);
         }
-        live_changed || usage_changed
+        live_changed || usage_changed || needs_elapsed_tick
     }
 
     fn compact_target_width(&self) -> f32 {
@@ -556,7 +556,13 @@ impl HudView {
     fn expanded_target_height(&self) -> f32 {
         if self.rows.is_empty() && !self.recent_history.is_empty() {
             let count = self.recent_history.len().min(3) as f32;
-            return (45.0 + count * 64.0 + 2.0).clamp(111.0, HUD_MAX_EXPANDED_H);
+            let header_h = 54.0;
+            let list_pad = 8.0;
+            let row_h = 51.0;
+            let gaps = (count - 1.0).max(0.0) * 2.0;
+            let footer_h = 35.0;
+            return (header_h + list_pad + count * row_h + gaps + footer_h)
+                .clamp(146.0, HUD_MAX_EXPANDED_H);
         }
         estimate_expanded_height(&self.rows, &self.expanded_steps)
     }
@@ -612,6 +618,7 @@ impl HudView {
         self.peek_hovered = false;
         self.peek_started_at = now;
         self.unfurled_at = now;
+        self.last_frame = now;
         self.left_hover_at = None;
         self.dwell_progress = 0.0;
         self.resting_in_zone = false;
@@ -635,6 +642,7 @@ impl HudView {
         self.mode = HudMode::Expanded;
         self.peek_mode = false;
         self.left_hover_at = None;
+        self.last_frame = Instant::now();
         self.sync_targets(cx);
         cx.notify();
     }
@@ -645,6 +653,7 @@ impl HudView {
         }
         self.mode = HudMode::Compact;
         self.left_hover_at = None;
+        self.last_frame = Instant::now();
         self.sync_targets(cx);
         cx.notify();
     }
@@ -655,22 +664,39 @@ impl HudView {
         }
         self.mode = HudMode::Tucking;
         self.expanded_steps.clear();
+        self.last_frame = Instant::now();
         self.slide_y.set_target(HUD_TOP_HIDDEN_Y);
         cx.notify();
+    }
+
+    fn finish_tuck(&mut self, cx: &mut Context<Self>) {
+        self.mode = HudMode::Resting;
+        self.peek_mode = false;
+        self.show_recent_done = false;
+        self.dwell_progress = 0.0;
+        self.lip_w.snap_to(64.0);
+        // Disarm dwell tracker until cursor leaves top edge so it won't bounce back open.
+        self.dwell.tick(
+            false,
+            false,
+            true,
+            crate::now_ms(),
+            self.hud_settings.hover_delay_ms,
+        );
+        self.sync_targets(cx);
     }
 
     fn toggle_steps(&mut self, id: String, cx: &mut Context<Self>) {
         if !self.expanded_steps.remove(&id) {
             self.expanded_steps.insert(id);
         }
+        self.last_frame = Instant::now();
         self.sync_targets(cx);
         cx.notify();
     }
 
     fn on_tick(&mut self, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
-        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.05);
-        self.last_frame = now;
 
         let mut data_changed = false;
         if now.duration_since(self.last_config_refresh)
@@ -776,11 +802,16 @@ impl HudView {
                 now_ms,
                 self.hud_settings.hover_delay_ms,
             );
+            let prev_dwell = self.dwell_progress;
             self.dwell_progress = self
                 .dwell
                 .progress(now_ms, self.hud_settings.hover_delay_ms);
-            self.lip_w.set_target(64.0 + self.dwell_progress * 58.0);
-            let lip_moving = self.lip_w.step(dt, 22.0, 0.90);
+            let target_lip = 64.0 + self.dwell_progress * 58.0;
+            let lip_target_changed = (self.lip_w.target - target_lip).abs() > 0.2;
+            if lip_target_changed {
+                self.last_frame = now;
+                self.lip_w.set_target(target_lip);
+            }
 
             if triggered {
                 self.unfurl(false, cx);
@@ -789,7 +820,11 @@ impl HudView {
             let pulse_due = !self.rows.is_empty()
                 && now.duration_since(self.last_resting_pulse)
                     >= Duration::from_millis(HUD_RESTING_PULSE_MS);
-            if data_changed || lip_moving || self.dwell_progress > 0.0 || pulse_due {
+            if data_changed
+                || lip_target_changed
+                || (self.dwell_progress - prev_dwell).abs() > 0.001
+                || pulse_due
+            {
                 if pulse_due {
                     self.last_resting_pulse = now;
                 }
@@ -808,45 +843,12 @@ impl HudView {
                 .detach();
         }
 
-        // Crisp Apple Dynamic Island spring physics (~260-300ms settle).
-        let (y_omega, y_zeta) = if self.mode == HudMode::Tucking {
-            (20.0, 0.96)
-        } else {
-            (17.5, 0.84)
-        };
-        let y_moving = self.slide_y.step(dt, y_omega, y_zeta);
-        let w_moving = self.island_w.step(dt, 18.5, 0.85);
-        let h_moving = self.island_h.step(dt, 18.5, 0.85);
-
         if self.mode == HudMode::Tucking {
-            if !y_moving || self.slide_y.value <= HUD_TOP_HIDDEN_Y + 2.5 {
-                self.mode = HudMode::Resting;
-                self.peek_mode = false;
-                self.show_recent_done = false;
-                self.dwell_progress = 0.0;
-                self.lip_w.snap_to(64.0);
-                // Disarm dwell tracker until cursor leaves top edge so it won't bounce back open.
-                self.dwell.tick(
-                    false,
-                    false,
-                    true,
-                    crate::now_ms(),
-                    self.hud_settings.hover_delay_ms,
-                );
-                self.sync_targets(cx);
+            if self.slide_y.value <= HUD_TOP_HIDDEN_Y + 1.5 {
+                self.finish_tuck(cx);
                 cx.notify();
-                return true;
             }
-            cx.notify();
             return true;
-        }
-
-        // Shrink transparent canvas back to compact strip once collapse morph settles.
-        if self.mode == HudMode::Compact
-            && !h_moving
-            && self.last_window_h > HUD_COMPACT_WIN_H + 1.0
-        {
-            self.ensure_window_state(HUD_COMPACT_WIN_H, false, cx);
         }
 
         let near = is_cursor_near_island(
@@ -902,8 +904,9 @@ impl HudView {
             HudMode::Resting | HudMode::Tucking => {}
         }
 
-        let _ = (y_moving, w_moving, h_moving);
-        cx.notify();
+        if data_changed {
+            cx.notify();
+        }
         true
     }
 
@@ -976,10 +979,10 @@ impl HudView {
                         .child(
                             div()
                                 .pb(px(1.))
-                                .text_size(px(12.5))
+                                .text_size(px(13.))
                                 .line_height(px(16.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xF4F4F5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(HUD_TEXT_PRIMARY))
                                 .truncate()
                                 .child(primary.project.clone()),
                         )
@@ -987,12 +990,12 @@ impl HudView {
                             div()
                                 .pb(px(1.))
                                 .flex_shrink_0()
-                                .text_size(px(12.))
+                                .text_size(px(12.5))
                                 .line_height(px(16.))
                                 .text_color(rgb(if primary.kind == HudKind::Input {
                                     COLOR_INPUT_TEXT
                                 } else {
-                                    0x8B8B90
+                                    HUD_TEXT_SECONDARY
                                 }))
                                 .child(primary.kind.status_label()),
                         )
@@ -1000,13 +1003,13 @@ impl HudView {
                             d.child(
                                 div()
                                     .flex_shrink_0()
-                                    .px(px(5.5))
-                                    .py(px(1.))
+                                    .px(px(6.5))
+                                    .py(px(1.5))
                                     .rounded(px(99.))
-                                    .bg(rgba(0xFFFFFF14))
-                                    .text_size(px(10.5))
+                                    .bg(rgb(HUD_PILL_BG))
+                                    .text_size(px(11.))
                                     .line_height(px(13.))
-                                    .text_color(rgb(0xD1D1D6))
+                                    .text_color(rgb(HUD_TEXT_SECONDARY))
                                     .child(chip),
                             )
                         }),
@@ -1020,9 +1023,9 @@ impl HudView {
                         .child(
                             div()
                                 .pb(px(1.))
-                                .text_size(px(12.))
+                                .text_size(px(12.5))
                                 .line_height(px(16.))
-                                .text_color(rgb(0x8B8B90))
+                                .text_color(rgb(HUD_TEXT_SECONDARY))
                                 .child(format_duration_short(primary.elapsed_ms)),
                         )
                         .when(!secondary_dots.is_empty(), |d| {
@@ -1043,7 +1046,7 @@ impl HudView {
             let spend = self
                 .today_cost_usd
                 .filter(|c| *c > 0.0)
-                .map(|c| format!("${c:.2} today"));
+                .map(|c| format!("${c:.2}"));
             div()
                 .size_full()
                 .opacity(content_alpha)
@@ -1051,7 +1054,7 @@ impl HudView {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(12.))
+                .gap(px(10.))
                 .child(
                     div()
                         .flex_shrink_0()
@@ -1060,29 +1063,20 @@ impl HudView {
                         .gap(px(8.))
                         .child(
                             img(self.assets.hud_brand_icon())
-                                .size(px(16.))
+                                .size(px(18.))
                                 .flex_shrink_0()
-                                .rounded(px(4.))
+                                .rounded(px(5.))
                                 .object_fit(ObjectFit::Contain),
                         )
                         .child(
                             div()
                                 .pb(px(1.))
                                 .flex_shrink_0()
-                                .text_size(px(12.5))
+                                .text_size(px(13.))
                                 .line_height(px(16.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xF4F4F5))
-                                .child("Discodex"),
-                        )
-                        .child(
-                            div()
-                                .pb(px(1.))
-                                .flex_shrink_0()
-                                .text_size(px(12.))
-                                .line_height(px(16.))
-                                .text_color(rgb(0x8B8B90))
-                                .child("Idle"),
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(HUD_TEXT_PRIMARY))
+                                .child("All quiet"),
                         ),
                 )
                 .when_some(spend, |d, label| {
@@ -1090,9 +1084,9 @@ impl HudView {
                         div()
                             .pb(px(1.))
                             .flex_shrink_0()
-                            .text_size(px(12.))
+                            .text_size(px(12.5))
                             .line_height(px(16.))
-                            .text_color(rgb(0x8B8B90))
+                            .text_color(rgb(HUD_TEXT_SECONDARY))
                             .child(label),
                     )
                 })
@@ -1134,53 +1128,58 @@ impl HudView {
             "No active agents".to_string()
         };
 
+        let header_sub: Option<(String, u32)> = if waiting_count > 0 {
+            Some((format!("{waiting_count} waiting on you"), COLOR_INPUT_TEXT))
+        } else if working_count > 0 && passive_waiting_count > 0 {
+            Some((format!("{passive_waiting_count} waiting"), COLOR_WAITING))
+        } else if self.rows.is_empty() && !self.recent_history.is_empty() {
+            Some(("No active runs".to_string(), HUD_TEXT_MUTED))
+        } else {
+            None
+        };
+
         let header = div()
             .w_full()
             .flex_shrink_0()
-            .px(px(16.))
-            .py(px(9.))
+            .pl(px(16.))
+            .pr(px(14.))
+            .pt(px(10.))
+            .pb(px(9.))
             .border_b_1()
-            .border_color(rgba(0xFFFFFF12))
+            .border_color(rgba(HUD_DIVIDER))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.))
+            .gap(px(10.))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .items_center()
-                    .gap(px(6.))
+                    .flex_col()
+                    .gap(px(1.))
                     .child(
                         div()
-                            .pb(px(1.))
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0x8B8B90))
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(HUD_TEXT_PRIMARY))
+                            .truncate()
                             .child(header_title),
                     )
-                    .when(waiting_count > 0, |d| {
+                    .when_some(header_sub, |d, (sub_text, sub_color)| {
                         d.child(
                             div()
-                                .pb(px(1.))
-                                .text_size(px(11.5))
-                                .line_height(px(16.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(COLOR_INPUT_TEXT))
-                                .child(format!("· {waiting_count} waiting on you")),
-                        )
-                    })
-                    .when(working_count > 0 && passive_waiting_count > 0, |d| {
-                        d.child(
-                            div()
-                                .pb(px(1.))
-                                .text_size(px(11.5))
-                                .line_height(px(16.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(COLOR_WAITING))
-                                .child(format!("· {passive_waiting_count} waiting")),
+                                .text_size(px(12.))
+                                .line_height(px(15.))
+                                .font_weight(if sub_color == HUD_TEXT_MUTED {
+                                    FontWeight::NORMAL
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(rgb(sub_color))
+                                .truncate()
+                                .child(sub_text),
                         )
                     }),
             )
@@ -1194,17 +1193,20 @@ impl HudView {
                         div()
                             .id("hud-open-discodex")
                             .h(px(26.))
-                            .px(px(10.))
-                            .rounded(px(13.))
+                            .px(px(12.))
+                            .rounded_full()
+                            .bg(rgb(HUD_PILL_BG))
                             .flex()
                             .items_center()
-                            .hover(|s| s.bg(rgb(0x1C1C1F)).text_color(rgb(0xFFFFFF)))
+                            .justify_center()
+                            .hover(|s| s.bg(rgb(HUD_PILL_HOVER)))
                             .cursor_pointer()
                             .pb(px(1.))
-                            .text_size(px(11.5))
-                            .line_height(px(15.))
-                            .text_color(rgb(0x77777D))
-                            .child("Open Discodex")
+                            .text_size(px(12.))
+                            .line_height(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(HUD_TEXT_PRIMARY))
+                            .child("Open")
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|view, _, _, cx| {
@@ -1218,15 +1220,16 @@ impl HudView {
                         div()
                             .id("hud-collapse")
                             .size(px(26.))
-                            .rounded(px(13.))
+                            .rounded_full()
+                            .bg(rgb(HUD_PILL_BG))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(rgb(0x1C1C1F)).text_color(rgb(0xFFFFFF)))
+                            .hover(|s| s.bg(rgb(HUD_PILL_HOVER)).text_color(rgb(HUD_TEXT_PRIMARY)))
                             .cursor_pointer()
                             .font_family(FONT_ICON)
-                            .text_size(px(10.))
-                            .text_color(rgb(0x77777D))
+                            .text_size(px(9.5))
+                            .text_color(rgb(HUD_TEXT_SECONDARY))
                             .child("\u{E70E}")
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1238,9 +1241,17 @@ impl HudView {
                     ),
             );
 
+        let mut pinned_footer = None;
         let body = if self.rows.is_empty() && !self.recent_history.is_empty() {
             let now_ms = crate::now_ms();
-            let mut hist_col = div().w_full().flex_shrink_0().flex().flex_col();
+            let mut hist_col = div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(6.))
+                .py(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(2.));
             for (idx, item) in self.recent_history.iter().take(3).enumerate() {
                 let icon = self.assets.hud_provider_icon(&item.provider_slug);
                 let fallback_letter = item
@@ -1253,184 +1264,238 @@ impl HudView {
                 let focus_slug = item.provider_slug.clone();
                 let focus_project = item.project.clone();
                 let rel = format_relative_time(item.last_seen_ms, now_ms);
+                let meta_line = if item.subline.is_empty() {
+                    item.provider_name.clone()
+                } else {
+                    format!("{} · {}", item.provider_name, item.subline)
+                };
 
                 hist_col = hist_col.child(
                     div()
+                        .id(("hud-recent-row", idx))
                         .w_full()
                         .px(px(10.))
                         .py(px(8.))
-                        .when(idx > 0, |d| d.border_t_1().border_color(rgba(0xFFFFFF10)))
-                        .child(
-                            div()
-                                .id(("hud-recent-row", idx))
-                                .w_full()
-                                .px(px(8.))
-                                .py(px(6.))
-                                .rounded(px(12.))
-                                .hover(|s| s.bg(rgba(0xFFFFFF0A)))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |view, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let slug = focus_slug.clone();
-                                        let project = focus_project.clone();
-                                        cx.foreground_executor()
-                                            .spawn(async move {
-                                                if !crate::foreground::focus_provider_window(
-                                                    &slug, &project,
-                                                ) {
-                                                    let _ = show_workbench();
-                                                }
-                                            })
-                                            .detach();
-                                        view.begin_tuck(cx);
-                                    }),
-                                )
+                        .rounded(px(14.))
+                        .hover(|s| s.bg(rgba(HUD_ROW_HOVER)))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, _, cx| {
+                                cx.stop_propagation();
+                                let slug = focus_slug.clone();
+                                let project = focus_project.clone();
+                                cx.foreground_executor()
+                                    .spawn(async move {
+                                        if !crate::foreground::focus_provider_window(
+                                            &slug, &project,
+                                        ) {
+                                            let _ = show_workbench();
+                                        }
+                                    })
+                                    .detach();
+                                view.begin_tuck(cx);
+                            }),
+                        )
+                        .flex()
+                        .items_start()
+                        .gap(px(11.))
+                        .child(match icon {
+                            Some(src) => img(src)
+                                .size(px(34.))
+                                .flex_shrink_0()
+                                .rounded(px(9.))
+                                .object_fit(ObjectFit::Contain)
+                                .into_any_element(),
+                            None => div()
+                                .size(px(34.))
+                                .flex_shrink_0()
+                                .rounded(px(9.))
+                                .bg(rgb(HUD_PILL_BG))
                                 .flex()
                                 .items_center()
-                                .gap(px(12.))
-                                .child(match icon {
-                                    Some(src) => img(src)
-                                        .size(px(36.))
-                                        .flex_shrink_0()
-                                        .rounded(px(9.))
-                                        .object_fit(ObjectFit::Contain)
-                                        .into_any_element(),
-                                    None => div()
-                                        .size(px(36.))
-                                        .flex_shrink_0()
-                                        .rounded(px(9.))
-                                        .bg(rgb(0x000000))
-                                        .border_1()
-                                        .border_color(rgba(0xFFFFFF18))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xE5E5EA))
-                                        .child(fallback_letter)
-                                        .into_any_element(),
-                                })
+                                .justify_center()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(HUD_TEXT_PRIMARY))
+                                .child(fallback_letter)
+                                .into_any_element(),
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.5))
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xF4F4F5))
-                                                .truncate()
-                                                .child(item.project.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(11.))
-                                                .text_color(rgb(0x77777D))
-                                                .truncate()
-                                                .child(item.subline.clone()),
-                                        ),
+                                        .text_size(px(13.5))
+                                        .line_height(px(17.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(HUD_TEXT_PRIMARY))
+                                        .truncate()
+                                        .child(item.project.clone()),
                                 )
                                 .child(
                                     div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .flex_col()
-                                        .items_end()
-                                        .gap(px(3.))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(rgb(0x8B8B90))
-                                                .child(rel),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(rgb(0x6E6E73))
-                                                .child(item.provider_name.clone()),
-                                        ),
+                                        .text_size(px(12.))
+                                        .line_height(px(16.))
+                                        .text_color(rgb(HUD_TEXT_SECONDARY))
+                                        .truncate()
+                                        .child(meta_line),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .pt(px(1.))
+                                .text_size(px(12.))
+                                .text_color(rgb(HUD_TEXT_MUTED))
+                                .child(rel),
                         ),
                 );
             }
+
+            let spend_text = self
+                .today_cost_usd
+                .filter(|c| *c > 0.0)
+                .map(|c| format!("Today's spend ${c:.2}"))
+                .unwrap_or_else(|| "Watching 23 local harnesses".to_string());
+            pinned_footer = Some(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(16.))
+                    .py(px(9.))
+                    .border_t_1()
+                    .border_color(rgba(HUD_DIVIDER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(rgb(HUD_TEXT_MUTED))
+                            .child(spend_text),
+                    )
+                    .child(
+                        div()
+                            .id("hud-recent-open")
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(HUD_TEXT_SECONDARY))
+                            .hover(|s| s.text_color(rgb(HUD_TEXT_PRIMARY)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = show_workbench();
+                                    view.begin_tuck(cx);
+                                }),
+                            )
+                            .child("Open Discodex"),
+                    )
+                    .into_any_element(),
+            );
+
             hist_col.into_any_element()
         } else if self.rows.is_empty() {
             let spend = self
                 .today_cost_usd
                 .filter(|c| *c > 0.0)
-                .map(|c| format!("Today's spend: ${c:.2}"))
+                .map(|c| format!("Today's spend · ${c:.2} across 23 harnesses"))
                 .unwrap_or_else(|| "Watching all 23 local AI harnesses".to_string());
             div()
-                .id("hud-idle-card")
                 .w_full()
                 .flex_shrink_0()
-                .px(px(16.))
-                .py(px(16.))
-                .hover(|s| s.bg(rgba(0xFFFFFF08)))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|view, _, _, cx| {
-                        cx.stop_propagation();
-                        let _ = show_workbench();
-                        view.begin_tuck(cx);
-                    }),
-                )
+                .px(px(18.))
+                .py(px(14.))
                 .flex()
+                .flex_col()
                 .items_center()
-                .gap(px(12.))
                 .child(
                     img(self.assets.hud_brand_icon())
-                        .size(px(38.))
+                        .size(px(34.))
                         .rounded(px(9.))
                         .object_fit(ObjectFit::Contain),
                 )
                 .child(
                     div()
-                        .flex_1()
+                        .mt(px(10.))
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(HUD_TEXT_PRIMARY))
+                        .child("All quiet"),
+                )
+                .child(
+                    div()
+                        .mt(px(3.))
+                        .text_size(px(12.))
+                        .text_color(rgb(HUD_TEXT_SECONDARY))
+                        .child(spend),
+                )
+                .child(
+                    div()
+                        .id("hud-idle-card")
+                        .mt(px(13.))
+                        .w_full()
+                        .h(px(36.))
+                        .rounded_full()
+                        .bg(rgb(HUD_CTA_BLUE))
+                        .hover(|s| s.bg(rgb(HUD_CTA_BLUE_HOVER)))
+                        .cursor_pointer()
                         .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xFFFFFF))
-                                .child("All quiet"),
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xFFFFFF))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, _, _, cx| {
+                                cx.stop_propagation();
+                                let _ = show_workbench();
+                                view.begin_tuck(cx);
+                            }),
                         )
-                        .child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(px(11.))
-                                .text_color(rgb(0x8E8E93))
-                                .child(spend),
-                        ),
+                        .child("Open Discodex"),
                 )
                 .into_any_element()
         } else {
-            let mut rows_col = div().w_full().flex_shrink_0().flex().flex_col();
+            let mut rows_col = div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(6.))
+                .py(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(2.));
             for (idx, row) in self.rows.iter().take(HUD_MAX_VISIBLE_AGENTS).enumerate() {
                 rows_col = rows_col.child(self.render_agent_row(idx, row, t_secs, cx));
             }
             rows_col.into_any_element()
         };
 
-        div().size_full().flex().flex_col().child(header).child(
-            div()
-                .id("hud-expanded-body")
-                .w_full()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(body),
-        )
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .id("hud-expanded-body")
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .when_some(pinned_footer, |d, footer| d.child(footer))
     }
 
     fn render_agent_row(
@@ -1454,13 +1519,36 @@ impl HudView {
         let focus_slug = row.provider_slug.clone();
         let focus_project = row.project.clone();
 
+        let meta_line = match row.kind {
+            HudKind::Input => {
+                if row.subline.is_empty() {
+                    format!("Needs input · {}", row.provider_name)
+                } else {
+                    format!("Needs input · {}", row.subline)
+                }
+            }
+            HudKind::Done => row.subline.clone(),
+            _ => {
+                if row.subline.is_empty() {
+                    format!("{} · {}", row.provider_name, row.kind.status_label())
+                } else {
+                    format!("{} · {}", row.provider_name, row.subline)
+                }
+            }
+        };
+        let meta_color = if row.kind == HudKind::Input {
+            COLOR_INPUT_TEXT
+        } else {
+            HUD_TEXT_SECONDARY
+        };
+
         let main_line = div()
             .id(("hud-agent-row", idx))
             .w_full()
-            .px(px(8.))
-            .py(px(6.))
-            .rounded(px(12.))
-            .hover(|s| s.bg(rgba(0xFFFFFF0A)))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(14.))
+            .hover(|s| s.bg(rgba(HUD_ROW_HOVER)))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -1479,28 +1567,26 @@ impl HudView {
                 }),
             )
             .flex()
-            .items_center()
-            .gap(px(12.))
+            .items_start()
+            .gap(px(11.))
             .child(match icon {
                 Some(src) => img(src)
-                    .size(px(40.))
+                    .size(px(34.))
                     .flex_shrink_0()
-                    .rounded(px(10.))
+                    .rounded(px(9.))
                     .object_fit(ObjectFit::Contain)
                     .into_any_element(),
                 None => div()
-                    .size(px(40.))
+                    .size(px(34.))
                     .flex_shrink_0()
-                    .rounded(px(10.))
-                    .bg(rgb(0x000000))
-                    .border_1()
-                    .border_color(rgba(0xFFFFFF18))
+                    .rounded(px(9.))
+                    .bg(rgb(HUD_PILL_BG))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xE5E5EA))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(HUD_TEXT_PRIMARY))
                     .child(fallback_letter)
                     .into_any_element(),
             })
@@ -1510,66 +1596,40 @@ impl HudView {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
+                    .gap(px(1.5))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .truncate()
-                                    .child(row.project.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(row.kind.text_accent()))
-                                    .child(row.kind.status_label()),
-                            ),
+                            .text_size(px(13.5))
+                            .line_height(px(17.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(HUD_TEXT_PRIMARY))
+                            .truncate()
+                            .child(row.project.clone()),
                     )
                     .child(
                         div()
-                            .font_family(FONT_MONO)
-                            .text_size(px(11.))
-                            .text_color(rgb(0x8E8E93))
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(rgb(meta_color))
                             .truncate()
-                            .child(row.subline.clone()),
+                            .child(meta_line),
                     ),
             )
             .child(
                 div()
                     .flex_shrink_0()
+                    .pt(px(1.))
                     .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(4.))
+                    .items_center()
+                    .gap(px(6.))
+                    .child(render_state_indicator(row.kind, t_secs))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(render_state_indicator(row.kind, t_secs))
-                            .child(
-                                div()
-                                    .pb(px(1.))
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
-                                    .text_color(rgb(0x8B8B90))
-                                    .child(format_duration_short(row.elapsed_ms)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(0x6E6E73))
-                            .child(row.provider_name.clone()),
+                            .pb(px(1.))
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(rgb(HUD_TEXT_MUTED))
+                            .child(format_duration_short(row.elapsed_ms)),
                     ),
             );
 
@@ -1579,11 +1639,13 @@ impl HudView {
             } else {
                 0.0
             };
-            let chevron = if steps_open { "\u{E70D}" } else { "\u{E76C}" };
+            let chevron = if steps_open { "\u{E70E}" } else { "\u{E70D}" };
+            let count_text = format!("{} of {} steps", summary.done, summary.total);
 
             let mut block = div()
-                .ml(px(60.))
-                .mt(px(6.))
+                .pl(px(55.))
+                .pr(px(10.))
+                .pb(px(6.))
                 .flex()
                 .flex_col()
                 .items_start()
@@ -1593,12 +1655,13 @@ impl HudView {
                         .id(("hud-steps-toggle", idx))
                         .flex()
                         .items_center()
-                        .gap(px(6.))
-                        .px(px(7.))
-                        .py(px(3.))
-                        .rounded(px(7.))
-                        .bg(rgba(if steps_open { 0xFFFFFF12 } else { 0xFFFFFF08 }))
-                        .hover(|s| s.bg(rgba(0xFFFFFF18)))
+                        .gap(px(7.))
+                        .pl(px(9.))
+                        .pr(px(11.))
+                        .py(px(4.5))
+                        .rounded_full()
+                        .bg(rgb(HUD_PILL_BG))
+                        .hover(|s| s.bg(rgb(HUD_PILL_HOVER)).text_color(rgb(HUD_TEXT_PRIMARY)))
                         .cursor_pointer()
                         .child(render_step_progress_ring(
                             ratio,
@@ -1606,16 +1669,16 @@ impl HudView {
                         ))
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(12.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xE5E5EA))
-                                .child(summary.count_label()),
+                                .text_color(rgb(HUD_TEXT_SECONDARY))
+                                .child(count_text),
                         )
                         .child(
                             div()
                                 .font_family(FONT_ICON)
-                                .text_size(px(8.5))
-                                .text_color(rgb(0x8E8E93))
+                                .text_size(px(9.))
+                                .text_color(rgb(HUD_TEXT_MUTED))
                                 .child(chevron),
                         )
                         .on_mouse_down(
@@ -1630,15 +1693,13 @@ impl HudView {
             if steps_open {
                 let mut list = div()
                     .w_full()
-                    .px(px(10.))
+                    .px(px(11.))
                     .py(px(8.))
                     .rounded(px(12.))
-                    .bg(rgb(0x08080A))
-                    .border_1()
-                    .border_color(rgba(0xFFFFFF16))
+                    .bg(rgb(HUD_STEPS_BG))
                     .flex()
                     .flex_col()
-                    .gap(px(5.));
+                    .gap(px(6.));
 
                 for step in &row.steps {
                     list = list.child(render_step_item(step));
@@ -1651,9 +1712,6 @@ impl HudView {
 
         div()
             .w_full()
-            .px(px(10.))
-            .py(px(8.))
-            .when(idx > 0, |d| d.border_t_1().border_color(rgba(0xFFFFFF10)))
             .flex()
             .flex_col()
             .child(main_line)
@@ -1662,9 +1720,20 @@ impl HudView {
 }
 
 impl Render for HudView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.last_frame)
+            .as_secs_f32()
+            .clamp(0.0, 0.05);
+        self.last_frame = now;
         let t_secs = self.opened_at.elapsed().as_secs_f32();
+
         if self.mode == HudMode::Resting {
+            let lip_moving = step_px(&mut self.lip_w, dt, 24.0, 0.90);
+            if lip_moving {
+                window.request_animation_frame();
+            }
             return div()
                 .size_full()
                 .bg(rgba(0x00000000))
@@ -1675,7 +1744,52 @@ impl Render for HudView {
                 .into_any_element();
         }
 
-        let w = self.island_w.value.clamp(150.0, HUD_EXPANDED_W);
+        // VSync-locked analytical springs (120Hz/144Hz/240Hz via GPUI request_animation_frame,
+        // automatically dropping to 0 FPS once settled so idle CPU stays near zero).
+        let (y_omega, y_zeta) = if self.mode == HudMode::Tucking {
+            (25.0, 0.94)
+        } else {
+            (21.0, 0.86)
+        };
+        let y_moving = step_px(&mut self.slide_y, dt, y_omega, y_zeta);
+        let w_moving = step_px(&mut self.island_w, dt, 22.0, 0.88);
+        let h_moving = step_px(&mut self.island_h, dt, 22.0, 0.88);
+
+        if self.mode == HudMode::Tucking
+            && (!y_moving || self.slide_y.value <= HUD_TOP_HIDDEN_Y + 1.5)
+        {
+            self.finish_tuck(cx);
+            return div()
+                .size_full()
+                .bg(rgba(0x00000000))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(self.render_resting_bar(t_secs))
+                .into_any_element();
+        }
+
+        // Shrink transparent canvas back to compact strip once collapse morph settles.
+        if self.mode == HudMode::Compact
+            && !h_moving
+            && self.last_window_h > HUD_COMPACT_WIN_H + 1.0
+        {
+            self.ensure_window_state(HUD_COMPACT_WIN_H, false, cx);
+        }
+
+        let fade_active =
+            self.mode == HudMode::Compact && self.unfurled_at.elapsed().as_secs_f32() < 0.14;
+        let has_live_spinner = self.rows.iter().any(|r| {
+            matches!(
+                r.kind,
+                HudKind::Run | HudKind::Plan | HudKind::Input | HudKind::Waiting
+            )
+        });
+        if y_moving || w_moving || h_moving || fade_active || has_live_spinner {
+            window.request_animation_frame();
+        }
+
+        let w = self.island_w.value.clamp(140.0, HUD_EXPANDED_W);
         let h = self.island_h.value.clamp(HUD_COMPACT_H, HUD_MAX_EXPANDED_H);
         let y = self.slide_y.value;
         let show_expanded = self.mode == HudMode::Expanded || h > HUD_COMPACT_H + 22.0;
@@ -1691,13 +1805,7 @@ impl Render for HudView {
             .h(px(h))
             .opacity(slide_alpha)
             .rounded(px(radius))
-            .bg(rgb(0x000000))
-            .border_1()
-            .border_color(rgba(if show_expanded {
-                0xFFFFFF18
-            } else {
-                0xFFFFFF1F
-            }))
+            .bg(rgb(HUD_BG))
             .overflow_hidden()
             .when(self.mode == HudMode::Compact, |d| {
                 d.cursor_pointer().on_mouse_down(
@@ -1735,75 +1843,73 @@ fn render_step_item(step: &StepItem) -> impl IntoElement {
     let (badge, text_color, weight) = match step.status {
         StepStatus::Done => (
             div()
-                .size(px(14.))
+                .size(px(15.))
                 .flex_shrink_0()
-                .rounded(px(99.))
-                .border_1()
-                .border_color(rgba(with_alpha(COLOR_RUN, 0xCC)))
-                .bg(rgba(with_alpha(COLOR_RUN, 0x1E)))
+                .rounded_full()
+                .bg(rgba(with_alpha(COLOR_RUN, 0x28)))
                 .flex()
                 .items_center()
                 .justify_center()
                 .font_family(FONT_ICON)
-                .text_size(px(8.))
+                .text_size(px(8.5))
                 .text_color(rgb(COLOR_RUN))
                 .child("\u{E73E}")
                 .into_any_element(),
-            0x98989D,
+            HUD_TEXT_SECONDARY,
             FontWeight::NORMAL,
         ),
         StepStatus::InProgress => (
             div()
-                .size(px(14.))
+                .size(px(15.))
                 .flex_shrink_0()
-                .rounded(px(99.))
+                .rounded_full()
                 .border_1()
-                .border_color(rgb(COLOR_RUN))
+                .border_color(rgb(COLOR_INPUT))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().size(px(5.)).rounded(px(99.)).bg(rgb(COLOR_RUN)))
+                .child(div().size(px(5.)).rounded_full().bg(rgb(COLOR_INPUT)))
                 .into_any_element(),
-            0xFFFFFF,
+            HUD_TEXT_PRIMARY,
             FontWeight::MEDIUM,
         ),
         StepStatus::Pending => (
             div()
-                .size(px(14.))
+                .size(px(15.))
                 .flex_shrink_0()
-                .rounded(px(99.))
+                .rounded_full()
                 .border_1()
-                .border_color(rgba(0xFFFFFF44))
+                .border_color(rgba(0xFFFFFF2A))
                 .into_any_element(),
-            0xA1A1AA,
+            HUD_TEXT_MUTED,
             FontWeight::NORMAL,
         ),
         StepStatus::Skipped => (
             div()
-                .size(px(14.))
+                .size(px(15.))
                 .flex_shrink_0()
-                .rounded(px(99.))
+                .rounded_full()
                 .border_1()
-                .border_color(rgba(0xFFFFFF2A))
+                .border_color(rgba(0xFFFFFF22))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().w(px(6.)).h(px(1.)).bg(rgb(0x6E6E73)))
+                .child(div().w(px(6.)).h(px(1.)).bg(rgb(HUD_TEXT_MUTED)))
                 .into_any_element(),
-            0x6E6E73,
+            HUD_TEXT_MUTED,
             FontWeight::NORMAL,
         ),
         StepStatus::Failed => (
             div()
-                .size(px(14.))
+                .size(px(15.))
                 .flex_shrink_0()
-                .rounded(px(99.))
+                .rounded_full()
                 .border_1()
                 .border_color(rgb(0xF87171))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().size(px(5.)).rounded(px(99.)).bg(rgb(0xF87171)))
+                .child(div().size(px(5.)).rounded_full().bg(rgb(0xF87171)))
                 .into_any_element(),
             0xFCA5A5,
             FontWeight::MEDIUM,
@@ -1814,13 +1920,14 @@ fn render_step_item(step: &StepItem) -> impl IntoElement {
         .w_full()
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(9.))
         .child(badge)
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(11.5))
+                .text_size(px(12.5))
+                .line_height(px(17.))
                 .font_weight(weight)
                 .text_color(rgb(text_color))
                 .truncate()
@@ -2062,35 +2169,50 @@ fn estimate_compact_width(rows: &[HudAgentRow], today_cost_usd: Option<f64>) -> 
     if let Some(primary) = rows.first() {
         let proj_chars = primary.project.chars().count().min(18) as f32;
         let status_chars = primary.kind.status_label().chars().count() as f32;
-        let step_extra = if primary.steps.is_empty() { 0.0 } else { 36.0 };
+        let step_extra = if primary.steps.is_empty() { 0.0 } else { 38.0 };
         let dots_extra = rows.len().saturating_sub(1).min(4) as f32 * 10.0
             + if rows.len() > 1 { 8.0 } else { 0.0 };
-        (104.0 + proj_chars * 7.0 + status_chars * 6.2 + step_extra + dots_extra)
-            .clamp(212.0, HUD_EXPANDED_W)
+        (108.0 + proj_chars * 7.2 + status_chars * 6.4 + step_extra + dots_extra)
+            .clamp(216.0, HUD_EXPANDED_W)
     } else if today_cost_usd.is_some_and(|c| c > 0.0) {
-        232.0
+        196.0
     } else {
-        152.0
+        142.0
     }
 }
 
-fn estimate_expanded_height(rows: &[HudAgentRow], expanded_steps: &BTreeSet<String>) -> f32 {
-    let header_h = 45.0;
-    if rows.is_empty() {
-        return header_h + 72.0;
+fn step_px(spring: &mut SpringState, dt: f32, omega: f32, zeta: f32) -> bool {
+    let moving = spring.step(dt, omega, zeta);
+    if moving && (spring.value - spring.target).abs() < 0.25 && spring.velocity.abs() < 1.5 {
+        spring.value = spring.target;
+        spring.velocity = 0.0;
+        return false;
     }
-    let mut body_h = 0.0;
+    moving
+}
+
+fn estimate_expanded_height(rows: &[HudAgentRow], expanded_steps: &BTreeSet<String>) -> f32 {
+    let has_sub = rows.iter().any(|r| r.kind == HudKind::Input)
+        || (rows.iter().any(|r| {
+            r.kind != HudKind::Done && r.kind != HudKind::Idle && r.kind != HudKind::Waiting
+        }) && rows.iter().any(|r| r.kind == HudKind::Waiting));
+    let header_h: f32 = if has_sub { 54.0 } else { 46.0 };
+    if rows.is_empty() {
+        return (header_h + 158.0).clamp(196.0, HUD_MAX_EXPANDED_H);
+    }
+    let visible = rows.len().min(HUD_MAX_VISIBLE_AGENTS);
+    let mut body_h = 8.0 + (visible.saturating_sub(1) as f32) * 2.0;
     for row in rows.iter().take(HUD_MAX_VISIBLE_AGENTS) {
-        body_h += 68.0;
+        body_h += 51.0;
         if !row.steps.is_empty() {
-            body_h += 28.0;
+            body_h += 32.0;
             if expanded_steps.contains(&row.id) {
                 let visible_steps = row.steps.len() as f32;
-                body_h += 24.0 + visible_steps * 22.0;
+                body_h += 22.0 + visible_steps * 22.0;
             }
         }
     }
-    (header_h + body_h + 2.0).clamp(112.0, HUD_MAX_EXPANDED_H)
+    (header_h + body_h + 2.0).clamp(104.0, HUD_MAX_EXPANDED_H)
 }
 
 #[link(name = "winmm")]
