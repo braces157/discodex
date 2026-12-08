@@ -298,4 +298,32 @@ mod tests {
         assert!(code_match > 0);
         assert_eq!(unrelated, 0);
     }
+
+    #[test]
+    fn focuses_dsh_next_desktop_window_for_deepseek_harness() {
+        let dsh_exact = score_candidate_window(
+            Some(Provider::DeepSeekHarness),
+            "deepseek-harness",
+            "Discodex",
+            "DSH NEXT.exe",
+            "Discodex — DSH NEXT",
+        );
+        let dsh_other = score_candidate_window(
+            Some(Provider::DeepSeekHarness),
+            "deepseek-harness",
+            "Discodex",
+            "DSH NEXT.exe",
+            "DSH NEXT",
+        );
+        let term = score_candidate_window(
+            Some(Provider::DeepSeekHarness),
+            "deepseek-harness",
+            "Discodex",
+            "WindowsTerminal.exe",
+            "Discodex",
+        );
+        assert_eq!(dsh_exact, 100);
+        assert_eq!(dsh_other, 85);
+        assert!(dsh_other > term);
+    }
 }

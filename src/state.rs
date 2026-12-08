@@ -13,11 +13,20 @@ const TERMINAL_DEBOUNCE_MS: i64 = 4_000;
 const WAITING_STALE_MULTIPLIER: i64 = 10;
 
 fn session_max_age_ms(phase: Phase, base_max_age_ms: i64) -> i64 {
-    if phase == Phase::Waiting {
-        base_max_age_ms.saturating_mul(WAITING_STALE_MULTIPLIER)
-    } else {
-        base_max_age_ms
+    match phase {
+        Phase::Waiting | Phase::WaitingForInput => {
+            base_max_age_ms.saturating_mul(WAITING_STALE_MULTIPLIER)
+        }
+        Phase::Thinking | Phase::RunningTools => base_max_age_ms,
     }
+}
+
+fn is_waiting_input_label(label: &str) -> bool {
+    matches!(label, "Waiting for input" | "Needs approval")
+}
+
+fn is_passive_waiting_label(label: &str) -> bool {
+    label.starts_with("Waiting on ")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,7 +129,19 @@ impl SessionState {
     fn waiting_tracked_tool(&self) -> Option<&ToolActivity> {
         self.active_tools
             .values()
-            .find(|activity| activity.label == "Waiting for input")
+            .find(|activity| is_waiting_input_label(&activity.label))
+    }
+
+    fn running_tracked_tool(&self) -> Option<&ToolActivity> {
+        self.active_tools.values().find(|activity| {
+            !is_waiting_input_label(&activity.label) && !is_passive_waiting_label(&activity.label)
+        })
+    }
+
+    fn best_tracked_tool(&self) -> Option<&ToolActivity> {
+        self.waiting_tracked_tool()
+            .or_else(|| self.running_tracked_tool())
+            .or_else(|| self.active_tools.values().next())
     }
 
     fn background_wait_label(&self) -> Option<String> {
@@ -151,8 +172,10 @@ impl SessionState {
         if self.started_at_ms == 0 {
             self.started_at_ms = now_ms;
         }
-        self.phase = if activity.label == "Waiting for input" {
+        self.phase = if is_waiting_input_label(&activity.label) {
             Phase::WaitingForInput
+        } else if is_passive_waiting_label(&activity.label) {
+            Phase::Waiting
         } else {
             Phase::RunningTools
         };
@@ -175,7 +198,7 @@ impl SessionState {
 
 #[derive(Debug, Clone)]
 struct SubagentMeta {
-    agent: String,
+    agent: Option<String>,
     project: Option<String>,
     project_stack: Option<String>,
 }
@@ -213,8 +236,10 @@ impl ActivityState {
         let path_lower = path.to_string_lossy().to_ascii_lowercase();
         for (id, meta) in &self.subagents {
             if path_lower.contains(id) {
-                if session.agent.is_none() {
-                    session.agent = Some(meta.agent.clone());
+                if session.agent.is_none()
+                    && let Some(agent) = &meta.agent
+                {
+                    session.agent = Some(agent.clone());
                 }
                 if is_default_project(&session.project, session.provider)
                     && let Some(proj) = &meta.project
@@ -235,12 +260,17 @@ impl ActivityState {
                 conversation_id,
                 agent,
             } => {
+                if session.active {
+                    session.last_activity_ms = now_ms;
+                }
                 let resolved_agent = if !agent.is_empty() {
-                    agent
+                    Some(agent)
                 } else if let Some(a) = &session.agent {
-                    a.clone()
+                    Some(a.clone())
+                } else if provider == Provider::Antigravity {
+                    Some("DeepCoder".to_string())
                 } else {
-                    "DeepCoder".to_string()
+                    None
                 };
                 let resolved_project = if !is_default_project(&session.project, session.provider) {
                     Some(session.project.clone())
@@ -263,7 +293,9 @@ impl ActivityState {
                         .to_ascii_lowercase()
                         .contains(&id_lower)
                     {
-                        sess.agent = Some(meta.agent.clone());
+                        if let Some(agent) = &meta.agent {
+                            sess.agent = Some(agent.clone());
+                        }
                         if is_default_project(&sess.project, sess.provider)
                             && let Some(proj) = &meta.project
                         {
@@ -399,22 +431,23 @@ impl ActivityState {
             }
             ParsedEvent::TrackedToolStarted { call_id, activity } => {
                 session.active_tools.insert(call_id, activity.clone());
-                let effective = if activity.label == "Waiting for input" {
+                let effective = if is_waiting_input_label(&activity.label) {
                     activity
                 } else if let Some(waiting) = session.waiting_tracked_tool().cloned() {
                     waiting
+                } else if !is_passive_waiting_label(&activity.label) {
+                    activity
+                } else if let Some(running) = session.running_tracked_tool().cloned() {
+                    running
                 } else {
                     activity
                 };
                 session.start_tool(effective, now_ms);
             }
             ParsedEvent::TrackedToolFinished { call_id } => {
-                if session.active && session.active_tools.remove(&call_id).is_some() {
-                    if let Some(activity) = session
-                        .waiting_tracked_tool()
-                        .or_else(|| session.active_tools.values().next())
-                        .cloned()
-                    {
+                let removed = session.active_tools.remove(&call_id).is_some();
+                if session.active && removed {
+                    if let Some(activity) = session.best_tracked_tool().cloned() {
                         session.start_tool(activity, now_ms);
                     } else {
                         session.finish_tool(now_ms);
@@ -543,6 +576,7 @@ impl ActivityState {
             {
                 session.active = false;
                 session.stale_expired = true;
+                session.active_tools.clear();
                 session.background_tasks.clear();
                 session.pending_daemon_tasks = 0;
                 session.terminal_deadline_ms = None;
@@ -1906,5 +1940,198 @@ mod tests {
         let presence = state.selected_presence().expect("timer wait preserved");
         assert_eq!(presence.phase, Phase::Waiting);
         assert_eq!(presence.activity, "Waiting on timer");
+    }
+
+    #[test]
+    fn stale_expiry_clears_active_tools_preventing_zombie_tool_after_late_result() {
+        let mut state = ActivityState::default();
+        let path = Path::new("dsh/session.v4.jsonl.zstd");
+        state.apply(
+            path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 1_000,
+            },
+            1_000,
+        );
+        state.apply(
+            path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TrackedToolStarted {
+                call_id: "long-cmd".to_string(),
+                activity: ToolActivity {
+                    label: "Running command".to_string(),
+                    file: None,
+                    language: None,
+                },
+            },
+            2_000,
+        );
+        // Normal RunningTools expires after 180s.
+        state.discard_stale_active(200_000, 180_000);
+        assert!(state.selected_presence().is_none());
+
+        // Late tool/result arrives while inactive, followed by a new step and tool.
+        state.apply(
+            path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TrackedToolFinished {
+                call_id: "long-cmd".to_string(),
+            },
+            240_000,
+        );
+        state.apply(
+            path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::Thinking { reasoning: None },
+            240_100,
+        );
+        state.apply(
+            path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TrackedToolStarted {
+                call_id: "pwsh-2".to_string(),
+                activity: ToolActivity {
+                    label: "Running command".to_string(),
+                    file: None,
+                    language: None,
+                },
+            },
+            241_000,
+        );
+        state.apply(
+            path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TrackedToolFinished {
+                call_id: "pwsh-2".to_string(),
+            },
+            242_000,
+        );
+        // Must return cleanly to Thinking, never reviving the expired "long-cmd".
+        let snap = state.selected_presence().unwrap();
+        assert_eq!(snap.phase, Phase::Thinking);
+        assert_eq!(snap.activity, "Reviewing tool results");
+    }
+
+    #[test]
+    fn deepseek_approval_and_passive_job_waits_preserve_priority_and_extended_timeout() {
+        let mut state = ActivityState::default();
+        let path = Path::new("dsh/session.v4.jsonl.zstd");
+        state.apply(
+            path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 1_000,
+            },
+            1_000,
+        );
+        // Start pwsh, then approval requested on top of it.
+        state.apply(
+            path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TrackedToolStarted {
+                call_id: "c1".to_string(),
+                activity: ToolActivity {
+                    label: "Running command".to_string(),
+                    file: None,
+                    language: None,
+                },
+            },
+            2_000,
+        );
+        state.apply(
+            path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TrackedToolStarted {
+                call_id: "approval:a1".to_string(),
+                activity: ToolActivity {
+                    label: "Needs approval".to_string(),
+                    file: None,
+                    language: None,
+                },
+            },
+            2_100,
+        );
+        // WaitingForInput stays alive past 180s (e.g., user steps away for 5 minutes).
+        state.discard_stale_active(302_100, 180_000);
+        let snap = state.selected_presence().expect("approval wait preserved");
+        assert_eq!(snap.phase, Phase::WaitingForInput);
+        assert_eq!(snap.activity, "Needs approval");
+
+        // Approval decided -> restores underlying Running command.
+        state.apply(
+            path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TrackedToolFinished {
+                call_id: "approval:a1".to_string(),
+            },
+            303_000,
+        );
+        let snap = state.selected_presence().unwrap();
+        assert_eq!(snap.phase, Phase::RunningTools);
+        assert_eq!(snap.activity, "Running command");
+
+        // Finish pwsh, start waiting job_output -> passive Waiting phase survives 4+ minutes.
+        state.apply(
+            path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TrackedToolFinished {
+                call_id: "c1".to_string(),
+            },
+            304_000,
+        );
+        state.apply(
+            path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TrackedToolStarted {
+                call_id: "job-1".to_string(),
+                activity: ToolActivity {
+                    label: "Waiting on background job".to_string(),
+                    file: None,
+                    language: None,
+                },
+            },
+            305_000,
+        );
+        state.discard_stale_active(550_000, 180_000);
+        let snap = state.selected_presence().expect("job wait preserved");
+        assert_eq!(snap.phase, Phase::Waiting);
+        assert_eq!(snap.activity, "Waiting on background job");
+    }
+
+    #[test]
+    fn deepseek_subagent_inherits_project_without_antigravity_agent_fallback() {
+        let mut state = ActivityState::default();
+        let parent = Path::new("dsh/session-parent/session.v4.jsonl.zstd");
+        let child = Path::new("dsh/01b77326-0c11-464e-852a-d3125168702e/session.v4.jsonl.zstd");
+        state.apply(
+            parent,
+            Provider::DeepSeekHarness,
+            ParsedEvent::SessionMetadata {
+                project: "Discodex".to_string(),
+                cwd: env!("CARGO_MANIFEST_DIR").to_string(),
+            },
+            1_000,
+        );
+        state.apply(
+            parent,
+            Provider::DeepSeekHarness,
+            ParsedEvent::SubagentSpawned {
+                conversation_id: "01b77326-0c11-464e-852a-d3125168702e".to_string(),
+                agent: String::new(),
+            },
+            1_500,
+        );
+        state.apply(
+            child,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 2_000,
+            },
+            2_000,
+        );
+        let snap = state.selected_presence().unwrap();
+        assert_eq!(snap.project, "Discodex");
+        assert!(snap.agent.is_none());
     }
 }

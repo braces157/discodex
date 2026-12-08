@@ -340,7 +340,8 @@ impl Provider {
             "chatgpt" => Some(Self::ChatGpt),
             "claude" => Some(Self::Claude),
             "claude-code" | "claudecode" => Some(Self::ClaudeCode),
-            "deepseek harness" | "deepseek-harness" => Some(Self::DeepSeekHarness),
+            "deepseek harness" | "deepseek-harness" | "dsh" | "dsh next" | "dsh-next"
+            | "dsh-desktop" | "dsh desktop" => Some(Self::DeepSeekHarness),
             "gemini" => Some(Self::Gemini),
             "cursor" => Some(Self::Cursor),
             "windsurf" => Some(Self::Windsurf),
@@ -386,6 +387,10 @@ impl Provider {
 
         if title_starts_or_is(&title, "deepseek harness")
             || title_ends_or_is(&title, "deepseek harness")
+            || title_starts_or_is(&title, "dsh next")
+            || title_ends_or_is(&title, "dsh next")
+            || title_starts_or_is(&title, "dsh")
+            || title_ends_or_is(&title, "dsh")
         {
             return Some(Self::DeepSeekHarness);
         }
@@ -502,7 +507,7 @@ fn title_ends_or_is(title: &str, name: &str) -> bool {
     if title == name {
         return true;
     }
-    for sep in [" - ", " — ", " – ", " | ", " • "] {
+    for sep in [" - ", " — ", " – ", " | ", " • ", " · "] {
         if title.ends_with(&format!("{sep}{name}")) {
             return true;
         }
@@ -514,7 +519,7 @@ fn title_starts_or_is(title: &str, name: &str) -> bool {
     if title == name {
         return true;
     }
-    for sep in [" - ", " — ", " – ", ": ", " | ", " • "] {
+    for sep in [" - ", " — ", " – ", ": ", " | ", " • ", " · "] {
         if title.starts_with(&format!("{name}{sep}")) {
             return true;
         }
@@ -606,7 +611,7 @@ pub fn session_sources() -> Vec<SessionSource> {
         },
         SessionSource {
             provider: Provider::DeepSeekHarness,
-            root: home.join(".dsh").join("sessions"),
+            root: deepseek_harness_sessions_dir(&home),
             store: SessionStore::LogFiles,
         },
         SessionSource {
@@ -754,6 +759,15 @@ pub fn session_sources() -> Vec<SessionSource> {
     }
 
     sources
+}
+
+pub(crate) fn deepseek_harness_sessions_dir(home: &Path) -> PathBuf {
+    std::env::var_os("DSH_HOME")
+        .or_else(|| std::env::var_os("DEEPSEEK_HARNESS_HOME"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".dsh"))
+        .join("sessions")
 }
 
 fn aider_roots(home: &Path) -> Vec<PathBuf> {
@@ -995,7 +1009,14 @@ mod tests {
 
     #[test]
     fn recognizes_deepseek_harness_without_matching_unrelated_deepseek_mentions() {
-        for executable in ["DeepSeek Harness.exe", "deepseek-harness.EXE"] {
+        for executable in [
+            "DeepSeek Harness.exe",
+            "deepseek-harness.EXE",
+            "DSH NEXT.exe",
+            "dsh-next.exe",
+            "dsh.exe",
+            "dsh-desktop.exe",
+        ] {
             // Desktop window titles can contain only the workspace name.
             assert_eq!(
                 Provider::from_window(executable, "Discodex"),
@@ -1006,6 +1027,10 @@ mod tests {
             "DeepSeek Harness",
             "DeepSeek Harness - Discodex",
             "Discodex — DeepSeek Harness",
+            "DSH NEXT",
+            "DSH NEXT - Discodex",
+            "Discodex — DSH NEXT",
+            "dsh · Discodex",
         ] {
             assert_eq!(
                 Provider::from_window("WindowsTerminal.exe", title),

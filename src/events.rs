@@ -135,96 +135,10 @@ pub fn parse_line_for(provider: Provider, line: &str) -> Vec<ParsedEvent> {
     match provider {
         Provider::Codex => parse_line(line).into_iter().collect(),
         Provider::ClaudeCode => parse_claude_line(line),
-        Provider::DeepSeekHarness => parse_deepseek_line(line),
+        Provider::DeepSeekHarness => crate::sources::deepseek::parse_line(line),
         Provider::Antigravity => parse_antigravity_line(line),
         _ => Vec::new(),
     }
-}
-
-// v4 schema: https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/core/session/src/types.ts
-fn parse_deepseek_line(line: &str) -> Vec<ParsedEvent> {
-    let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return Vec::new();
-    };
-    let data = &value["data"];
-    let event =
-        match value["type"].as_str().unwrap_or("") {
-            "session" if value["version"].as_u64() == Some(4) => {
-                value["cwd"].as_str().and_then(|cwd| {
-                    project_name(cwd).map(|project| ParsedEvent::SessionMetadata {
-                        project,
-                        cwd: cwd.to_string(),
-                    })
-                })
-            }
-            "turn/start" => value["time"]
-                .as_i64()
-                .filter(|time| *time > 0)
-                .map(|started_at_ms| ParsedEvent::TaskStarted { started_at_ms }),
-            "step/start" => Some(ParsedEvent::Thinking { reasoning: None }),
-            "request/header" => {
-                let config = &data["header"]["config"];
-                deepseek_model_label(config).map(|agent| ParsedEvent::AgentDetected { agent })
-            }
-            "tool/call" => {
-                let name = data["name"].as_str();
-                let call_id = data["callId"].as_str();
-                name.zip(call_id).map(|(name, call_id)| {
-                    let arguments = tool_arguments(data);
-                    let command = arguments.as_ref().and_then(|args| args["command"].as_str());
-                    let file = arguments.as_ref().and_then(extract_file_basename);
-                    let language = file
-                        .as_deref()
-                        .and_then(language_from_file)
-                        .map(str::to_string);
-                    // Only fixed labels and basenames leave the parser. Never use the
-                    // tool's description, prompt, response, reasoning, or result text.
-                    ParsedEvent::TrackedToolStarted {
-                        call_id: call_id.to_string(),
-                        activity: ToolActivity {
-                            label: classify_tool(&name.to_ascii_lowercase(), command.unwrap_or(""))
-                                .to_string(),
-                            file,
-                            language,
-                        },
-                    }
-                })
-            }
-            "tool/result" => data["message"]["toolCallId"].as_str().map(|call_id| {
-                ParsedEvent::TrackedToolFinished {
-                    call_id: call_id.to_string(),
-                }
-            }),
-            // A closed turn includes success, cancellation, failure, and blocked input.
-            // A restore/fork boundary must not revive inherited work as live activity.
-            "turn/end" | "session/end-seed" => Some(ParsedEvent::Completed),
-            _ => None,
-        };
-    event.into_iter().collect()
-}
-
-fn deepseek_model_label(config: &Value) -> Option<String> {
-    let model = config["model"].as_str()?;
-    // Model IDs are metadata; reject prose and control characters from malformed logs.
-    if model.is_empty()
-        || model.len() > 128
-        || !model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.:/@".contains(&b))
-    {
-        return None;
-    }
-    let effort = config["reasoningEffort"].as_str().filter(|effort| {
-        !effort.is_empty()
-            && effort.len() <= 24
-            && effort
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-    });
-    Some(match effort {
-        Some(effort) => format!("{model} ({effort})"),
-        None => model.to_string(),
-    })
 }
 
 pub fn parse_line(line: &str) -> Option<ParsedEvent> {
@@ -625,7 +539,7 @@ fn parse_antigravity_line(line: &str) -> Vec<ParsedEvent> {
     events
 }
 
-fn arg_is_true(args: &Value, key: &str) -> bool {
+pub(crate) fn arg_is_true(args: &Value, key: &str) -> bool {
     match args.get(key) {
         Some(Value::Bool(b)) => *b,
         Some(Value::String(s)) => s.trim().trim_matches('"').eq_ignore_ascii_case("true"),
@@ -899,7 +813,7 @@ pub(crate) fn tool_activity_from_parts(name: &str, arguments: Option<Value>) -> 
     }
 }
 
-fn tool_arguments(payload: &Value) -> Option<Value> {
+pub(crate) fn tool_arguments(payload: &Value) -> Option<Value> {
     let raw = payload
         .get("arguments")
         .or_else(|| payload.get("input"))
@@ -928,7 +842,7 @@ pub(crate) fn classify_tool(name: &str, command: &str) -> &'static str {
     if name.contains("browser") || name.contains("web") || name.contains("search") {
         return "Browsing documentation";
     }
-    if name == "grep" || name == "glob" || name.contains("find") {
+    if name == "grep" || name == "glob" || name == "rg" || name.contains("find") {
         return "Searching project";
     }
     if name.contains("read")
@@ -1787,6 +1701,8 @@ fn current_time_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::sources::deepseek::{deepseek_model_label, parse_line as parse_deepseek_line};
 
     #[test]
     fn deepseek_extracts_only_model_effort_and_safe_tool_metadata() {
