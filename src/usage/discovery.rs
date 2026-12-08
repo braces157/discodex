@@ -144,6 +144,17 @@ pub(crate) fn expand_sources_with_base(
                     source.root = PathBuf::from(home).join("projects");
                 }
             }
+            if source.provider == Provider::DeepSeekHarness {
+                let is_default = dirs::home_dir()
+                    .is_some_and(|home| source.root == home.join(".dsh").join("sessions"));
+                if is_default
+                    && let Some(home) = std::env::var_os("DSH_HOME")
+                        .or_else(|| std::env::var_os("DEEPSEEK_HARNESS_HOME"))
+                        .filter(|v| !v.is_empty())
+                {
+                    source.root = PathBuf::from(home).join("sessions");
+                }
+            }
             if source.provider == Provider::Antigravity
                 && let Some(home) = dirs::home_dir()
                 && source.root == home.join(".gemini").join("antigravity").join("brain")

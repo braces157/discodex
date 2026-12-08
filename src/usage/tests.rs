@@ -818,6 +818,65 @@ fn deepseek_harness_zstd_frames_seed_filtering_turn_time_and_official_pricing() 
 }
 
 #[test]
+fn deepseek_harness_tracks_model_selection_cwd_change_and_gateway_rates() {
+    let f = Fixture::new();
+    let repo_dir = f.0.join("PBAVN");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let default_dir = f.0.join("default-workspace");
+    fs::create_dir_all(&default_dir).unwrap();
+
+    f.write(
+        "s1/session.v4.jsonl",
+        &[
+            json!({"type": "session", "version": 4, "id": "dsh-gw-1", "cwd": default_dir, "isSeeded": false}),
+            json!({"type": "model/selection", "time": 1_793_589_100_000i64, "data": {"provider": "magpie", "model": "workbuddy-ai/deepseek-v4.1-flash-sg"}}),
+            json!({"type": "working-directory/change", "time": 1_793_589_105_000i64, "data": {"cwd": repo_dir}}),
+            json!({"type": "turn/start", "time": 1_793_589_110_000i64, "data": {"turn": 1}}),
+            json!({"type": "assistant/message", "seq": 10, "time": 1_793_589_112_000i64, "data": {
+                "message": {"id": "m-1", "source": {"model": "workbuddy-ai/deepseek-v4.1-flash-sg"}},
+                "usage": {"inputTokens": 400_000, "cacheReadTokens": 600_000, "outputTokens": 100_000, "totalTokens": 1_100_000}
+            }}),
+            json!({"type": "turn/end", "time": 1_793_589_115_000i64, "data": {"turn": 1}}),
+        ],
+    );
+
+    let snap = f.scanner(Provider::DeepSeekHarness).scan();
+    // No empty-model ghost row because model/selection populated context before turn/start.
+    assert_eq!(snap.rows.len(), 1);
+    let row = &snap.rows[0];
+    assert_eq!(row.model, "workbuddy-ai/deepseek-v4.1-flash-sg");
+    assert_eq!(row.task_time_ms, Some(5_000));
+    assert!((row.estimated_cost_usd.unwrap() - 0.2436).abs() < 1e-12);
+    assert_eq!(snap.sessions.len(), 1);
+    assert_eq!(snap.sessions[0].project, "PBAVN");
+
+    let mut warnings = BTreeSet::new();
+    let (_, rates) = load_rates(&f.0.join("missing.toml"), &mut warnings);
+    for (model, expected_in) in [
+        ("DeepSeek-V4-Pro", 1.32),
+        ("DeepSeek-V4-Flash", 0.30),
+        ("deepseek-v4.1-flash", 0.30),
+        ("workbuddy-ai/deepseek-v4.1-flash-sg", 0.30),
+        ("GLM-5.3-Flash", 0.15),
+        ("auto/gpt-6.1-sol", 2.0),
+        ("codex/gpt-6.1-terra", 1.0),
+        ("minimax/minimax-m3.1-flash:free", 0.15),
+        ("workbuddy-ai/kimi-k3.1-pro", 2.0),
+    ] {
+        let rate = rates
+            .resolve("deepseek-harness", model)
+            .unwrap_or_else(|| panic!("expected bundled rate for {model}"));
+        assert_eq!(rate.input_per_million, expected_in, "model {model}");
+    }
+    for unknown in ["qoder/dfmodel", "workbuddy-ai/hy4flash-free", "unknown-v9"] {
+        assert!(
+            rates.resolve("deepseek-harness", unknown).is_none(),
+            "unknown model {unknown} must stay unpriced"
+        );
+    }
+}
+
+#[test]
 fn gemini_cli_json_and_jsonl_snapshots_normalize_thoughts_and_official_rates() {
     let f = Fixture::new();
     let json_doc = json!({

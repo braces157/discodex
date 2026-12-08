@@ -15,7 +15,7 @@ use super::{
 };
 
 pub const DB_FILE_NAME: &str = "discodex.db";
-const SCHEMA_VERSION: &str = "3";
+const SCHEMA_VERSION: &str = "4";
 const MAX_BLOB_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 
@@ -99,9 +99,10 @@ impl UsageStore {
             None
         };
 
-        if matches!(existing_version.as_deref(), Some("1" | "2")) {
-            // Schema v1/v2 -> v3: clear live source cache so opaque session IDs and
-            // updated project extractors re-index cleanly while preserving user archives.
+        if matches!(existing_version.as_deref(), Some("1" | "2" | "3")) {
+            // Schema v1-v3 -> v4: clear live source cache so updated extractors
+            // (including DeepSeek Harness model selection and cwd changes) re-index cleanly
+            // while preserving user archives.
             let tx = conn.transaction().map_err(classify_sqlite_err)?;
             tx.execute_batch(
                 "DELETE FROM source_files;

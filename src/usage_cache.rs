@@ -34,7 +34,7 @@ use crate::{
     },
 };
 
-pub const CACHE_SCHEMA_VERSION: u32 = 5;
+pub const CACHE_SCHEMA_VERSION: u32 = 6;
 pub const CACHE_FILE_NAME: &str = "usage-cache.json";
 pub const RATES_FILE_NAME: &str = "usage-rates.toml";
 
