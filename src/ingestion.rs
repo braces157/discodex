@@ -48,6 +48,31 @@ fn is_sqlite_shm_path(path: &Path) -> bool {
         .is_some_and(|name| name.to_ascii_lowercase().ends_with("-shm"))
 }
 
+fn is_t3_code_originator(originator: &str) -> bool {
+    let normalized = originator.trim().to_ascii_lowercase();
+    normalized == "t3 code"
+        || normalized == "t3-code"
+        || normalized == "t3code"
+        || normalized.starts_with("t3 code ")
+        || normalized.starts_with("t3 code(")
+}
+
+fn is_t3_code_codex_session_meta(line: &str) -> bool {
+    if !line.contains("\"session_meta\"") || !line.contains("\"originator\"") {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("session_meta") {
+        return false;
+    }
+    value
+        .pointer("/payload/originator")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_t3_code_originator)
+}
+
 #[derive(Debug)]
 pub struct ReadObservation {
     pub provider: Provider,
@@ -67,6 +92,7 @@ pub struct Ingestion {
     aider_found_any: bool,
     last_aider_scan_ms: i64,
     antigravity_workspace_checked: HashSet<PathBuf>,
+    suppressed_logs: HashSet<PathBuf>,
     pub observations: HashMap<(PathBuf, PathBuf), ReadObservation>,
 }
 
@@ -83,8 +109,16 @@ impl Ingestion {
             aider_found_any: false,
             last_aider_scan_ms: 0,
             antigravity_workspace_checked: HashSet::new(),
+            suppressed_logs: HashSet::new(),
             observations: HashMap::new(),
         }
+    }
+
+    fn has_t3_code_database(&self) -> bool {
+        self.sources.iter().any(|source| {
+            source.provider == Provider::T3Code
+                && !sources::databases(Provider::T3Code, &source.root).is_empty()
+        })
     }
 
     /// Marks `root` as actively monitored by the OS filesystem watcher so periodic
@@ -192,41 +226,68 @@ impl Ingestion {
         path: &Path,
         historical: Option<SystemTime>,
     ) {
+        if historical.is_some() {
+            self.suppressed_logs.remove(path);
+        } else if self.suppressed_logs.contains(path) {
+            if !path.exists() {
+                self.suppressed_logs.remove(path);
+            }
+            return;
+        }
         let result = if historical.is_some() {
             self.tailer.read_from_start(path)
         } else {
             self.tailer.read_new(path)
         };
-        let result = result
-            .map_err(|error| format!("Log read failed ({:?})", error.kind()))
-            .map(|lines| {
-                let observed = historical.and_then(system_time_ms).unwrap_or_else(now_ms);
-                let count = apply_lines(
-                    activity,
-                    path,
-                    source.provider,
-                    lines,
-                    observed,
-                    historical.is_some(),
-                );
-                if source.provider == Provider::Antigravity
-                    && count > 0
-                    && !activity.has_direct_project(path)
-                    && !self.antigravity_workspace_checked.contains(path)
+        if let Err(err) = &result
+            && err.kind() == std::io::ErrorKind::NotFound
+        {
+            self.tailer.remove(path);
+            self.suppressed_logs.remove(path);
+            activity.remove_session(path);
+            return;
+        }
+        let result = match result {
+            Ok(lines) => {
+                if source.provider == Provider::Codex
+                    && lines.iter().any(|line| is_t3_code_codex_session_meta(line))
+                    && self.has_t3_code_database()
                 {
-                    match lookup_antigravity_workspace(path) {
-                        AntigravityWorkspaceLookup::Found(event) => {
-                            activity.apply(path, source.provider, event, observed);
+                    self.tailer.remove(path);
+                    self.suppressed_logs.insert(path.to_path_buf());
+                    activity.remove_session(path);
+                    Ok(0)
+                } else {
+                    let observed = historical.and_then(system_time_ms).unwrap_or_else(now_ms);
+                    let count = apply_lines(
+                        activity,
+                        path,
+                        source.provider,
+                        lines,
+                        observed,
+                        historical.is_some(),
+                    );
+                    if source.provider == Provider::Antigravity
+                        && count > 0
+                        && !activity.has_direct_project(path)
+                        && !self.antigravity_workspace_checked.contains(path)
+                    {
+                        match lookup_antigravity_workspace(path) {
+                            AntigravityWorkspaceLookup::Found(event) => {
+                                activity.apply(path, source.provider, event, observed);
+                            }
+                            AntigravityWorkspaceLookup::Empty => {
+                                self.antigravity_workspace_checked
+                                    .insert(path.to_path_buf());
+                            }
+                            AntigravityWorkspaceLookup::Unavailable => {}
                         }
-                        AntigravityWorkspaceLookup::Empty => {
-                            self.antigravity_workspace_checked
-                                .insert(path.to_path_buf());
-                        }
-                        AntigravityWorkspaceLookup::Unavailable => {}
                     }
+                    Ok(count)
                 }
-                count
-            });
+            }
+            Err(error) => Err(format!("Log read failed ({:?})", error.kind())),
+        };
         self.observe(path, source, result);
     }
 
@@ -932,5 +993,189 @@ mod tests {
         assert!(ingestion.observations[&key].last_read_ms > first_read_ms);
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn t3_code_originated_codex_rollout_is_suppressed_while_standalone_codex_stays_live() {
+        let root = std::env::temp_dir().join(format!(
+            "discodex-t3-codex-dedup-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let t3_root = root.join("t3");
+        let codex_root = root.join("codex");
+        std::fs::create_dir_all(&t3_root).unwrap();
+        std::fs::create_dir_all(&codex_root).unwrap();
+
+        let db = t3_root.join("statev2.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let now_rfc3339 = chrono::DateTime::from_timestamp_millis(now_ms())
+            .unwrap()
+            .to_rfc3339();
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_events (sequence INTEGER PRIMARY KEY, event_id TEXT, thread_id TEXT, aggregate_kind TEXT, event_type TEXT, occurred_at TEXT, payload_json TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects VALUES ('proj-1', ?1)",
+            rusqlite::params![r"C:\work\bar"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('thread-1', 'proj-1', ?1)",
+            rusqlite::params![
+                r#"{"id":"thread-1","modelSelection":{"instanceId":"codex","model":"gpt-6.3-astra","options":[{"id":"reasoning_effort","value":"high"}]}}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_events VALUES (1, 'ev-1', 'thread-1', 'thread', 'run.created', ?1, ?2)",
+            rusqlite::params![
+                now_rfc3339,
+                serde_json::json!({
+                    "id": "run-1",
+                    "threadId": "thread-1",
+                    "status": "running",
+                    "requestedAt": now_ms(),
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let t3_child_log = codex_root.join("rollout-2026-12-12T03-21-22-child.jsonl");
+        let t3_meta = serde_json::json!({
+            "timestamp": now_rfc3339,
+            "type": "session_meta",
+            "payload": {
+                "id": "01a266c4-7d88-79f1-8e04-c90e47278bcb",
+                "originator": "T3 Code",
+                "source": "vscode",
+                "cwd": r"C:\work\bar",
+            }
+        });
+        let t3_turn = serde_json::json!({
+            "timestamp": now_rfc3339,
+            "type": "turn_context",
+            "payload": { "model": "gpt-6.3-astra" }
+        });
+        let t3_start = serde_json::json!({
+            "timestamp": now_rfc3339,
+            "type": "event_msg",
+            "payload": { "type": "task_started", "started_at": now_ms() }
+        });
+        std::fs::write(&t3_child_log, format!("{t3_meta}\n{t3_turn}\n{t3_start}\n")).unwrap();
+
+        let mut ingestion = Ingestion::new(vec![
+            SessionSource {
+                provider: Provider::Codex,
+                root: codex_root.clone(),
+                store: SessionStore::LogFiles,
+            },
+            SessionSource {
+                provider: Provider::T3Code,
+                root: t3_root.clone(),
+                store: SessionStore::Sqlite,
+            },
+        ]);
+        let mut activity = ActivityState::default();
+        ingestion.bootstrap(&mut activity);
+
+        let active_slugs: Vec<String> = activity
+            .all_active_live_agents()
+            .into_iter()
+            .map(|entry| entry.provider_slug)
+            .collect();
+        assert_eq!(active_slugs, vec!["t3-code"]);
+        let presences = activity.selected_presences(2, &[], None);
+        assert_eq!(presences.len(), 1);
+        assert_eq!(presences[0].provider, Provider::T3Code);
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&t3_child_log)
+            .unwrap();
+        use std::io::Write;
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"cargo test\"}"
+                }
+            })
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({
+                "type": "event_msg",
+                "payload": { "type": "task_complete" }
+            })
+        )
+        .unwrap();
+        file.flush().unwrap();
+        drop(file);
+        ingestion.handle_path(&mut activity, &t3_child_log);
+
+        let active_after: Vec<String> = activity
+            .all_active_live_agents()
+            .into_iter()
+            .map(|entry| entry.provider_slug)
+            .collect();
+        assert_eq!(active_after, vec!["t3-code"]);
+        assert!(activity.take_completed_live_agents().is_empty());
+
+        let standalone_log = codex_root.join("rollout-2026-12-12T03-22-00-standalone.jsonl");
+        let standalone_meta = serde_json::json!({
+            "timestamp": now_rfc3339,
+            "type": "session_meta",
+            "payload": {
+                "id": "01a266c4-7d88-79f1-8e04-000000000001",
+                "originator": "codex_cli_rs",
+                "source": "cli",
+                "cwd": r"C:\work\other",
+            }
+        });
+        std::fs::write(
+            &standalone_log,
+            format!("{standalone_meta}\n{t3_turn}\n{t3_start}\n"),
+        )
+        .unwrap();
+        ingestion.handle_path(&mut activity, &standalone_log);
+
+        let mut both_slugs: Vec<String> = activity
+            .all_active_live_agents()
+            .into_iter()
+            .map(|entry| entry.provider_slug)
+            .collect();
+        both_slugs.sort();
+        assert_eq!(both_slugs, vec!["codex", "t3-code"]);
+
+        let fallback_log = codex_root.join("rollout-2026-12-12T03-23-00-fallback.jsonl");
+        std::fs::write(&fallback_log, format!("{t3_meta}\n{t3_turn}\n{t3_start}\n")).unwrap();
+        let mut codex_only = Ingestion::new(vec![SessionSource {
+            provider: Provider::Codex,
+            root: codex_root.clone(),
+            store: SessionStore::LogFiles,
+        }]);
+        let mut fallback_activity = ActivityState::default();
+        codex_only.handle_path(&mut fallback_activity, &fallback_log);
+        let fallback_slugs: Vec<String> = fallback_activity
+            .all_active_live_agents()
+            .into_iter()
+            .map(|entry| entry.provider_slug)
+            .collect();
+        assert_eq!(fallback_slugs, vec!["codex"]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
