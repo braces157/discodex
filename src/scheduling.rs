@@ -213,6 +213,7 @@ impl Schedule {
         activity: &ActivityState,
         has_presence: bool,
         connected: bool,
+        presence_flush_deadline_ms: Option<i64>,
     ) -> Option<Duration> {
         let foreground_deadline = if self.foreground_enabled {
             Some(
@@ -233,6 +234,7 @@ impl Schedule {
                 self.test_presence.map(|(deadline, _)| deadline),
                 (has_presence && !connected).then_some(self.next_retry_ms),
                 (has_presence && connected).then_some(self.next_healthcheck_ms),
+                presence_flush_deadline_ms,
                 foreground_deadline,
                 self.stores_enabled.then_some(self.next_store_ms),
                 self.aider_enabled.then_some(self.next_aider_ms),
@@ -311,7 +313,7 @@ mod tests {
         assert_eq!(schedule.detected_provider(), None);
         assert!(schedule.foreground_presence().is_none());
         assert_eq!(
-            schedule.timeout(4_000, &ActivityState::default(), false, false),
+            schedule.timeout(4_000, &ActivityState::default(), false, false, None),
             None
         );
     }
@@ -324,7 +326,7 @@ mod tests {
         assert!(schedule.can_publish(6_000, true, false));
         assert!(schedule.can_publish(1_001, false, false));
         assert_eq!(
-            schedule.timeout(1_000, &ActivityState::default(), true, false),
+            schedule.timeout(1_000, &ActivityState::default(), true, false, None),
             Some(Duration::from_secs(5))
         );
     }
@@ -336,8 +338,12 @@ mod tests {
         assert!(!schedule.force_refresh(15_999, true, true));
         assert!(schedule.force_refresh(16_000, true, true));
         assert_eq!(
-            schedule.timeout(1_000, &ActivityState::default(), true, true),
+            schedule.timeout(1_000, &ActivityState::default(), true, true, None),
             Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            schedule.timeout(1_000, &ActivityState::default(), true, true, Some(6_000)),
+            Some(Duration::from_secs(5))
         );
         schedule.published(16_000, true, true);
         assert!(!schedule.force_refresh(30_999, true, true));
@@ -356,7 +362,7 @@ mod tests {
         assert!(due.aider);
         assert!(!due.stores);
         assert_eq!(
-            schedule.timeout(1_000, &ActivityState::default(), false, false),
+            schedule.timeout(1_000, &ActivityState::default(), false, false, None),
             Some(Duration::from_secs(15))
         );
         assert!(!schedule.advance(15_999, false, || None).aider);

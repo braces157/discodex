@@ -601,9 +601,19 @@ fn worker_loop(
         let needed_connected = publisher.all_needed_connected(desired.len());
         let allow_reconnect = schedule.can_publish(now, has_presence, needed_connected);
         let force_refresh = schedule.force_refresh(now, has_presence, needed_connected);
-        if allow_reconnect || force_refresh || (desired_changed && publisher.is_connected()) {
-            let sync_res =
-                publisher.sync_many(&desired, force_refresh, allow_reconnect, &config.privacy);
+        let flush_due = publisher.has_due_flush(now);
+        if allow_reconnect
+            || force_refresh
+            || flush_due
+            || (desired_changed && publisher.is_connected())
+        {
+            let sync_res = publisher.sync_many(
+                &desired,
+                now,
+                force_refresh,
+                allow_reconnect,
+                &config.privacy,
+            );
             if let Err(error) = sync_res {
                 log_line(&format!("publisher.sync error: {error}"));
                 schedule.publish_failed(now);
@@ -629,6 +639,7 @@ fn worker_loop(
             &activity,
             has_presence,
             publisher.all_needed_connected(desired.len()),
+            publisher.next_flush_deadline_ms(),
         );
 
         let event = match timeout {
