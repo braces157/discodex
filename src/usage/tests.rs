@@ -573,7 +573,10 @@ fn official_prices_missing_writes_old_models_exact_overrides_and_unknown_ids() {
         &[meta(), context("gpt-6.1-sol-unverified", ""), event.clone()],
     );
     assert_eq!(scanner.scan().rows[0].estimated_cost_usd, None);
-    f.write("one.jsonl", &[meta(), context("gpt-5.4", ""), event]);
+    f.write(
+        "one.jsonl",
+        &[meta(), context("gpt-5.4", ""), event.clone()],
+    );
     let old = scanner.scan();
     assert!((old.rows[0].estimated_cost_usd.unwrap() - 0.0004375).abs() < 1e-12);
     assert!(
@@ -581,6 +584,9 @@ fn official_prices_missing_writes_old_models_exact_overrides_and_unknown_ids() {
             .iter()
             .any(|w| w.contains("Codex cache-write counts"))
     );
+    f.write("one.jsonl", &[meta(), context("gpt-6.3-astra", ""), event]);
+    let astra = scanner.scan();
+    assert!((astra.rows[0].estimated_cost_usd.unwrap() - 0.00122).abs() < 1e-12);
 }
 
 #[test]
