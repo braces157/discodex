@@ -20,6 +20,10 @@ pub struct LogTailer {
 }
 
 impl LogTailer {
+    pub fn remove(&mut self, path: &Path) {
+        self.cursors.remove(path);
+    }
+
     pub fn read_from_start(&mut self, path: &Path) -> io::Result<Vec<String>> {
         self.cursors.insert(path.to_path_buf(), Cursor::default());
         self.read_new(path)

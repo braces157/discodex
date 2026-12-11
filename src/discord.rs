@@ -4,6 +4,8 @@ use crate::{config::PrivacySettings, events::StepSummary, provider::Provider, st
 
 const DISCODEX_LOGO_URL: &str =
     "https://raw.githubusercontent.com/braces157/discodex/main/assets/brand/discodex-512.png";
+const MIN_ACTIVITY_UPDATE_MS: i64 = 5_000;
+const HEALTHCHECK_MIN_AGE_MS: i64 = 15_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresenceSnapshot {
@@ -46,11 +48,75 @@ impl PresenceSnapshot {
     }
 }
 
+#[derive(Debug, Default)]
+struct SlotThrottle {
+    last_payload: Option<serde_json::Value>,
+    last_sent_at_ms: Option<i64>,
+    pending_update: bool,
+}
+
+impl SlotThrottle {
+    fn should_send(
+        &mut self,
+        payload: &serde_json::Value,
+        now_ms: i64,
+        force_refresh: bool,
+    ) -> bool {
+        if self.last_payload.as_ref() == Some(payload) {
+            self.pending_update = false;
+            return force_refresh
+                && self
+                    .last_sent_at_ms
+                    .is_none_or(|ts| now_ms.saturating_sub(ts) >= HEALTHCHECK_MIN_AGE_MS);
+        }
+        if self.last_payload.is_none()
+            || self
+                .last_sent_at_ms
+                .is_none_or(|ts| now_ms.saturating_sub(ts) >= MIN_ACTIVITY_UPDATE_MS)
+        {
+            true
+        } else {
+            self.pending_update = true;
+            false
+        }
+    }
+
+    fn mark_sent(&mut self, payload: serde_json::Value, now_ms: i64) {
+        self.last_payload = Some(payload);
+        self.last_sent_at_ms = Some(now_ms);
+        self.pending_update = false;
+    }
+
+    fn mark_cleared(&mut self) {
+        self.last_payload = None;
+        self.pending_update = false;
+    }
+
+    fn reset(&mut self) {
+        self.last_payload = None;
+        self.last_sent_at_ms = None;
+        self.pending_update = false;
+    }
+
+    fn has_activity(&self) -> bool {
+        self.last_payload.is_some()
+    }
+
+    fn next_flush_deadline_ms(&self) -> Option<i64> {
+        self.pending_update
+            .then(|| {
+                self.last_sent_at_ms
+                    .map(|ts| ts.saturating_add(MIN_ACTIVITY_UPDATE_MS))
+            })
+            .flatten()
+    }
+}
+
 struct PresenceSlot {
     application_id: String,
     secondary: bool,
     client: Option<DiscordIpcClient>,
-    last_sent: Option<PresenceSnapshot>,
+    throttle: SlotThrottle,
     last_error: Option<String>,
 }
 
@@ -60,13 +126,20 @@ impl PresenceSlot {
             application_id,
             secondary,
             client: None,
-            last_sent: None,
+            throttle: SlotThrottle::default(),
             last_error: None,
         }
     }
 
     fn is_connected(&self) -> bool {
         self.client.is_some()
+    }
+
+    fn next_flush_deadline_ms(&self) -> Option<i64> {
+        self.client
+            .is_some()
+            .then(|| self.throttle.next_flush_deadline_ms())
+            .flatten()
     }
 
     fn diagnostic_status(&self) -> String {
@@ -84,6 +157,7 @@ impl PresenceSlot {
     fn sync(
         &mut self,
         desired: Option<&PresenceSnapshot>,
+        now_ms: i64,
         force_refresh: bool,
         allow_reconnect: bool,
         privacy: &PrivacySettings,
@@ -95,7 +169,7 @@ impl PresenceSlot {
             return Ok(());
         }
         if desired.is_none() && self.client.is_none() {
-            self.last_sent = None;
+            self.throttle.mark_cleared();
             return Ok(());
         }
         if desired.is_some() && self.client.is_none() {
@@ -109,33 +183,39 @@ impl PresenceSlot {
                 return Err(Box::new(error));
             }
             self.client = Some(client);
-            self.last_sent = None;
+            self.throttle.reset();
         }
 
         match desired {
-            Some(snapshot) if force_refresh || self.last_sent.as_ref() != Some(snapshot) => {
+            Some(snapshot) => {
                 // Discord Desktop only displays one `Playing` (type 0) RPC card at a time;
                 // pairing Slot 1 (`Playing`) with Slot 2 (`Watching`, type 3) on a distinct
                 // Application ID lets Discord render both cards simultaneously from one process.
                 let activity_type = self.secondary.then_some(activity::ActivityType::Watching);
                 let activity = build_activity_with_type(snapshot, privacy, activity_type);
-                if let Err(error) = self.client.as_mut().unwrap().set_activity(activity) {
-                    self.last_error = Some(error.to_string());
-                    self.disconnect();
-                    return Err(Box::new(error));
+                let payload = serde_json::to_value(&activity).unwrap_or(serde_json::Value::Null);
+                if self.throttle.should_send(&payload, now_ms, force_refresh) {
+                    if let Err(error) = self.client.as_mut().unwrap().set_activity(activity) {
+                        self.last_error = Some(error.to_string());
+                        self.disconnect();
+                        return Err(Box::new(error));
+                    }
+                    self.throttle.mark_sent(payload, now_ms);
+                    self.last_error = None;
                 }
-                self.last_sent = Some(snapshot.clone());
-                self.last_error = None;
             }
-            None if self.last_sent.is_some() => {
+            None if self.throttle.has_activity() => {
                 if let Err(error) = self.client.as_mut().unwrap().clear_activity() {
                     self.last_error = Some(error.to_string());
                     self.disconnect();
                     return Err(Box::new(error));
                 }
-                self.last_sent = None;
+                self.throttle.mark_cleared();
+                self.last_error = None;
             }
-            _ => {}
+            None => {
+                self.throttle.mark_cleared();
+            }
         }
         Ok(())
     }
@@ -144,7 +224,7 @@ impl PresenceSlot {
         if let Some(mut client) = self.client.take() {
             let _ = client.close();
         }
-        self.last_sent = None;
+        self.throttle.reset();
     }
 }
 
@@ -224,18 +304,35 @@ impl DiscordPublisher {
         }
     }
 
+    pub fn next_flush_deadline_ms(&self) -> Option<i64> {
+        self.slots
+            .iter()
+            .filter_map(PresenceSlot::next_flush_deadline_ms)
+            .min()
+    }
+
+    pub fn has_due_flush(&self, now_ms: i64) -> bool {
+        self.next_flush_deadline_ms()
+            .is_some_and(|deadline| now_ms >= deadline)
+    }
+
     pub fn sync_many(
         &mut self,
         desired: &[PresenceSnapshot],
+        now_ms: i64,
         force_refresh: bool,
         allow_reconnect: bool,
         privacy: &PrivacySettings,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut first_error: Option<Box<dyn std::error::Error>> = None;
         for (index, slot) in self.slots.iter_mut().enumerate() {
-            if let Err(error) =
-                slot.sync(desired.get(index), force_refresh, allow_reconnect, privacy)
-                && first_error.is_none()
+            if let Err(error) = slot.sync(
+                desired.get(index),
+                now_ms,
+                force_refresh,
+                allow_reconnect,
+                privacy,
+            ) && first_error.is_none()
             {
                 first_error = Some(error);
             }
@@ -247,7 +344,7 @@ impl DiscordPublisher {
     }
 
     pub fn clear_all(&mut self, privacy: &PrivacySettings) {
-        let _ = self.sync_many(&[], false, false, privacy);
+        let _ = self.sync_many(&[], 0, false, false, privacy);
     }
 }
 
@@ -751,5 +848,43 @@ mod tests {
             assert!(text.starts_with("2/4 steps • "), "got {text}");
             assert!(!text.contains("Witch Supply"), "leaked title: {text}");
         }
+    }
+
+    #[test]
+    fn slot_throttle_coalesces_rapid_bursts_skips_identical_payloads_and_gates_healthchecks() {
+        let mut throttle = SlotThrottle::default();
+        let a = serde_json::json!({ "name": "T3 Code", "state": "Thinking through changes" });
+        let b = serde_json::json!({ "name": "T3 Code", "state": "Running command" });
+
+        assert!(throttle.should_send(&a, 1_000, false));
+        throttle.mark_sent(a.clone(), 1_000);
+        assert_eq!(throttle.next_flush_deadline_ms(), None);
+
+        assert!(!throttle.should_send(&a, 2_000, false));
+        assert!(!throttle.should_send(&a, 15_999, true));
+        assert_eq!(throttle.next_flush_deadline_ms(), None);
+
+        assert!(!throttle.should_send(&b, 1_020, false));
+        assert_eq!(
+            throttle.next_flush_deadline_ms(),
+            Some(1_000 + MIN_ACTIVITY_UPDATE_MS)
+        );
+        assert!(!throttle.should_send(&b, 5_999, false));
+
+        assert!(!throttle.should_send(&a, 3_000, false));
+        assert_eq!(throttle.next_flush_deadline_ms(), None);
+
+        assert!(!throttle.should_send(&b, 4_000, false));
+        assert!(throttle.should_send(&b, 6_000, false));
+        throttle.mark_sent(b.clone(), 6_000);
+        assert_eq!(throttle.next_flush_deadline_ms(), None);
+
+        assert!(!throttle.should_send(&b, 20_999, true));
+        assert!(throttle.should_send(&b, 21_000, true));
+        throttle.mark_sent(b.clone(), 21_000);
+
+        throttle.mark_cleared();
+        assert!(!throttle.has_activity());
+        assert!(throttle.should_send(&a, 21_500, false));
     }
 }

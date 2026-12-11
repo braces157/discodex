@@ -584,6 +584,10 @@ impl ActivityState {
         }
     }
 
+    pub fn remove_session(&mut self, path: &Path) {
+        self.sessions.remove(path);
+    }
+
     /// Discards historical completions and stale-expiry markers accumulated during startup bootstrap
     /// so pre-existing old logs never trigger completion alerts.
     pub fn clear_bootstrap_completion_state(&mut self) {
