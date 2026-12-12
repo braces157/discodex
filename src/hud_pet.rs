@@ -113,7 +113,9 @@ mod tests {
             assert_eq!(image.frame_count(), 96);
             for row in 0..6 {
                 let initial = image.as_bytes(row * FRAMES).unwrap();
-                assert!(initial.chunks_exact(4).any(|pixel| pixel[3] != 0));
+                let (pixels, remainder) = initial.as_chunks::<4>();
+                assert!(remainder.is_empty());
+                assert!(pixels.iter().any(|pixel| pixel[3] != 0));
                 assert!((1..FRAMES).any(|i| image.as_bytes(row * FRAMES + i).unwrap() != initial));
             }
         }
