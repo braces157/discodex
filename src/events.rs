@@ -120,6 +120,7 @@ pub enum ParsedEvent {
         status: Option<StepStatus>,
         deleted: bool,
     },
+    StepAdvance,
     TerminalCandidate,
     Completed,
     AgentDetected {
@@ -289,12 +290,16 @@ fn parse_claude_line(line: &str) -> Vec<ParsedEvent> {
             let reasoning = thinking.and_then(extract_reasoning_summary);
 
             let mut step_events = Vec::new();
+            let mut wrap_up_event: Option<ParsedEvent> = None;
             let mut primary_tool: Option<&Value> = None;
             for item in &tool_uses {
                 let name = item.get("name").and_then(Value::as_str).unwrap_or("");
                 let input = item.get("input");
-                if let Some(step_event) = parse_claude_step_tool(name, input) {
-                    step_events.push(step_event);
+                let parsed_steps = parse_claude_step_tool(name, input);
+                if !parsed_steps.is_empty() {
+                    step_events.extend(parsed_steps);
+                } else if let Some(wrap_up) = parse_claude_wrap_up_tool(name, input) {
+                    wrap_up_event = Some(wrap_up);
                 } else if primary_tool.is_none() {
                     primary_tool = Some(*item);
                 }
@@ -310,6 +315,8 @@ fn parse_claude_line(line: &str) -> Vec<ParsedEvent> {
                 events.push(ParsedEvent::ToolStarted {
                     activity: tool_activity_from_parts(name, arguments),
                 });
+            } else if let Some(wrap_up) = wrap_up_event {
+                events.push(wrap_up);
             } else if !tool_uses.is_empty() {
                 // Step-only turn already emitted step events above.
             } else if content.is_some_and(|items| {
@@ -839,6 +846,12 @@ pub(crate) fn classify_tool(name: &str, command: &str) -> &'static str {
     if name.contains("view_image") || name.contains("image") {
         return "Inspecting image";
     }
+    if name.contains("preview_screenshot") {
+        return "Capturing preview";
+    }
+    if name.contains("preview_") {
+        return "Testing live preview";
+    }
     if name.contains("browser") || name.contains("web") || name.contains("search") {
         return "Browsing documentation";
     }
@@ -1231,15 +1244,19 @@ fn normalize_agent_name(name: &str) -> String {
 }
 
 fn clean_claude_model(model: &str) -> Option<String> {
-    let lower = model.to_ascii_lowercase();
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.starts_with('<') || trimmed.eq_ignore_ascii_case("synthetic") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
     if lower.contains("opus") {
         Some("Claude Opus".to_string())
     } else if lower.contains("sonnet") {
         Some("Claude Sonnet".to_string())
     } else if lower.contains("haiku") {
         Some("Claude Haiku".to_string())
-    } else if !model.trim().is_empty() && model.len() <= 30 {
-        Some(model.trim().to_string())
+    } else if trimmed.len() <= 30 {
+        Some(trimmed.to_string())
     } else {
         None
     }
@@ -1593,35 +1610,51 @@ pub(crate) fn parse_steps_array(value: &Value) -> Option<Vec<StepItem>> {
     (!out.is_empty()).then_some(out)
 }
 
-fn parse_claude_step_tool(name: &str, input: Option<&Value>) -> Option<ParsedEvent> {
-    let args = input?;
+fn parse_task_id_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_claude_step_tool(name: &str, input: Option<&Value>) -> Vec<ParsedEvent> {
+    let Some(args) = input else {
+        return Vec::new();
+    };
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
         "todowrite" | "todo_write" => {
-            let value = args.get("todos").or_else(|| args.get("steps"))?;
+            let Some(value) = args.get("todos").or_else(|| args.get("steps")) else {
+                return Vec::new();
+            };
             if value.as_array().is_some_and(|arr| arr.is_empty()) {
-                return Some(ParsedEvent::StepsUpdated { steps: Vec::new() });
+                return vec![ParsedEvent::StepsUpdated { steps: Vec::new() }];
             }
-            parse_steps_array(value).map(|steps| ParsedEvent::StepsUpdated { steps })
+            parse_steps_array(value)
+                .map(|steps| vec![ParsedEvent::StepsUpdated { steps }])
+                .unwrap_or_default()
         }
         "taskcreate" | "task_create" => {
-            let title = ["subject", "title", "activeForm"]
+            let Some(title) = ["subject", "title", "activeForm"]
                 .into_iter()
                 .find_map(|key| args.get(key).and_then(clean_arg_str))
                 .as_deref()
-                .and_then(sanitize_step_title)?;
-            Some(ParsedEvent::StepCreated { title })
+                .and_then(sanitize_step_title)
+            else {
+                return Vec::new();
+            };
+            vec![ParsedEvent::StepCreated { title }]
         }
         "taskupdate" | "task_update" => {
-            let task_id = args
+            let Some(task_id) = args
                 .get("taskId")
                 .or_else(|| args.get("task_id"))
                 .or_else(|| args.get("id"))
-                .and_then(|v| match v {
-                    Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
-                    Value::Number(n) => Some(n.to_string()),
-                    _ => None,
-                })?;
+                .and_then(parse_task_id_value)
+            else {
+                return Vec::new();
+            };
             let title = ["subject", "title", "activeForm"]
                 .into_iter()
                 .find_map(|key| args.get(key).and_then(clean_arg_str))
@@ -1637,16 +1670,82 @@ fn parse_claude_step_tool(name: &str, input: Option<&Value>) -> Option<ParsedEve
                 raw_status.as_deref().map(parse_step_status)
             };
             if title.is_none() && status.is_none() && !deleted {
-                return None;
+                return Vec::new();
             }
-            Some(ParsedEvent::StepStatusChanged {
+            vec![ParsedEvent::StepStatusChanged {
                 task_id,
                 title,
                 status,
                 deleted,
-            })
+            }]
         }
-        _ => None,
+        "update_plan" | "mcp__ccd_turn__update_plan" => {
+            if let Some(items) = args.get("items").or_else(|| args.get("steps")) {
+                if items.as_array().is_some_and(|arr| arr.is_empty()) {
+                    return vec![ParsedEvent::StepsUpdated { steps: Vec::new() }];
+                }
+                return parse_steps_array(items)
+                    .map(|steps| vec![ParsedEvent::StepsUpdated { steps }])
+                    .unwrap_or_default();
+            }
+            let mut out = Vec::new();
+            if args.get("advance").and_then(Value::as_bool) == Some(true) {
+                out.push(ParsedEvent::StepAdvance);
+            }
+            if let Some(done) = args.get("done") {
+                match done {
+                    Value::Array(arr) => {
+                        for item in arr {
+                            if let Some(task_id) = parse_task_id_value(item) {
+                                out.push(ParsedEvent::StepStatusChanged {
+                                    task_id,
+                                    title: None,
+                                    status: Some(StepStatus::Done),
+                                    deleted: false,
+                                });
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(task_id) = parse_task_id_value(other) {
+                            out.push(ParsedEvent::StepStatusChanged {
+                                task_id,
+                                title: None,
+                                status: Some(StepStatus::Done),
+                                deleted: false,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(task_id) = args.get("start").and_then(parse_task_id_value) {
+                out.push(ParsedEvent::StepStatusChanged {
+                    task_id,
+                    title: None,
+                    status: Some(StepStatus::InProgress),
+                    deleted: false,
+                });
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn parse_claude_wrap_up_tool(name: &str, input: Option<&Value>) -> Option<ParsedEvent> {
+    if !name.eq_ignore_ascii_case("mcp__ccd_turn__wrap_up") {
+        return None;
+    }
+    let has_ask = input
+        .and_then(|args| args.get("ask"))
+        .and_then(clean_arg_str)
+        .is_some();
+    if has_ask {
+        Some(ParsedEvent::WaitingForInput {
+            activity: "Waiting for input".to_string(),
+        })
+    } else {
+        Some(ParsedEvent::TerminalCandidate)
     }
 }
 
@@ -2478,6 +2577,191 @@ mod tests {
         assert_eq!(
             parse_line_for(Provider::ClaudeCode, &clear_todos),
             vec![ParsedEvent::StepsUpdated { steps: Vec::new() }]
+        );
+    }
+
+    #[test]
+    fn parses_claude_desktop_update_plan_wrap_up_preview_and_filters_synthetic_model() {
+        let initial_plan = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "model": "<synthetic>",
+                "content": [{
+                    "type": "tool_use",
+                    "name": "mcp__ccd_turn__update_plan",
+                    "input": {
+                        "scope": "first_task",
+                        "items": [
+                            { "content": "Inspect Claude logs", "status": "in_progress" },
+                            { "content": "Wire plan parser", "status": "pending" },
+                            { "content": "Verify HUD focus", "status": "pending" }
+                        ]
+                    }
+                }]
+            }
+        })
+        .to_string();
+        let events = parse_line_for(Provider::ClaudeCode, &initial_plan);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ParsedEvent::AgentDetected { .. })),
+            "<synthetic> model must be ignored"
+        );
+        assert_eq!(
+            events,
+            vec![ParsedEvent::StepsUpdated {
+                steps: vec![
+                    StepItem {
+                        title: "Inspect Claude logs".to_string(),
+                        status: StepStatus::InProgress,
+                    },
+                    StepItem {
+                        title: "Wire plan parser".to_string(),
+                        status: StepStatus::Pending,
+                    },
+                    StepItem {
+                        title: "Verify HUD focus".to_string(),
+                        status: StepStatus::Pending,
+                    },
+                ],
+            }]
+        );
+
+        let update_indices = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "name": "mcp__ccd_turn__update_plan",
+                    "input": { "done": [1, 2], "start": 3 }
+                }]
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::ClaudeCode, &update_indices),
+            vec![
+                ParsedEvent::StepStatusChanged {
+                    task_id: "1".to_string(),
+                    title: None,
+                    status: Some(StepStatus::Done),
+                    deleted: false,
+                },
+                ParsedEvent::StepStatusChanged {
+                    task_id: "2".to_string(),
+                    title: None,
+                    status: Some(StepStatus::Done),
+                    deleted: false,
+                },
+                ParsedEvent::StepStatusChanged {
+                    task_id: "3".to_string(),
+                    title: None,
+                    status: Some(StepStatus::InProgress),
+                    deleted: false,
+                },
+            ]
+        );
+
+        let advance_plan = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "name": "mcp__ccd_turn__update_plan",
+                    "input": { "advance": true }
+                }]
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::ClaudeCode, &advance_plan),
+            vec![ParsedEvent::StepAdvance]
+        );
+
+        let wrap_up_done = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "name": "mcp__ccd_turn__wrap_up",
+                    "input": { "recap": "Finished updating layout." }
+                }]
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::ClaudeCode, &wrap_up_done),
+            vec![ParsedEvent::TerminalCandidate]
+        );
+
+        // A different MCP server's tool must not end the Claude session.
+        let other_tool = wrap_up_done.replace("mcp__ccd_turn__", "mcp__other__");
+        assert!(matches!(
+            parse_line_for(Provider::ClaudeCode, &other_tool).as_slice(),
+            [ParsedEvent::ToolStarted { .. }]
+        ));
+
+        let wrap_up_ask = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "name": "mcp__ccd_turn__wrap_up",
+                    "input": { "recap": "Ready to deploy.", "ask": "Should I push now?" }
+                }]
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::ClaudeCode, &wrap_up_ask),
+            vec![ParsedEvent::WaitingForInput {
+                activity: "Waiting for input".to_string(),
+            }]
+        );
+
+        let preview_shot = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "name": "mcp__Claude_Browser__preview_screenshot",
+                    "input": { "serverId": "srv-1" }
+                }]
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::ClaudeCode, &preview_shot),
+            vec![ParsedEvent::ToolStarted {
+                activity: ToolActivity {
+                    label: "Capturing preview".to_string(),
+                    file: None,
+                    language: None,
+                },
+            }]
+        );
+
+        let preview_start = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "name": "mcp__Claude_Browser__preview_start",
+                    "input": { "name": "dev" }
+                }]
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_line_for(Provider::ClaudeCode, &preview_start),
+            vec![ParsedEvent::ToolStarted {
+                activity: ToolActivity {
+                    label: "Testing live preview".to_string(),
+                    file: None,
+                    language: None,
+                },
+            }]
         );
     }
 

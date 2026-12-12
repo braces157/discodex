@@ -856,14 +856,17 @@ mod tests {
         let a = serde_json::json!({ "name": "T3 Code", "state": "Thinking through changes" });
         let b = serde_json::json!({ "name": "T3 Code", "state": "Running command" });
 
+        // First presence sends immediately.
         assert!(throttle.should_send(&a, 1_000, false));
         throttle.mark_sent(a.clone(), 1_000);
         assert_eq!(throttle.next_flush_deadline_ms(), None);
 
+        // Identical rendered payload never re-sends before the 15s healthcheck window.
         assert!(!throttle.should_send(&a, 2_000, false));
         assert!(!throttle.should_send(&a, 15_999, true));
         assert_eq!(throttle.next_flush_deadline_ms(), None);
 
+        // Rapid in-session updates are coalesced until MIN_ACTIVITY_UPDATE_MS elapses.
         assert!(!throttle.should_send(&b, 1_020, false));
         assert_eq!(
             throttle.next_flush_deadline_ms(),
@@ -871,18 +874,22 @@ mod tests {
         );
         assert!(!throttle.should_send(&b, 5_999, false));
 
+        // Reverting back to the currently displayed payload cancels the pending flush.
         assert!(!throttle.should_send(&a, 3_000, false));
         assert_eq!(throttle.next_flush_deadline_ms(), None);
 
+        // Once the cooldown elapses, the latest distinct payload flushes cleanly.
         assert!(!throttle.should_send(&b, 4_000, false));
         assert!(throttle.should_send(&b, 6_000, false));
         throttle.mark_sent(b.clone(), 6_000);
         assert_eq!(throttle.next_flush_deadline_ms(), None);
 
+        // Healthcheck only fires once HEALTHCHECK_MIN_AGE_MS has elapsed since this slot's send.
         assert!(!throttle.should_send(&b, 20_999, true));
         assert!(throttle.should_send(&b, 21_000, true));
         throttle.mark_sent(b.clone(), 21_000);
 
+        // Clearing presence allows the next session to appear immediately.
         throttle.mark_cleared();
         assert!(!throttle.has_activity());
         assert!(throttle.should_send(&a, 21_500, false));

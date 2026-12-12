@@ -48,6 +48,25 @@ fn is_sqlite_shm_path(path: &Path) -> bool {
         .is_some_and(|name| name.to_ascii_lowercase().ends_with("-shm"))
 }
 
+const CLAUDE_DESKTOP_RELEASED_SUFFIX: &str = ".desktop-released.json";
+
+fn claude_released_session_log(path: &Path) -> Option<PathBuf> {
+    let filename = path.file_name()?.to_str()?;
+    let lower = filename.to_ascii_lowercase();
+    let stem_len = lower.strip_suffix(CLAUDE_DESKTOP_RELEASED_SUFFIX)?.len();
+    let stem = &filename[..stem_len];
+    (!stem.is_empty()).then(|| path.with_file_name(format!("{stem}.jsonl")))
+}
+
+fn is_claude_session_released(log_path: &Path) -> bool {
+    let Some(stem) = log_path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    log_path
+        .with_file_name(format!("{stem}{CLAUDE_DESKTOP_RELEASED_SUFFIX}"))
+        .exists()
+}
+
 fn is_t3_code_originator(originator: &str) -> bool {
     let normalized = originator.trim().to_ascii_lowercase();
     normalized == "t3 code"
@@ -135,6 +154,10 @@ impl Ingestion {
         for source in self.sources.clone() {
             if source.store == SessionStore::LogFiles {
                 for path in recent_logs(&source) {
+                    if source.provider == Provider::ClaudeCode && is_claude_session_released(&path)
+                    {
+                        continue;
+                    }
                     let modified = std::fs::metadata(&path)
                         .and_then(|metadata| metadata.modified())
                         .unwrap_or(UNIX_EPOCH);
@@ -182,6 +205,16 @@ impl Ingestion {
     }
 
     pub fn handle_path(&mut self, activity: &mut ActivityState, path: &Path) {
+        if let Some(session_log) = claude_released_session_log(path)
+            && self.sources.iter().any(|source| {
+                source.provider == Provider::ClaudeCode && path.starts_with(&source.root)
+            })
+            && path.exists()
+        {
+            self.tailer.remove(&session_log);
+            activity.remove_session(&session_log);
+            return;
+        }
         let Some(source) = provider::source_for_path(&self.sources, path).cloned() else {
             return;
         };
@@ -219,6 +252,27 @@ impl Ingestion {
         );
     }
 
+    /// Prunes active log-backed sessions whose files were deleted from disk or
+    /// explicitly released by Claude Code Desktop (`*.desktop-released.json`).
+    pub fn prune_deleted_log_sessions(&mut self, activity: &mut ActivityState) {
+        for (path, provider) in activity.active_session_paths() {
+            let is_managed_log = self.sources.iter().any(|source| {
+                source.store == SessionStore::LogFiles
+                    && source.provider == provider
+                    && path.starts_with(&source.root)
+            });
+            if !is_managed_log {
+                continue;
+            }
+            if matches!(path.try_exists(), Ok(false))
+                || (provider == Provider::ClaudeCode && is_claude_session_released(&path))
+            {
+                self.tailer.remove(&path);
+                activity.remove_session(&path);
+            }
+        }
+    }
+
     fn read_log(
         &mut self,
         activity: &mut ActivityState,
@@ -226,10 +280,15 @@ impl Ingestion {
         path: &Path,
         historical: Option<SystemTime>,
     ) {
+        if source.provider == Provider::ClaudeCode && is_claude_session_released(path) {
+            self.tailer.remove(path);
+            activity.remove_session(path);
+            return;
+        }
         if historical.is_some() {
             self.suppressed_logs.remove(path);
         } else if self.suppressed_logs.contains(path) {
-            if !path.exists() {
+            if matches!(path.try_exists(), Ok(false)) {
                 self.suppressed_logs.remove(path);
             }
             return;
@@ -996,6 +1055,65 @@ mod tests {
     }
 
     #[test]
+    fn claude_desktop_released_or_deleted_sessions_are_pruned_immediately() {
+        let root = std::env::temp_dir().join(format!(
+            "discodex-claude-release-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let proj = root.join("C--Users-PC-Documents-Discodex");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let session_a = proj.join("a4708a7d-5d51-4f3b-82e4-2160337e4bc6.jsonl");
+        let session_b = proj.join("9242800c-9e5f-45e1-9f2f-0a636082b6fe.jsonl");
+        let start_line = serde_json::json!({
+            "type": "user",
+            "cwd": env!("CARGO_MANIFEST_DIR"),
+            "timestamp": now_ms(),
+            "message": { "content": [{ "type": "text", "text": "hello" }] }
+        })
+        .to_string();
+        std::fs::write(&session_a, format!("{start_line}\n")).unwrap();
+        std::fs::write(&session_b, format!("{start_line}\n")).unwrap();
+
+        let source = SessionSource {
+            provider: Provider::ClaudeCode,
+            root: root.clone(),
+            store: SessionStore::LogFiles,
+        };
+        let mut ingestion = Ingestion::new(vec![source]);
+        let mut activity = ActivityState::default();
+        ingestion.handle_path(&mut activity, &session_a);
+        ingestion.handle_path(&mut activity, &session_b);
+        assert_eq!(activity.all_active_live_agents().len(), 2);
+
+        // Claude Desktop writes a `.desktop-released.json` tombstone when deleting a session.
+        let released = proj.join("a4708a7d-5d51-4f3b-82e4-2160337e4bc6.desktop-released.json");
+        std::fs::write(&released, r#"{"v":1,"reason":"delete"}"#).unwrap();
+        ingestion.handle_path(&mut activity, &released);
+        // Late notifications for the old log must not revive a released session.
+        ingestion.handle_path(&mut activity, &session_a);
+        assert_eq!(activity.all_active_live_agents().len(), 1);
+        assert!(activity.take_completed_live_agents().is_empty());
+
+        // Deletion during the wrap-up delay must not emit a completion.
+        activity.apply(
+            &session_b,
+            Provider::ClaudeCode,
+            events::ParsedEvent::TerminalCandidate,
+            1_000,
+        );
+        std::fs::remove_file(&session_b).unwrap();
+        ingestion.prune_deleted_log_sessions(&mut activity);
+        activity.expire_terminal_candidates(10_000);
+        assert!(activity.all_active_live_agents().is_empty());
+        assert!(activity.take_completed_live_agents().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn t3_code_originated_codex_rollout_is_suppressed_while_standalone_codex_stays_live() {
         let root = std::env::temp_dir().join(format!(
             "discodex-t3-codex-dedup-{}-{}",
@@ -1095,6 +1213,7 @@ mod tests {
         assert_eq!(presences.len(), 1);
         assert_eq!(presences[0].provider, Provider::T3Code);
 
+        // Incremental appends to the suppressed T3-originated Codex log must stay suppressed.
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&t3_child_log)
@@ -1134,6 +1253,7 @@ mod tests {
         assert_eq!(active_after, vec!["t3-code"]);
         assert!(activity.take_completed_live_agents().is_empty());
 
+        // A standalone Codex CLI session running alongside T3 Code must remain visible.
         let standalone_log = codex_root.join("rollout-2026-12-12T03-22-00-standalone.jsonl");
         let standalone_meta = serde_json::json!({
             "timestamp": now_rfc3339,
@@ -1160,6 +1280,7 @@ mod tests {
         both_slugs.sort();
         assert_eq!(both_slugs, vec!["codex", "t3-code"]);
 
+        // Without any T3 Code store present, a T3-originated Codex log still falls back to Codex.
         let fallback_log = codex_root.join("rollout-2026-12-12T03-23-00-fallback.jsonl");
         std::fs::write(&fallback_log, format!("{t3_meta}\n{t3_turn}\n{t3_start}\n")).unwrap();
         let mut codex_only = Ingestion::new(vec![SessionSource {
