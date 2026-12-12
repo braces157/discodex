@@ -1,7 +1,7 @@
 //! Lifecycle manager and dwell geometry for the Top-Edge Dynamic Island HUD.
 //!
 //! When `hud.enabled` is true, keeps a single warm, click-through `--hud`
-//! process alive so the top-center `3px` bezel lip is immediately responsive
+//! process alive so the top-center status bar is immediately responsive
 //! with zero cold-start latency. Signals `Local\Discodex.Hud.Peek` for brief
 //! auto-peeks when an agent finishes or waits on user input, and closes the HUD
 //! cleanly when disabled or when the tray exits.

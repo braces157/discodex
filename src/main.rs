@@ -10,6 +10,7 @@ mod diagnostics;
 mod discord;
 mod events;
 mod foreground;
+mod hud_pet;
 mod hud_sensor;
 mod ingestion;
 mod instance;
@@ -46,6 +47,7 @@ enum WorkerEvent {
     ToggleEnabled,
     ToggleDualPresence,
     ToggleTopHud,
+    SetHudPet(&'static str),
     ToggleForegroundDetection,
     ToggleStartup,
     ToggleReasoning,
@@ -331,6 +333,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         foreground_detection: config.foreground_detection,
         dual_presence: config.dual_presence,
         hud_enabled: config.hud.enabled,
+        hud_pet: hud_pet::find(&config.hud.pet).id,
         start_with_windows: config.start_with_windows,
         privacy: config.privacy.clone(),
         text: "Starting...".to_string(),
@@ -714,6 +717,13 @@ fn worker_loop(
                     log_line(&format!("Could not save HUD setting: {error}"));
                 }
             },
+            WorkerEvent::SetHudPet(pet) => match config.set_hud_pet_file(&config_path, pet) {
+                Ok(updated) => {
+                    config = updated;
+                    hud_sensor.update(&config.hud);
+                }
+                Err(error) => log_line(&format!("Could not save HUD pet: {error}")),
+            },
             WorkerEvent::ToggleForegroundDetection => {
                 config.foreground_detection = !config.foreground_detection;
                 let _ = config.save(&config_path);
@@ -903,6 +913,7 @@ fn update_status(
         status.foreground_detection = config.foreground_detection;
         status.dual_presence = config.dual_presence;
         status.hud_enabled = config.hud.enabled;
+        status.hud_pet = hud_pet::find(&config.hud.pet).id;
         status.start_with_windows = config.start_with_windows;
         status.privacy = config.privacy.clone();
         status.text = text;

@@ -1,11 +1,8 @@
 //! Top-Edge Dynamic Island HUD (`--hud` / `--hud --peek`).
 //!
-//! Renders a flat matte `#0E0E11`, zero-rectangle-backdrop Apple Calm island anchored
-//! to the top center of the active monitor. At rest, displays only a subtle
-//! click-through `3.5px` top-edge bezel bar (automatically hidden during
-//! fullscreen apps/games). Resting the cursor on the top-center bezel widens
-//! the bar as a dwell prelude before smoothly unfurling the pill with zero
-//! cold-start latency and without stealing window focus.
+//! The click-through strip at the top of the active monitor shows one colored
+//! segment per visible agent. Dwelling at the edge widens the strip and opens
+//! the HUD without stealing focus. Fullscreen apps and drags hide the strip.
 
 use std::{
     collections::BTreeSet,
@@ -17,10 +14,10 @@ use std::{
 };
 
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, ObjectFit, PathBuilder, Pixels, Point, Render, Timer, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, img, point,
-    prelude::*, px, rgb, rgba, size,
+    AnyElement, App, Application, Bounds, Context, FocusHandle, FontWeight, IntoElement,
+    KeyDownEvent, MouseButton, ObjectFit, PathBuilder, Pixels, Point, Render, RenderImage, Timer,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    canvas, div, img, point, prelude::*, px, rgb, rgba, size,
 };
 
 use super::{
@@ -36,6 +33,7 @@ use super::{
 use crate::{
     config::{AppConfig, HudSettings},
     events::{StepItem, StepStatus, StepSummary},
+    hud_pet::{self, Animation},
     hud_sensor::EdgeDwellTracker,
     live_agents::{
         self, CompletedAgentEntry, LiveAgentEntry, LiveAgentSnapshot, format_duration_short,
@@ -45,6 +43,10 @@ use crate::{
 
 const HUD_WINDOW_W: f32 = 424.0;
 const HUD_RESTING_WIN_H: f32 = 10.0;
+const HUD_BAR_W: f32 = 76.0;
+const HUD_BAR_H: f32 = 6.0;
+const HUD_BAR_TOP: f32 = 1.0;
+const HUD_BAR_HOVER_W: f32 = 122.0;
 const HUD_COMPACT_WIN_H: f32 = 52.0;
 const HUD_COMPACT_H: f32 = 36.0;
 const HUD_EXPANDED_W: f32 = 396.0;
@@ -221,7 +223,13 @@ pub fn run_hud(peek: bool) -> Result<(), Box<dyn std::error::Error>> {
         // (`DXGI_ALPHA_MODE_PREMULTIPLIED`, cleared to `[0,0,0,0]`) supplies pure per-pixel alpha.
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: None,
+            // Let Win32 calculate the client area for our borderless WS_POPUP.
+            // With no titlebar options GPUI reserves resize margins even for a
+            // fixed popup, clipping most of the resting strip at high DPI.
+            titlebar: Some(TitlebarOptions {
+                appears_transparent: false,
+                ..Default::default()
+            }),
             focus: false,
             show: true,
             kind: WindowKind::PopUp,
@@ -281,6 +289,8 @@ struct HudView {
     cached_usage_cost: Option<f64>,
     cached_usage_recent: Vec<HudRecentItem>,
     hud_settings: HudSettings,
+    pet: Option<Arc<RenderImage>>,
+    pet_frame: usize,
     peek_event: Option<HudPeekEvent>,
     dwell: EdgeDwellTracker,
     dwell_progress: f32,
@@ -372,7 +382,7 @@ impl HudView {
         island_h.snap_to(HUD_COMPACT_H);
 
         let mut lip_w = SpringState::default();
-        lip_w.snap_to(64.0);
+        lip_w.snap_to(HUD_BAR_W);
 
         let now = Instant::now();
         let initial_suppressed = is_hud_suppressed();
@@ -380,7 +390,7 @@ impl HudView {
             let primary_kind = rows.first().map(|r| r.kind).unwrap_or(HudKind::Done);
             play_hud_chime(primary_kind);
         }
-        let view = Self {
+        let mut view = Self {
             focus_handle: cx.focus_handle(),
             assets: Assets::load(),
             monitor,
@@ -394,6 +404,8 @@ impl HudView {
             usage_stamp,
             cached_usage_cost,
             cached_usage_recent,
+            pet: hud_pet::find(&hud_settings.pet).load(),
+            pet_frame: 0,
             hud_settings,
             peek_event: HudPeekEvent::open_or_create(),
             dwell: EdgeDwellTracker::new(),
@@ -435,6 +447,7 @@ impl HudView {
             lip_w,
         };
 
+        view.pet_frame = view.current_pet_frame();
         cx.spawn(async move |this, cx| {
             loop {
                 let interval = this
@@ -463,7 +476,7 @@ impl HudView {
         view
     }
 
-    fn refresh_config_if_changed(&mut self) {
+    fn refresh_config_if_changed(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.config_path.as_deref() else {
             return;
         };
@@ -471,8 +484,15 @@ impl HudView {
         if stamp == self.config_stamp {
             return;
         }
-        self.config_stamp = stamp;
         if let Ok(cfg) = AppConfig::load(path) {
+            self.config_stamp = stamp;
+            if self.hud_settings.pet != cfg.hud.pet {
+                if let Some(previous) = self.pet.take() {
+                    cx.drop_image(previous, None);
+                }
+                self.pet = hud_pet::find(&cfg.hud.pet).load();
+                cx.notify();
+            }
             self.hud_settings = cfg.hud;
         }
     }
@@ -623,6 +643,7 @@ impl HudView {
         self.dwell_progress = 0.0;
         self.resting_in_zone = false;
         self.reload_live(true, true, cx);
+        self.pet_frame = self.current_pet_frame();
         if peek && self.hud_settings.sound {
             let primary_kind = self.rows.first().map(|r| r.kind).unwrap_or(HudKind::Done);
             play_hud_chime(primary_kind);
@@ -673,8 +694,10 @@ impl HudView {
         self.mode = HudMode::Resting;
         self.peek_mode = false;
         self.show_recent_done = false;
+        // Completed rows belong to the peek only. A snapshot may not change again.
+        self.rows.retain(|row| row.kind != HudKind::Done);
         self.dwell_progress = 0.0;
-        self.lip_w.snap_to(64.0);
+        self.lip_w.snap_to(HUD_BAR_W);
         // Disarm dwell tracker until cursor leaves top edge so it won't bounce back open.
         self.dwell.tick(
             false,
@@ -703,7 +726,7 @@ impl HudView {
             >= Duration::from_millis(HUD_CONFIG_REFRESH_MS)
         {
             self.last_config_refresh = now;
-            self.refresh_config_if_changed();
+            self.refresh_config_if_changed(cx);
             if self.refresh_usage_if_changed() {
                 self.recent_history =
                     merge_recent_history(self.last_live_snap.as_ref(), &self.cached_usage_recent);
@@ -720,6 +743,15 @@ impl HudView {
             self.last_refresh = now;
             let check_usage = self.mode != HudMode::Resting;
             if self.reload_live(check_usage, false, cx) {
+                data_changed = true;
+            }
+        }
+
+        // Advance from wall time, so delayed ticks never build up a queue of frames.
+        if self.pet.is_some() && matches!(self.mode, HudMode::Compact | HudMode::Expanded) {
+            let frame = self.current_pet_frame();
+            if frame != self.pet_frame {
+                self.pet_frame = frame;
                 data_changed = true;
             }
         }
@@ -764,7 +796,12 @@ impl HudView {
 
         // Hide the resting bezel bar automatically during fullscreen games/videos or drags.
         if self.mode == HudMode::Resting {
-            let (cursor_mon, in_zone) = cursor_bezel_state();
+            let (cursor_mon, in_zone) = cursor_bezel_state()
+                .map(|(monitor, x, y)| {
+                    let in_zone = over_resting_hud(&monitor, x, y, self.lip_w.value);
+                    (monitor, in_zone)
+                })
+                .unwrap_or((self.monitor, false));
             self.resting_in_zone = in_zone;
             if in_zone
                 || now.duration_since(self.last_suppressed_check)
@@ -806,7 +843,7 @@ impl HudView {
             self.dwell_progress = self
                 .dwell
                 .progress(now_ms, self.hud_settings.hover_delay_ms);
-            let target_lip = 64.0 + self.dwell_progress * 58.0;
+            let target_lip = HUD_BAR_W + self.dwell_progress * (HUD_BAR_HOVER_W - HUD_BAR_W);
             let lip_target_changed = (self.lip_w.target - target_lip).abs() > 0.2;
             if lip_target_changed {
                 self.last_frame = now;
@@ -817,7 +854,11 @@ impl HudView {
                 self.unfurl(false, cx);
                 return true;
             }
-            let pulse_due = !self.rows.is_empty()
+            let pulse_due = !suppressed
+                && self
+                    .rows
+                    .first()
+                    .is_some_and(|row| row.kind == HudKind::Input)
                 && now.duration_since(self.last_resting_pulse)
                     >= Duration::from_millis(HUD_RESTING_PULSE_MS);
             if data_changed
@@ -910,39 +951,90 @@ impl HudView {
         true
     }
 
-    fn render_resting_bar(&self, t_secs: f32) -> impl IntoElement {
-        let primary_kind = self.rows.first().map(|r| r.kind).unwrap_or(HudKind::Idle);
-        let dwell = self.dwell_progress;
-        let pulse = 0.5 + 0.5 * (t_secs * 2.0).sin();
-        // Delicate translucent top-edge hairline at rest; brightens cleanly during dwell prelude.
-        let (bar_color, bar_alpha) = match primary_kind {
-            HudKind::Input => (
-                COLOR_INPUT,
-                (64.0 + 36.0 * pulse + dwell * 100.0).min(205.0) as u8,
-            ),
-            HudKind::Run | HudKind::Done => (
-                COLOR_RUN,
-                (52.0 + 30.0 * pulse + dwell * 100.0).min(190.0) as u8,
-            ),
-            HudKind::Plan => (
-                COLOR_PLAN,
-                (48.0 + 26.0 * pulse + dwell * 100.0).min(185.0) as u8,
-            ),
-            HudKind::Waiting => (
-                COLOR_WAITING,
-                (42.0 + 22.0 * pulse + dwell * 100.0).min(180.0) as u8,
-            ),
-            HudKind::Idle => (0xFFFFFF, (32.0 + dwell * 110.0).min(165.0) as u8),
+    fn current_pet_frame(&self) -> usize {
+        let kind = self
+            .rows
+            .first()
+            .map(|row| row.kind)
+            .unwrap_or(HudKind::Idle);
+        let animation = match kind {
+            HudKind::Plan => Animation::Thinking,
+            HudKind::Run => Animation::Running,
+            HudKind::Waiting => Animation::Waiting,
+            HudKind::Input => Animation::Input,
+            HudKind::Done => Animation::Done,
+            HudKind::Idle => {
+                let now = crate::now_ms();
+                let just_finished = self.last_live_snap.as_ref().is_some_and(|snap| {
+                    snap.recent_completed.iter().any(|entry| {
+                        (0..HUD_AUTO_PEEK_MS as i64)
+                            .contains(&now.saturating_sub(entry.completed_at_ms))
+                    })
+                });
+                if just_finished {
+                    Animation::Done
+                } else {
+                    Animation::Idle
+                }
+            }
         };
-        let bar_w = self.lip_w.value.clamp(60.0, 128.0);
-        let bar_h = 3.0 + dwell * 0.8;
+        animation.frame(self.opened_at.elapsed().as_millis() as u64)
+    }
 
-        div().w_full().pt(px(1.)).flex().justify_center().child(
+    fn render_pet(&self, height: f32) -> Option<AnyElement> {
+        let image = self.pet.clone()?;
+        let frame = self.pet_frame;
+        Some(
+            canvas(
+                |bounds, _, _| bounds,
+                move |_, bounds, window, _| {
+                    let _ = window.paint_image(bounds, Default::default(), image, frame, false);
+                },
+            )
+            .w(px(height * 60.0 / 68.0))
+            .h(px(height))
+            .flex_shrink_0()
+            .into_any_element(),
+        )
+    }
+
+    fn render_resting_bar(&self, t_secs: f32) -> impl IntoElement {
+        let dwell = self.dwell_progress;
+        let width = self.lip_w.value.clamp(HUD_BAR_W, HUD_BAR_HOVER_W);
+        let kinds = self
+            .rows
+            .iter()
+            .take(HUD_MAX_VISIBLE_AGENTS)
+            .map(|row| row.kind)
+            .chain(self.rows.is_empty().then_some(HudKind::Idle));
+        let segments = kinds.map(|kind| {
+            // Only a request for input pulses. Background work stays steady.
+            let alpha = match kind {
+                HudKind::Input => 211.0 + 43.0 * (t_secs * 2.8).sin(),
+                HudKind::Waiting => 175.0,
+                HudKind::Idle => 128.0,
+                _ => 218.0,
+            };
+            let alpha = (alpha + dwell * (255.0 - alpha)).round() as u8;
             div()
-                .w(px(bar_w))
-                .h(px(bar_h))
-                .rounded(px(99.))
-                .bg(rgba(with_alpha(bar_color, bar_alpha))),
+                .flex_1()
+                .h_full()
+                .rounded_full()
+                .bg(rgba(with_alpha(kind.accent(), alpha)))
+        });
+
+        // A one-pixel dark rim keeps the colors legible over light title bars.
+        div().w_full().flex().items_start().justify_center().child(
+            div()
+                .mt(px(HUD_BAR_TOP))
+                .w(px(width))
+                .h(px(HUD_BAR_H))
+                .rounded_full()
+                .bg(rgba(with_alpha(HUD_BG, 220)))
+                .p(px(1.))
+                .flex()
+                .gap(px(2.))
+                .children(segments),
         )
     }
 
@@ -975,7 +1067,9 @@ impl HudView {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(render_state_indicator(primary.kind, t_secs))
+                        .child(self.render_pet(32.).unwrap_or_else(|| {
+                            render_state_indicator(primary.kind, t_secs).into_any_element()
+                        }))
                         .child(
                             div()
                                 .pb(px(1.))
@@ -1061,13 +1155,14 @@ impl HudView {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(
+                        .child(self.render_pet(32.).unwrap_or_else(|| {
                             img(self.assets.hud_brand_icon())
                                 .size(px(18.))
                                 .flex_shrink_0()
                                 .rounded(px(5.))
-                                .object_fit(ObjectFit::Contain),
-                        )
+                                .object_fit(ObjectFit::Contain)
+                                .into_any_element()
+                        }))
                         .child(
                             div()
                                 .pb(px(1.))
@@ -1143,14 +1238,15 @@ impl HudView {
             .flex_shrink_0()
             .pl(px(16.))
             .pr(px(14.))
-            .pt(px(10.))
-            .pb(px(9.))
+            .pt(px(if self.pet.is_some() { 5. } else { 10. }))
+            .pb(px(if self.pet.is_some() { 5. } else { 9. }))
             .border_b_1()
             .border_color(rgba(HUD_DIVIDER))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(10.))
+            .children(self.render_pet(35.))
             .child(
                 div()
                     .flex_1()
@@ -2165,6 +2261,16 @@ fn build_hud_rows(snap: &LiveAgentSnapshot, now_ms: i64, peek: bool) -> Vec<HudA
     rows
 }
 
+fn over_resting_hud(monitor: &HudMonitor, x: i32, y: i32, width: f32) -> bool {
+    if crate::hud_sensor::is_in_hot_zone(x, y, monitor.left, monitor.top, monitor.right) {
+        return true;
+    }
+    let center = monitor.left + (monitor.right - monitor.left) / 2;
+    let x = (x - center) as f32 / monitor.scale;
+    let y = (y - monitor.top) as f32 / monitor.scale;
+    (0.0..HUD_BAR_TOP + HUD_BAR_H).contains(&y) && x.abs() <= width / 2.0
+}
+
 fn estimate_compact_width(rows: &[HudAgentRow], today_cost_usd: Option<f64>) -> f32 {
     if let Some(primary) = rows.first() {
         let proj_chars = primary.project.chars().count().min(18) as f32;
@@ -2390,6 +2496,20 @@ fn merge_recent_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resting_hover_covers_the_scaled_bar_but_stops_below_it() {
+        let monitor = HudMonitor {
+            left: 0,
+            top: 0,
+            right: 2880,
+            scale: 1.75,
+        };
+        assert!(over_resting_hud(&monitor, 1440, 11, HUD_BAR_W));
+        assert!(over_resting_hud(&monitor, 1350, 11, HUD_BAR_HOVER_W));
+        assert!(!over_resting_hud(&monitor, 1350, 11, HUD_BAR_W));
+        assert!(!over_resting_hud(&monitor, 1380, 28, HUD_BAR_HOVER_W));
+    }
 
     fn sample_entry(id: &str, phase: &str, steps: Vec<StepItem>) -> LiveAgentEntry {
         LiveAgentEntry {
