@@ -35,6 +35,7 @@ use crate::usage::{UsageDay, UsagePeriod, UsageRow, projects_from_sessions};
 
 impl Dashboard {
     fn period_selector(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let accent = Some(self.display_theme().accent);
         div()
             .bg(rgb(BG_RECESSED))
             .border_1()
@@ -47,7 +48,7 @@ impl Dashboard {
                 "last-24h",
                 "Last 24h",
                 self.period == UsagePeriod::Last24h,
-                None,
+                accent,
                 Action::Period(UsagePeriod::Last24h),
                 cx,
             ))
@@ -55,7 +56,7 @@ impl Dashboard {
                 "week",
                 "7 days",
                 self.period == UsagePeriod::Week,
-                None,
+                accent,
                 Action::Period(UsagePeriod::Week),
                 cx,
             ))
@@ -63,7 +64,7 @@ impl Dashboard {
                 "month",
                 "30 days",
                 self.period == UsagePeriod::Month,
-                None,
+                accent,
                 Action::Period(UsagePeriod::Month),
                 cx,
             ))
@@ -71,13 +72,14 @@ impl Dashboard {
                 "all",
                 "All",
                 self.period == UsagePeriod::All,
-                None,
+                accent,
                 Action::Period(UsagePeriod::All),
                 cx,
             ))
     }
 
     fn nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let accent = Some(self.display_theme().accent);
         let snap = self.current_snapshot();
         let proj_count = snap.map(|s| s.projects.len()).unwrap_or(0);
         let sess_count = snap.map(|s| s.sessions.len()).unwrap_or(0);
@@ -115,7 +117,9 @@ impl Dashboard {
                 "nav-live",
                 live_label,
                 self.tab == DashboardTab::Live,
-                (live_count > 0).then_some(super::theme::ACCENT_POS),
+                (live_count > 0)
+                    .then_some(super::theme::ACCENT_POS)
+                    .or(accent),
                 Action::SelectTab(DashboardTab::Live),
                 cx,
             ))
@@ -123,7 +127,7 @@ impl Dashboard {
                 "nav-overview",
                 "Overview",
                 self.tab == DashboardTab::Usage,
-                None,
+                accent,
                 Action::SelectTab(DashboardTab::Usage),
                 cx,
             ))
@@ -131,7 +135,7 @@ impl Dashboard {
                 "nav-projects",
                 proj_label,
                 self.tab == DashboardTab::Projects,
-                None,
+                accent,
                 Action::SelectTab(DashboardTab::Projects),
                 cx,
             ))
@@ -139,7 +143,7 @@ impl Dashboard {
                 "nav-sessions",
                 sess_label,
                 self.tab == DashboardTab::Sessions,
-                None,
+                accent,
                 Action::SelectTab(DashboardTab::Sessions),
                 cx,
             ))
@@ -147,7 +151,7 @@ impl Dashboard {
                 "nav-budgets",
                 "Budgets",
                 self.tab == DashboardTab::Budgets,
-                None,
+                accent,
                 Action::SelectTab(DashboardTab::Budgets),
                 cx,
             ))
@@ -155,19 +159,20 @@ impl Dashboard {
                 "nav-presence",
                 "Presence",
                 self.tab == DashboardTab::Presence,
-                None,
+                accent,
                 Action::SelectTab(DashboardTab::Presence),
                 cx,
             ))
     }
 
     pub fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = self.display_theme();
         let hide_period = matches!(
             self.tab,
             DashboardTab::Presence | DashboardTab::Live | DashboardTab::Budgets
         );
         let (dot_color, subtitle) = match self.tab {
-            DashboardTab::Presence => (ACCENT_LIME, "Presence Priority"),
+            DashboardTab::Presence => (theme.accent, "Presence Priority"),
             DashboardTab::Live => (
                 if self
                     .live_snapshot
@@ -176,19 +181,19 @@ impl Dashboard {
                 {
                     super::theme::ACCENT_POS
                 } else {
-                    ACCENT_LIME
+                    theme.accent
                 },
                 "Live Agents",
             ),
-            DashboardTab::Budgets => (ACCENT_LIME, "Budgets & Plan ROI"),
+            DashboardTab::Budgets => (theme.accent, "Budgets & Plan ROI"),
             _ if self.error.is_some() => (ACCENT_ERR, "Scan issue"),
             _ if self.refreshing && self.current_snapshot().is_none() => {
                 (ACCENT_AMBER, "Scanning logs...")
             }
             _ if self.refreshing => (ACCENT_AMBER, "Refreshing..."),
-            DashboardTab::Projects => (ACCENT_LIME, "Projects"),
-            DashboardTab::Sessions => (ACCENT_LIME, "Sessions"),
-            DashboardTab::Usage => (ACCENT_LIME, "Usage"),
+            DashboardTab::Projects => (theme.accent, "Projects"),
+            DashboardTab::Sessions => (theme.accent, "Sessions"),
+            DashboardTab::Usage => (theme.accent, "Usage"),
         };
         let is_wide = self.layout == LayoutMode::Wide || self.workbench;
         let period_inline =
@@ -198,6 +203,7 @@ impl Dashboard {
 
         div()
             .flex_none()
+            .bg(rgb(theme.tint(super::theme::BG_CANVAS, 6)))
             .px(px(16.))
             .pt(px(13.))
             .pb(px(11.))
@@ -259,6 +265,7 @@ impl Dashboard {
                             .flex()
                             .items_center()
                             .gap(px(3.))
+                            .child(self.theme_button(cx))
                             .when(!self.workbench, |row| {
                                 row.child(icon_button(
                                     "open-workbench",
@@ -747,6 +754,7 @@ impl Dashboard {
         let hero = render_hero_bento(
             &rows,
             &daily,
+            self.display_theme().accent,
             self.bundle.as_ref(),
             self.period,
             self.provider_filter.as_deref(),
@@ -808,6 +816,7 @@ impl Dashboard {
             let chart = render_chart_card(
                 ChartParams {
                     points: &chart_points,
+                    accent: self.display_theme().accent,
                     truncated,
                     is_hourly,
                     metric: self.metric,
@@ -829,6 +838,7 @@ impl Dashboard {
             let heatmap_el = render_activity_heatmap(
                 &heatmap,
                 &weekday_hour,
+                self.display_theme(),
                 self.heatmap_tab,
                 self.hovered_heatmap.as_ref(),
                 cx,

@@ -45,7 +45,12 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-use crate::{WorkerEvent, config::PrivacySettings, hud_pet};
+use crate::{
+    WorkerEvent,
+    appearance::{THEMES, Theme},
+    config::PrivacySettings,
+    hud_pet,
+};
 
 const TRAY_WINDOW_CLASS: PCWSTR = w!("DiscodexTrayWindow");
 const TRAY_WINDOW_TITLE: PCWSTR = w!("Discodex");
@@ -71,6 +76,9 @@ const ID_DUAL_PRESENCE: usize = 1014;
 const ID_PRESENCE_PRIORITY: usize = 1015;
 const ID_WORKBENCH: usize = 1016;
 const ID_TOP_HUD: usize = 1017;
+const ID_PET_AUTO: usize = 1018;
+const ID_THEME_FIRST: usize = 1200;
+const ID_THEME_LAST: usize = ID_THEME_FIRST + THEMES.len() - 1;
 const ID_PET_FIRST: usize = 1100;
 const ID_PET_LAST: usize = ID_PET_FIRST + hud_pet::PETS.len() - 1;
 
@@ -86,6 +94,7 @@ pub struct TrayStatus {
     pub foreground_detection: bool,
     pub dual_presence: bool,
     pub hud_enabled: bool,
+    pub theme: &'static Theme,
     pub hud_pet: &'static str,
     pub start_with_windows: bool,
     pub text: String,
@@ -553,6 +562,14 @@ unsafe extern "system" fn window_proc(
                     ID_TOP_HUD => {
                         let _ = globals.tx.send(WorkerEvent::ToggleTopHud);
                     }
+                    ID_THEME_FIRST..=ID_THEME_LAST => {
+                        let _ = globals
+                            .tx
+                            .send(WorkerEvent::SetTheme(&THEMES[id - ID_THEME_FIRST]));
+                    }
+                    ID_PET_AUTO => {
+                        let _ = globals.tx.send(WorkerEvent::SetHudPet("auto"));
+                    }
                     ID_PET_FIRST..=ID_PET_LAST => {
                         let pet = &hud_pet::PETS[id - ID_PET_FIRST];
                         let _ = globals.tx.send(WorkerEvent::SetHudPet(pet.id));
@@ -653,7 +670,8 @@ unsafe fn show_menu(hwnd: HWND) {
             foreground_detection: false,
             dual_presence: false,
             hud_enabled: false,
-            hud_pet: hud_pet::DEFAULT,
+            theme: &THEMES[0],
+            hud_pet: "auto",
             start_with_windows: false,
             text: "Unavailable".to_string(),
             privacy: PrivacySettings::default(),
@@ -692,7 +710,25 @@ unsafe fn show_menu(hwnd: HWND) {
         );
         append_item(menu, ID_TEST, "Test Presence", false, false);
         append_item(menu, ID_TOP_HUD, "Top-Edge HUD", status.hud_enabled, false);
+        if let Ok(themes) = CreatePopupMenu() {
+            for (index, theme) in THEMES.iter().enumerate() {
+                let label = format!("{}  —  {}", theme.name, theme.companion().name());
+                append_item(
+                    themes,
+                    ID_THEME_FIRST + index,
+                    &label,
+                    status.theme.name == theme.name,
+                    false,
+                );
+            }
+            if AppendMenuW(menu, MF_POPUP, themes.0 as usize, w!("Theme")).is_err() {
+                let _ = DestroyMenu(themes);
+            }
+        }
         if let Ok(pets) = CreatePopupMenu() {
+            let auto = format!("Match theme ({})", status.theme.companion().name());
+            append_item(pets, ID_PET_AUTO, &auto, status.hud_pet == "auto", false);
+            let _ = AppendMenuW(pets, MF_SEPARATOR, 0, PCWSTR::null());
             for (index, pet) in hud_pet::PETS.iter().enumerate() {
                 if pet.id == "off" {
                     let _ = AppendMenuW(pets, MF_SEPARATOR, 0, PCWSTR::null());

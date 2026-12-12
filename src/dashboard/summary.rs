@@ -19,6 +19,7 @@ use crate::usage::{UsageBundle, UsageDay, UsagePeriod, UsageRow};
 pub fn render_hero_bento(
     rows: &[UsageRow],
     daily: &[UsageDay],
+    accent: u32,
     bundle: Option<&UsageBundle>,
     period: UsagePeriod,
     provider_filter: Option<&str>,
@@ -138,7 +139,7 @@ pub fn render_hero_bento(
                 .flex()
                 .flex_col()
                 .justify_between()
-                .child(kpi_header("TOKENS", ACCENT_LIME))
+                .child(kpi_header("TOKENS", accent))
                 .child(
                     div()
                         .mt(px(4.))
@@ -163,7 +164,7 @@ pub fn render_hero_bento(
                         .child(delta_or_sessions(delta, sessions)),
                 )
                 .when(show_tok_spark, |card| {
-                    card.child(div().mt(px(6.)).child(sparkline(spark_tok, ACCENT_LIME)))
+                    card.child(div().mt(px(6.)).child(sparkline(spark_tok, accent)))
                 })
                 .child(
                     div()

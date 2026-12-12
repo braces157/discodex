@@ -5,8 +5,8 @@ use super::{
     theme::{
         ACCENT_AMBER, ACCENT_AMBER_BORDER, ACCENT_AMBER_SOFT, ACCENT_ERR, ACCENT_ERR_BORDER,
         ACCENT_ERR_SOFT, ACCENT_LIME, ACCENT_LIME_BORDER, ACCENT_LIME_SOFT, BG_ELEVATED, BG_HOVER,
-        BG_RECESSED, BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, FONT_ICON, FONT_MONO, TEXT_MUTED,
-        TEXT_PRIMARY, TEXT_SECONDARY,
+        BG_RECESSED, BG_SURFACE, BORDER_SUBTLE, FONT_ICON, FONT_MONO, TEXT_MUTED, TEXT_PRIMARY,
+        TEXT_SECONDARY, with_alpha,
     },
 };
 use crate::usage::{ArchiveStatus, UsagePeriod};
@@ -111,9 +111,13 @@ pub fn segment_button<T: Into<gpui::ElementId>, U: Into<gpui::SharedString>>(
         .text_size(px(12.))
         .whitespace_nowrap()
         .border_1()
-        .border_color(rgba(if selected { BORDER_STRONG } else { 0x00000000 }))
+        .border_color(rgba(if selected {
+            with_alpha(selected_text, 92)
+        } else {
+            0x00000000
+        }))
         .bg(if selected {
-            rgba((BG_ELEVATED << 8) | 0xFF)
+            rgba(with_alpha(selected_text, 33))
         } else {
             rgba(0x00000000)
         })

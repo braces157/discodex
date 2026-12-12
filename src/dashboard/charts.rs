@@ -31,6 +31,7 @@ pub const Y_AXIS_WIDTH: f32 = 48.0;
 
 pub struct ChartParams<'a> {
     pub points: &'a [ChartPoint],
+    pub accent: u32,
     pub truncated: bool,
     pub is_hourly: bool,
     pub metric: Metric,
@@ -217,7 +218,7 @@ pub fn render_chart_card(
     let total: f64 = values.iter().flatten().sum();
     let has_unknown = values.iter().any(Option::is_none);
     let (avg_val, avg_partial) = compute_chart_avg(&values);
-    let metric_color = params.metric.accent();
+    let metric_color = params.metric.accent(params.accent);
 
     let pinned_idx = params
         .pinned_idx
@@ -619,7 +620,7 @@ fn render_chart_controls(
     use StackBreakdown::{ByProvider, TokenMix};
     let mut g1 = pill_group();
     for (id, lbl, m, col) in [
-        ("metric-tokens", "Tokens", Tokens, ACCENT_LIME),
+        ("metric-tokens", "Tokens", Tokens, p.accent),
         ("metric-cost", "Cost", Cost, ACCENT_COST),
         ("metric-calls", "Calls", Calls, ACCENT_CALLS),
     ] {
@@ -646,7 +647,7 @@ fn render_chart_controls(
             ("stack-prov", "Providers", ByProvider),
         ] {
             let on = p.stack_by == sb;
-            g3 = g3.child(chart_pill(id, lbl, on, ACCENT_LIME, S(sb), cx));
+            g3 = g3.child(chart_pill(id, lbl, on, p.accent, S(sb), cx));
         }
     }
     div()

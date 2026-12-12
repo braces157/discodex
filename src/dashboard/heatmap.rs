@@ -5,8 +5,8 @@ use super::{
     format::{HeatmapTab, compact, money},
     series::Heatmap84,
     theme::{
-        ACCENT_COST, ACCENT_LIME, BG_ELEVATED, BG_RECESSED, BG_SURFACE, BORDER_STRONG,
-        BORDER_SUBTLE, FONT_MONO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, with_alpha,
+        ACCENT_COST, BG_ELEVATED, BG_RECESSED, BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, FONT_MONO,
+        TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, with_alpha,
     },
 };
 
@@ -19,7 +19,6 @@ pub struct HeatmapHover {
     pub intensity_color: u32,
 }
 
-const CAL_RAMP: [u32; 5] = [0x161619, 0x27272A, 0x52525B, 0xA1A1AA, 0xFAFAFA];
 const HR_RAMP: [u32; 5] = [0x161619, 0x17253B, 0x1E3A5F, 0x3B82F6, 0x60A5FA];
 
 fn tier_for_ratio(active: bool, ratio: f64) -> usize {
@@ -39,6 +38,7 @@ fn tier_for_ratio(active: bool, ratio: f64) -> usize {
 pub fn render_activity_heatmap(
     heatmap: &Heatmap84,
     weekday_hour: &[[u64; 24]; 7],
+    theme: &crate::appearance::Theme,
     tab: HeatmapTab,
     hovered: Option<&HeatmapHover>,
     cx: &mut Context<Dashboard>,
@@ -63,12 +63,16 @@ pub fn render_activity_heatmap(
         HeatmapTab::PeakHours => render_peak_hour_stats(weekday_hour),
     };
 
+    let ramp = match tab {
+        HeatmapTab::Calendar => [0, 16, 39, 68, 100].map(|level| theme.tint(0x161619, level)),
+        HeatmapTab::PeakHours => HR_RAMP,
+    };
     let grid_body = match tab {
-        HeatmapTab::Calendar => render_calendar_grid(heatmap, cx).into_any_element(),
+        HeatmapTab::Calendar => render_calendar_grid(heatmap, ramp, cx).into_any_element(),
         HeatmapTab::PeakHours => render_peak_hours_grid(weekday_hour, cx).into_any_element(),
     };
 
-    let readout_bar = render_readout_bar(hovered, tab);
+    let readout_bar = render_readout_bar(hovered, ramp);
 
     div()
         .bg(rgb(BG_SURFACE))
@@ -308,12 +312,7 @@ fn render_peak_hour_stats(grid: &[[u64; 24]; 7]) -> gpui::Div {
         .child(stat_tile("RHYTHM", rhythm_val, rhythm_sub, TEXT_PRIMARY))
 }
 
-fn render_readout_bar(hovered: Option<&HeatmapHover>, tab: HeatmapTab) -> gpui::Div {
-    let ramp = match tab {
-        HeatmapTab::Calendar => CAL_RAMP,
-        HeatmapTab::PeakHours => HR_RAMP,
-    };
-
+fn render_readout_bar(hovered: Option<&HeatmapHover>, ramp: [u32; 5]) -> gpui::Div {
     if let Some(h) = hovered {
         return div()
             .h(px(28.))
@@ -412,6 +411,7 @@ fn render_readout_bar(hovered: Option<&HeatmapHover>, tab: HeatmapTab) -> gpui::
 
 fn render_calendar_grid(
     heatmap: &Heatmap84,
+    ramp: [u32; 5],
     cx: &mut Context<Dashboard>,
 ) -> impl IntoElement + use<> {
     let max_tok = heatmap.max_tokens.max(1);
@@ -446,7 +446,7 @@ fn render_calendar_grid(
 
             let ratio = cell.tokens as f64 / max_tok as f64;
             let tier = tier_for_ratio(cell.requests > 0, ratio);
-            let fill_col = CAL_RAMP[tier];
+            let fill_col = ramp[tier];
             let is_today = idx == last_cell_idx;
 
             let cost_str = cell
@@ -477,7 +477,7 @@ fn render_calendar_grid(
                     "No recorded activity".into()
                 },
                 intensity_color: if cell.requests > 0 {
-                    ACCENT_LIME
+                    ramp[4]
                 } else {
                     TEXT_MUTED
                 },
@@ -536,7 +536,7 @@ fn render_calendar_grid(
                 div().w_full().h(px(h)).rounded_t(px(2.)).bg(if wt == 0 {
                     rgba(0xFFFFFF12)
                 } else {
-                    rgba(with_alpha(ACCENT_LIME, alpha))
+                    rgba(with_alpha(ramp[4], alpha))
                 }),
             )
         })

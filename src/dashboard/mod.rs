@@ -1,3 +1,4 @@
+mod appearance;
 mod budgets;
 mod chart_canvas;
 mod chart_curves;
@@ -273,6 +274,7 @@ pub struct Dashboard {
     pub error: Option<String>,
     pub rates_message: Option<String>,
     pub info_open: bool,
+    theme_picker: Option<appearance::Picker>,
     has_activated: bool,
     pub pinned: bool,
 }
@@ -404,6 +406,7 @@ impl Dashboard {
             error,
             rates_message: None,
             info_open: false,
+            theme_picker: None,
             has_activated: window.is_window_active(),
             pinned: std::env::args().any(|argument| argument == "--pin"),
         };
@@ -568,11 +571,7 @@ impl Dashboard {
 
     fn poll(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
-        if matches!(
-            self.tab,
-            DashboardTab::Presence | DashboardTab::Live | DashboardTab::Budgets
-        ) && self.presence.poll_disk_changes()
-        {
+        if self.presence.poll_disk_changes() {
             changed = true;
         }
         if let Some(live_path) = &self.live_path {
@@ -991,7 +990,7 @@ impl Render for Dashboard {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG_CANVAS))
+            .bg(rgb(self.display_theme().tint(BG_CANVAS, 3)))
             .overflow_hidden()
             .text_color(rgb(TEXT_PRIMARY))
             .font_family(FONT_UI)
@@ -1006,6 +1005,9 @@ impl Render for Dashboard {
         root.on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
             let mods = &event.keystroke.modifiers;
             if mods.control || mods.alt || mods.platform {
+                return;
+            }
+            if this.handle_theme_key(&event.keystroke.key, cx) {
                 return;
             }
             match event.keystroke.key.as_str() {
@@ -1039,5 +1041,8 @@ impl Render for Dashboard {
         .child(header)
         .child(body)
         .child(footer)
+        .when_some(self.theme_picker.as_ref(), |root, picker| {
+            root.child(self.render_theme_picker(picker, cx))
+        })
     }
 }
