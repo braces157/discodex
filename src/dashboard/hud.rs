@@ -31,9 +31,10 @@ use super::{
     },
 };
 use crate::{
+    appearance::Theme,
     config::{AppConfig, HudSettings},
     events::{StepItem, StepStatus, StepSummary},
-    hud_pet::{self, Animation},
+    hud_pet::Animation,
     hud_sensor::EdgeDwellTracker,
     live_agents::{
         self, CompletedAgentEntry, LiveAgentEntry, LiveAgentSnapshot, format_duration_short,
@@ -68,12 +69,9 @@ const HUD_PILL_BG: u32 = 0x1A1A20;
 const HUD_PILL_HOVER: u32 = 0x24242C;
 const HUD_STEPS_BG: u32 = 0x15151A;
 const HUD_DIVIDER: u32 = 0xFFFFFF0F;
-const HUD_ROW_HOVER: u32 = 0xFFFFFF0C;
 const HUD_TEXT_PRIMARY: u32 = 0xFAFAFA;
 const HUD_TEXT_SECONDARY: u32 = 0x9898A4;
 const HUD_TEXT_MUTED: u32 = 0x6C6C78;
-const HUD_CTA_BLUE: u32 = 0x2F74FF;
-const HUD_CTA_BLUE_HOVER: u32 = 0x3F81FF;
 
 const COLOR_RUN: u32 = 0x3EE08F;
 const COLOR_PLAN: u32 = 0xF5B74A;
@@ -289,6 +287,7 @@ struct HudView {
     cached_usage_cost: Option<f64>,
     cached_usage_recent: Vec<HudRecentItem>,
     hud_settings: HudSettings,
+    theme: &'static Theme,
     pet: Option<Arc<RenderImage>>,
     pet_frame: usize,
     peek_event: Option<HudPeekEvent>,
@@ -329,11 +328,12 @@ impl HudView {
         let config_stamp = config_path
             .as_deref()
             .and_then(usage_cache::cache_file_stamp);
-        let hud_settings = config_path
+        let config = config_path
             .as_deref()
             .and_then(|path| AppConfig::load(path).ok())
-            .map(|cfg| cfg.hud)
             .unwrap_or_default();
+        let theme = config.theme();
+        let hud_settings = config.hud;
         let (usage_cache_path, usage_scope_key) = config_path
             .as_deref()
             .map(|cfg| {
@@ -404,7 +404,8 @@ impl HudView {
             usage_stamp,
             cached_usage_cost,
             cached_usage_recent,
-            pet: hud_pet::find(&hud_settings.pet).load(),
+            theme,
+            pet: hud_settings.resolved_pet(theme).load(),
             pet_frame: 0,
             hud_settings,
             peek_event: HudPeekEvent::open_or_create(),
@@ -486,14 +487,17 @@ impl HudView {
         }
         if let Ok(cfg) = AppConfig::load(path) {
             self.config_stamp = stamp;
-            if self.hud_settings.pet != cfg.hud.pet {
+            let theme = cfg.theme();
+            let next_pet = cfg.hud.resolved_pet(theme);
+            if self.hud_settings.resolved_pet(self.theme).id != next_pet.id {
                 if let Some(previous) = self.pet.take() {
                     cx.drop_image(previous, None);
                 }
-                self.pet = hud_pet::find(&cfg.hud.pet).load();
-                cx.notify();
+                self.pet = next_pet.load();
             }
+            self.theme = theme;
             self.hud_settings = cfg.hud;
+            cx.notify();
         }
     }
 
@@ -1039,6 +1043,7 @@ impl HudView {
     }
 
     fn render_compact_contents(&self, t_secs: f32) -> impl IntoElement {
+        let theme = self.theme;
         let content_alpha =
             ((self.unfurled_at.elapsed().as_secs_f32() - 0.02) / 0.11).clamp(0.0, 1.0);
         if let Some(primary) = self.rows.first() {
@@ -1100,10 +1105,10 @@ impl HudView {
                                     .px(px(6.5))
                                     .py(px(1.5))
                                     .rounded(px(99.))
-                                    .bg(rgb(HUD_PILL_BG))
+                                    .bg(rgb(theme.tint(HUD_PILL_BG, 13)))
                                     .text_size(px(11.))
                                     .line_height(px(13.))
-                                    .text_color(rgb(HUD_TEXT_SECONDARY))
+                                    .text_color(rgb(theme.accent))
                                     .child(chip),
                             )
                         }),
@@ -1119,7 +1124,7 @@ impl HudView {
                                 .pb(px(1.))
                                 .text_size(px(12.5))
                                 .line_height(px(16.))
-                                .text_color(rgb(HUD_TEXT_SECONDARY))
+                                .text_color(rgb(theme.accent))
                                 .child(format_duration_short(primary.elapsed_ms)),
                         )
                         .when(!secondary_dots.is_empty(), |d| {
@@ -1190,6 +1195,7 @@ impl HudView {
     }
 
     fn render_expanded_contents(&self, t_secs: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         let working_count = self
             .rows
             .iter()
@@ -1291,17 +1297,17 @@ impl HudView {
                             .h(px(26.))
                             .px(px(12.))
                             .rounded_full()
-                            .bg(rgb(HUD_PILL_BG))
+                            .bg(rgb(theme.tint(HUD_PILL_BG, 16)))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(rgb(HUD_PILL_HOVER)))
+                            .hover(move |s| s.bg(rgb(theme.tint(HUD_PILL_HOVER, 21))))
                             .cursor_pointer()
                             .pb(px(1.))
                             .text_size(px(12.))
                             .line_height(px(14.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(HUD_TEXT_PRIMARY))
+                            .text_color(rgb(theme.accent))
                             .child("Open")
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1373,7 +1379,7 @@ impl HudView {
                         .px(px(10.))
                         .py(px(8.))
                         .rounded(px(14.))
-                        .hover(|s| s.bg(rgba(HUD_ROW_HOVER)))
+                        .hover(move |s| s.bg(rgba(with_alpha(theme.accent, 16))))
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1542,15 +1548,15 @@ impl HudView {
                         .w_full()
                         .h(px(36.))
                         .rounded_full()
-                        .bg(rgb(HUD_CTA_BLUE))
-                        .hover(|s| s.bg(rgb(HUD_CTA_BLUE_HOVER)))
+                        .bg(rgb(theme.accent))
+                        .hover(move |s| s.bg(rgb(theme.tint(0xFFFFFF, 80))))
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xFFFFFF))
+                        .text_color(rgb(HUD_BG))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|view, _, _, cx| {
@@ -1601,6 +1607,7 @@ impl HudView {
         t_secs: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = self.theme;
         let icon = self.assets.hud_provider_icon(&row.provider_slug);
         let fallback_letter = provider_display(&row.provider_slug)
             .chars()
@@ -1644,7 +1651,7 @@ impl HudView {
             .px(px(10.))
             .py(px(8.))
             .rounded(px(14.))
-            .hover(|s| s.bg(rgba(HUD_ROW_HOVER)))
+            .hover(move |s| s.bg(rgba(with_alpha(theme.accent, 16))))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -1792,7 +1799,7 @@ impl HudView {
                     .px(px(11.))
                     .py(px(8.))
                     .rounded(px(12.))
-                    .bg(rgb(HUD_STEPS_BG))
+                    .bg(rgb(theme.tint(HUD_STEPS_BG, 5)))
                     .flex()
                     .flex_col()
                     .gap(px(6.));
@@ -1901,7 +1908,7 @@ impl Render for HudView {
             .h(px(h))
             .opacity(slide_alpha)
             .rounded(px(radius))
-            .bg(rgb(HUD_BG))
+            .bg(rgb(self.theme.tint(HUD_BG, 6)))
             .overflow_hidden()
             .when(self.mode == HudMode::Compact, |d| {
                 d.cursor_pointer().on_mouse_down(

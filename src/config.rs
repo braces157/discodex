@@ -13,7 +13,11 @@ use winreg::{
     enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
 };
 
-use crate::provider::Provider;
+use crate::{
+    appearance::{THEMES, Theme},
+    hud_pet,
+    provider::Provider,
+};
 
 const EMBEDDED_DISCORD_APPLICATION_ID: &str = env!("DISCODEX_EMBEDDED_APPLICATION_ID");
 const EMBEDDED_SECONDARY_DISCORD_APPLICATION_ID: &str =
@@ -22,6 +26,7 @@ const EMBEDDED_SECONDARY_DISCORD_APPLICATION_ID: &str =
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
+    pub theme: String,
     pub discord_application_id: String,
     pub secondary_discord_application_id: String,
     pub enabled: bool,
@@ -50,10 +55,27 @@ impl Default for HudSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            pet: crate::hud_pet::DEFAULT.into(),
+            pet: "auto".into(),
             hover_delay_ms: 240,
             auto_peek: true,
             sound: true,
+        }
+    }
+}
+
+impl HudSettings {
+    pub fn pet_choice(&self) -> &'static str {
+        if self.pet.eq_ignore_ascii_case("auto") {
+            "auto"
+        } else {
+            hud_pet::find(&self.pet).id
+        }
+    }
+
+    pub fn resolved_pet(&self, theme: &Theme) -> &'static hud_pet::Pet {
+        match self.pet_choice() {
+            "auto" => theme.companion(),
+            id => hud_pet::find(id),
         }
     }
 }
@@ -110,6 +132,7 @@ impl Default for PrivacySettings {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            theme: THEMES[0].name.into(),
             discord_application_id: String::new(),
             secondary_discord_application_id: String::new(),
             enabled: true,
@@ -127,6 +150,27 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn theme(&self) -> &'static Theme {
+        Theme::find(&self.theme)
+    }
+
+    pub fn set_theme_file(&self, path: &Path, theme: &Theme) -> Result<Self, String> {
+        // Keep the color and pet choice in the same write, honoring an explicit opt-out.
+        match Self::patch_file(path, self, |table, current| {
+            table.insert("theme".into(), toml::Value::String(theme.name.into()));
+            if current.hud.pet_choice() != "off" {
+                let hud = table
+                    .entry("hud")
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                hud.as_table_mut()?
+                    .insert("pet".into(), toml::Value::String("auto".into()));
+            }
+            Some(())
+        })? {
+            PatchOutcome::Updated { config, .. } | PatchOutcome::Unchanged(config) => Ok(config),
+        }
+    }
+
     pub fn path() -> io::Result<PathBuf> {
         std::env::var_os("APPDATA")
             .map(PathBuf::from)
@@ -451,7 +495,8 @@ mod tests {
         assert!(config.privacy.show_project_names);
         assert!(config.privacy.show_file_names);
         assert!(config.hud.enabled);
-        assert_eq!(config.hud.pet, "sunny");
+        assert_eq!(config.hud.pet_choice(), "auto");
+        assert_eq!(config.hud.resolved_pet(config.theme()).id, "sunny");
         assert_eq!(config.hud.hover_delay_ms, 240);
         assert!(config.hud.auto_peek);
         assert!(config.hud.sound);
@@ -472,6 +517,31 @@ mod tests {
         assert_eq!(updated.hud.hover_delay_ms, 600);
         assert!(!updated.hud.auto_peek);
         assert!(!updated.hud.sound);
+    }
+
+    #[test]
+    fn theme_selection_pairs_pets_preserves_off_and_allows_manual_overrides() {
+        let path = std::env::temp_dir().join(format!("discodex-theme-{}.toml", std::process::id()));
+        fs::write(
+            &path,
+            "[hud]\npet = 'mochi'\nsound = false\n[privacy]\nshow_file_names = false\n",
+        )
+        .unwrap();
+        let config = AppConfig::default();
+        let saved = config.set_theme_file(&path, Theme::find("mint")).unwrap();
+        assert_eq!(saved.hud.resolved_pet(saved.theme()).id, "basil");
+        assert!(!saved.hud.sound);
+        assert!(!saved.privacy.show_file_names);
+        let pinned = config.set_hud_pet_file(&path, "yuki").unwrap();
+        assert_eq!(pinned.theme().name, "Mint");
+        assert_eq!(pinned.hud.resolved_pet(pinned.theme()).id, "yuki");
+        config.set_hud_pet_file(&path, "off").unwrap();
+        config.set_theme_file(&path, Theme::find("lilac")).unwrap();
+        let disabled = AppConfig::load(&path).unwrap();
+        assert_eq!(disabled.hud.resolved_pet(disabled.theme()).id, "off");
+        let restored = config.set_hud_pet_file(&path, "auto").unwrap();
+        assert_eq!(restored.hud.resolved_pet(restored.theme()).id, "boo");
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

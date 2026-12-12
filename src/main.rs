@@ -3,6 +3,7 @@
 #[cfg(not(windows))]
 compile_error!("Discodex currently supports Windows only.");
 
+mod appearance;
 mod cli_stats;
 mod config;
 mod dashboard;
@@ -47,6 +48,7 @@ enum WorkerEvent {
     ToggleEnabled,
     ToggleDualPresence,
     ToggleTopHud,
+    SetTheme(&'static appearance::Theme),
     SetHudPet(&'static str),
     ToggleForegroundDetection,
     ToggleStartup,
@@ -333,7 +335,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         foreground_detection: config.foreground_detection,
         dual_presence: config.dual_presence,
         hud_enabled: config.hud.enabled,
-        hud_pet: hud_pet::find(&config.hud.pet).id,
+        theme: config.theme(),
+        hud_pet: config.hud.pet_choice(),
         start_with_windows: config.start_with_windows,
         privacy: config.privacy.clone(),
         text: "Starting...".to_string(),
@@ -724,6 +727,13 @@ fn worker_loop(
                 }
                 Err(error) => log_line(&format!("Could not save HUD pet: {error}")),
             },
+            WorkerEvent::SetTheme(theme) => match config.set_theme_file(&config_path, theme) {
+                Ok(updated) => {
+                    config = updated;
+                    hud_sensor.update(&config.hud);
+                }
+                Err(error) => log_line(&format!("Could not save theme: {error}")),
+            },
             WorkerEvent::ToggleForegroundDetection => {
                 config.foreground_detection = !config.foreground_detection;
                 let _ = config.save(&config_path);
@@ -913,7 +923,8 @@ fn update_status(
         status.foreground_detection = config.foreground_detection;
         status.dual_presence = config.dual_presence;
         status.hud_enabled = config.hud.enabled;
-        status.hud_pet = hud_pet::find(&config.hud.pet).id;
+        status.theme = config.theme();
+        status.hud_pet = config.hud.pet_choice();
         status.start_with_windows = config.start_with_windows;
         status.privacy = config.privacy.clone();
         status.text = text;

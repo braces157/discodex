@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use chrono::{Datelike, NaiveDate};
 
 use super::theme::{
-    ACCENT_CALLS, ACCENT_COST, ACCENT_LIME, COMPACT_HEIGHT, COMPACT_WIDTH, WIDE_HEIGHT, WIDE_WIDTH,
+    ACCENT_CALLS, ACCENT_COST, COMPACT_HEIGHT, COMPACT_WIDTH, WIDE_HEIGHT, WIDE_WIDTH,
     provider_color, provider_display,
 };
 use crate::usage::{UsageBundle, UsagePeriod, UsageRow, UsageSnapshot};
@@ -16,9 +16,9 @@ pub enum Metric {
 }
 
 impl Metric {
-    pub fn accent(self) -> u32 {
+    pub fn accent(self, token_accent: u32) -> u32 {
         match self {
-            Self::Tokens => ACCENT_LIME,
+            Self::Tokens => token_accent,
             Self::Cost => ACCENT_COST,
             Self::Calls => ACCENT_CALLS,
         }
