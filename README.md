@@ -1,7 +1,7 @@
 <div align="center">
   <img src="site/assets/discodex-256.png" alt="Discodex logo" width="88" height="88" />
   <h1>Discodex</h1>
-  <p><strong>Native Windows Discord Rich Presence &amp; local usage analytics for AI coding tools.</strong></p>
+  <p><strong>Live AI agent tracking, notifications, and local usage analytics for Windows.</strong></p>
 
   <p>
     <a href="https://github.com/braces157/discodex/actions/workflows/ci.yml"><img src="https://github.com/braces157/discodex/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -23,14 +23,23 @@
 
 ---
 
-Discodex is a single-binary Windows tray application written in Rust that turns local AI coding activity into **Discord Rich Presence** (up to 2 simultaneous apps) and tracks **local model usage, cache hit rates, and API cost estimates** across **17 harnesses**—without accounts, cloud sync, Electron, or telemetry.
+Discodex is a Windows tray app for following AI coding agents. Hover at the top of your screen to check progress, see who needs input, and get notified when a run finishes. Open Workbench to explore session history, cache savings, and estimated API costs.
 
-It runs quietly in the notification area, recovers automatically when Discord or Explorer restarts, and enforces a strict local privacy boundary: normal activity never sends prompts, responses, raw commands, full paths, tool output, window titles, or usage totals to Discord.
+The app runs locally without an account or telemetry. Optional **Discord Rich Presence** can show up to two activities. Normal activity excludes prompts, responses, raw commands, full paths, tool output, window titles, and usage totals.
 
 <p align="center">
-  <img src="assets/screenshots/discord-rich-presence.png" alt="Live Discord Rich Presence card powered by Discodex" width="420" />
+  <img src="site/assets/screenshots/top-bar.png" alt="Top-edge popup showing two T3 Code agents working" width="440" />
   <br />
-  <sub><em>Live Discord Rich Presence — unified provider mark, model, project, stack, normalized activity, and elapsed timer.</em></sub>
+  <img src="site/assets/screenshots/wb-live.png" alt="Live agents in the Windows Workbench with step checklists and recent completions" width="820" />
+  <br />
+  <sub>Live Agents in Workbench with sample sessions</sub>
+</p>
+
+<p align="center">
+  <a href="site/assets/screenshots/wb-overview.png">Overview</a> &middot;
+  <a href="site/assets/screenshots/wb-projects.png">Projects</a> &middot;
+  <a href="site/assets/screenshots/wb-sessions.png">Sessions</a> &middot;
+  <a href="site/assets/screenshots/wb-budgets.png">Budgets</a>
 </p>
 
 ## Highlights

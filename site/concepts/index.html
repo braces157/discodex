@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex">
+  <link rel="icon" href="../assets/favicon.ico">
+  <title>Discodex · Design comparison</title>
+  <style>
+    @font-face{font-family:Inter;src:url(../assets/fonts/inter.woff2) format("woff2");font-weight:100 900;font-display:swap}
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 18% -30%,#1c302a,transparent 49%),#0c0d0f;font:15px/1.5 Inter,sans-serif;color:#f7f9fb;letter-spacing:-.025em;color-scheme:dark}
+    header,main{width:min(90%,1400px);margin:auto}
+    header,.row,.toolbar,.segment,.name,.controls,.intro{display:flex;align-items:center}
+    header{gap:12px;padding:24px 0;border-bottom:1px solid #ffffff1a;font-size:21px;letter-spacing:-.05em}
+    header span{color:#b6b9c1;font-size:15px;letter-spacing:-.02em;border-left:1px solid #ffffff30;padding-left:18px;margin-left:6px}
+    h1,h2,p{margin:0}
+    h1{font-size:clamp(34px,3.4vw,62px);font-weight:570;letter-spacing:-.06em;line-height:1.14}
+    .intro{justify-content:space-between;gap:22px;align-items:flex-end;margin:clamp(36px,5vw,86px) 0 36px}
+    p{color:#b5b8c0;line-height:1.58}
+    .intro p{margin-top:12px;text-wrap:balance;font-size:16px}
+    button,a,select{font:inherit;font-weight:530;font-size:14px;letter-spacing:-.025em;cursor:pointer;color:inherit;background:none;border:0;padding:0;text-decoration:none}
+    .segment{background:#1d1e22;border:1px solid #ffffff1c;border-radius:12px;padding:4px;gap:3px}
+    .segment button{padding:9px 16px;border-radius:8px;color:#b7bfc4}
+    .segment button[aria-pressed=true]{background:#393c42;color:white;box-shadow:0 1px 4px #0006}
+    .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:56px clamp(22px,2.6vw,46px);padding-bottom:64px}
+    .thumb{display:grid;place-items:center;overflow:hidden;aspect-ratio:1440/924;width:100%;border-radius:15px;background:#191b20;border:1px solid #ffffff26}
+    .thumb{position:relative;isolation:isolate}
+    .thumb:hover{transform:translateY(-5px);box-shadow:0 14px 38px #0007}
+    .thumb iframe{position:absolute;left:50%;top:50%;translate:-50% -50%;border:0;pointer-events:none;transform:scale(var(--fit));transform-origin:center;opacity:0;transition:opacity .4s}
+    .thumb iframe.loaded{opacity:1}
+    .mobile .thumb iframe{border-radius:20px}
+    .thumb{transition:box-shadow .25s, transform .25s}
+    .intro .row{gap:10px}
+    #motion{padding:12px;font-size:13px;white-space:nowrap;color:#cfd1d6}
+    #motion::before{content:"Ⅱ";font-weight:700;color:#c1fc78;margin-right:7px}
+    #motion.still::before{content:"▶"}
+    @keyframes arrival{from{opacity:0;transform:translateY(18px)}}
+    @media(prefers-reduced-motion:no-preference){
+      article{animation:arrival .62s cubic-bezier(.22,.8,.15,1) both}
+      article:nth-child(2){animation-delay:.09s}
+      article:nth-child(3){animation-delay:.18s}
+    }
+    @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+    .thumb img{width:100%;height:auto;display:block}
+    .mobile .thumb{aspect-ratio:1/1.24;padding:16px}
+    .mobile .thumb img{width:auto;max-width:100%;height:100%;min-height:0;border-radius:12px;box-shadow:0 8px 14px #1112}
+    .mobile .thumb{grid-template-rows:minmax(0,1fr)}
+    .name{gap:12px;margin:22px 0 9px}
+    h2{font-size:27px;font-weight:610;letter-spacing:-.05em}
+    .name span{color:#bdf989;background:#203322;font-size:12px;font-weight:560;padding:4px 9px;border-radius:6px}
+    .name .original{background:#25262b;color:#cccfd7}
+    article{display:flex;flex-direction:column}
+    article p{max-width:46ch;margin-bottom:24px}
+    .controls{gap:22px;margin-top:auto}
+    .controls button{padding:11px 18px;background:#f0f1f4;color:#121417;border-radius:9px;font-weight:610}
+    .controls button:hover{background:#c1fc78}
+    a:hover{text-decoration:underline;text-underline-offset:4px}
+    body:has(dialog[open]){overflow:hidden}
+    dialog{background:#101114;color:#fff;border:0;padding:0;width:100%;max-width:none;height:100dvh;max-height:none;overflow:hidden}
+    dialog[open]{display:flex;flex-direction:column}
+    .toolbar{background:#101114;justify-content:space-between;padding:9px 22px;gap:12px;border-bottom:1px solid #ffffff20}
+    select{padding:9px 10px;border:1px solid #ffffff30;background:#191a1c;border-radius:8px}
+    .toolbar .row{gap:24px}
+    .close{width:38px;height:38px;border-radius:50%;background:#ffffff12;font-size:21px}
+    dialog iframe{border:0;width:100%;flex:1;margin-inline:auto;background:white}
+    .mobile dialog iframe{width:min(390px,100%);max-height:844px;margin-block:auto}
+    @media(max-width:1050px){
+      .intro{max-width:740px;margin-inline:auto;align-items:flex-start;flex-direction:column}
+      article p{max-width:unset}
+      .mobile .thumb{max-height:610px}
+    }
+    @media(max-width:760px){.grid{grid-template-columns:1fr;gap:48px}}
+    @media(max-width:660px){
+      .intro .row{flex-wrap:wrap;gap:3px}
+      #motion{padding-inline:5px}
+      .segment button{padding:9px 10px}
+      .toolbar{padding:9px 12px}
+      .toolbar .segment{display:none}
+      .toolbar .row{gap:12px}
+      header{font-size:19px;gap:8px}
+      header span{font-size:13px;padding-left:10px}
+      main,header{width:90%}
+      .name{margin-top:16px}
+      h2{font-size:24px}
+    }
+  </style>
+</head>
+<body>
+  <header><img src="../assets/discodex-64.png" width="34" height="34" alt=""><strong>Discodex</strong><span>Design comparison</span></header>
+  <main>
+    <div class="intro">
+      <div><h1>Discodex designs</h1><p>Try the interactive console or compare all five designs on desktop and mobile.</p></div>
+      <div class="row"><button id="motion">Pause previews</button><div class="segment" role="group" aria-label="Preview size">
+        <button data-size="desktop" aria-pressed="true">Desktop</button>
+        <button data-size="mobile" aria-pressed="false">Mobile</button>
+      </div></div>
+    </div>
+    <div class="grid">
+      <article data-version="console">
+        <button class="thumb" aria-label="Preview Console"><img src="previews/console.jpg" alt="An orange console with a pixel cat and two live sessions"></button>
+        <div class="name"><h2>Console</h2><span>Current</span></div>
+        <p>Press a key to change the agent status, turn on the soundtrack, or try a different shell color.</p>
+        <div class="controls"><button>Live preview</button><a href="../index.html" target="_blank" rel="noopener">Open site ↗</a></div>
+      </article>
+      <article data-version="night">
+        <button class="thumb" aria-label="Preview Night Shift"><img src="previews/night.jpg" alt="Two active agents in the top-edge popup over a nighttime desktop"></button>
+        <div class="name"><h2>Night Shift</h2></div>
+        <p>Switch between a running task, an approval request, and a completed run to see the popup change.</p>
+        <div class="controls"><button>Live preview</button><a href="../index.html?theme=night" target="_blank" rel="noopener">Open site ↗</a></div>
+      </article>
+      <article data-version="pulse">
+        <button class="thumb" aria-label="Preview Pulse"><img src="previews/pulse.jpg" alt="A dark interface with a green waveform behind the live agent popup"></button>
+        <div class="name"><h2>Pulse</h2></div>
+        <p>The app’s dark finish and green status light carry through to the site. A waveform changes color when an agent needs you.</p>
+        <div class="controls"><button>Live preview</button><a href="pulse/index.html" target="_blank" rel="noopener">Open site ↗</a></div>
+      </article>
+      <article data-version="alpine">
+        <button class="thumb" aria-label="Preview Alpine"><img src="previews/alpine.jpg" alt="An ivory page with an alpine desktop and a popup along its top edge"></button>
+        <div class="name"><h2>Alpine</h2></div>
+        <p>A light page that shows exactly where the popup sits on a desktop. The landscape leaves room for the alert to stand out.</p>
+        <div class="controls"><button>Live preview</button><a href="alpine/index.html" target="_blank" rel="noopener">Open site ↗</a></div>
+      </article>
+      <article data-version="sunset">
+        <button class="thumb" aria-label="Preview Sunset"><img src="previews/sunset.jpg" alt="A pixel-art sunset with a radio tower and two active agents"></button>
+        <div class="name"><h2>Sunset</h2></div>
+        <p>A pixel-art landscape, animated beacon, and optional music give the original site a playful identity.</p>
+        <div class="controls"><button>Live preview</button><a href="../index.html?theme=sunset" target="_blank" rel="noopener">Open site ↗</a></div>
+      </article>
+    </div>
+  </main>
+  <dialog aria-label="Live website preview">
+    <div class="toolbar">
+      <select aria-label="Design"><option value="console">Console</option><option value="night">Night Shift</option><option value="pulse">Pulse</option><option value="alpine">Alpine</option><option value="sunset">Sunset</option></select>
+      <div class="segment" role="group" aria-label="Site size">
+        <button data-size="desktop" aria-pressed="true">Desktop</button>
+        <button data-size="mobile" aria-pressed="false">Mobile</button>
+      </div>
+      <div class="row"><a target="_blank" rel="noopener">Open site ↗</a><button class="close" aria-label="Close preview">×</button></div>
+    </div>
+    <iframe title="Website preview"></iframe>
+  </dialog>
+  <script>
+    const dialog = document.querySelector("dialog");
+    const frame = dialog.querySelector("iframe");
+    const select = dialog.querySelector("select");
+    const cards = document.querySelectorAll("article");
+    const buttons = document.querySelectorAll("[data-size]");
+    const motion = document.querySelector("#motion");
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+    let animate = !reduced.matches;
+    const visible = new Set();
+    function resizeCard(card) {
+      const thumbnail = card.querySelector(".thumb iframe");
+      if (!thumbnail) return;
+      const img = card.querySelector("img");
+      const mobile = document.body.classList.contains("mobile");
+      thumbnail.width = mobile ? 390 : 1440;
+      thumbnail.height = mobile ? 900 : 924;
+      thumbnail.style.setProperty("--fit", img.clientWidth / Number(thumbnail.width));
+    }
+    function refresh() {
+      motion.textContent = animate ? "Pause previews" : "Play previews";
+      motion.classList.toggle("still",!animate);
+      for (const card of cards) {
+        const existing = card.querySelector(".thumb iframe");
+        if (!animate || !visible.has(card) || dialog.open) {
+          existing?.remove();
+        } else if (!existing) {
+          const thumbnail = document.createElement("iframe");
+          thumbnail.inert = true;
+          thumbnail.tabIndex = -1;
+          thumbnail.setAttribute("aria-hidden","true");
+          thumbnail.title = card.querySelector("h2").textContent + " thumbnail";
+          const url = new URL(card.querySelector("a").href);
+          url.searchParams.set("thumbnail", "1");
+          thumbnail.src = url.href;
+          thumbnail.onload = () => thumbnail.classList.add("loaded");
+          card.querySelector(".thumb").append(thumbnail);
+          resizeCard(card);
+        }
+      }
+    }
+    const observer = new IntersectionObserver(entries => {
+      for (const e of entries) {
+        if (e.isIntersecting) visible.add(e.target);
+        else visible.delete(e.target);
+      }
+      refresh();
+    });
+    const resize = new ResizeObserver(entries => {
+      for (const e of entries) resizeCard(e.target.closest("article"));
+    });
+    for (const card of cards) {
+      observer.observe(card);
+      resize.observe(card.querySelector("img"));
+    }
+    motion.onclick = () => {animate = !animate; refresh()};
+    reduced.onchange = () => {animate = !reduced.matches; refresh()};
+    function loadSite(card) {
+      select.value = card.dataset.version;
+      frame.src = dialog.querySelector("a").href = card.querySelector("a").href;
+      frame.title = select.selectedOptions[0].text + " website preview";
+    }
+    for (const card of cards) {
+      for (const button of card.querySelectorAll("button")) {
+        button.onclick = () => {
+          loadSite(card);
+          dialog.showModal();
+          refresh();
+        };
+      }
+    }
+    for (const button of buttons) button.onclick = () => {
+      const mobile = button.dataset.size === "mobile";
+      document.body.classList.toggle("mobile", mobile);
+      for (const choice of buttons) choice.setAttribute("aria-pressed", String(choice.dataset.size === button.dataset.size));
+      for (const card of cards) card.querySelector("img").src = "previews/" + card.dataset.version + (mobile ? "-mobile" : "") + ".jpg";
+    };
+    select.onchange = () => loadSite(document.querySelector('[data-version="' + select.value + '"]'));
+    dialog.querySelector(".close").onclick = () => dialog.close();
+    dialog.onclose = () => {frame.removeAttribute("src"); refresh()};
+  </script>
+</body>
+</html>

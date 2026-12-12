@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 156 106" shape-rendering="crispEdges">
+  <title>Retro terminal with a glowing heart and a sleeping cat</title>
+  <defs>
+    <path id="star" d="M4 0h1v3h1v1h3v1H6v1H5v3H4V6H3V5H0V4h3V3h1Z"/>
+  </defs>
+  <g fill="#fff6dc">
+    <use href="#star" x="12" y="36"/><use href="#star" x="132" y="14"/><use href="#star" x="117" y="45"/>
+    <path d="M6 56h2v2H6zM37 7h2v2h-2zM92 5h2v2h-2zM144 37h2v2h-2Z"/>
+  </g>
+  <path fill="#a771b8" opacity=".5" d="M14 93h121v3H14zM33 96h76v2H33z"/>
+  <g fill="#221c47">
+    <!-- Monitor, case and keyboard -->
+    <path d="M44 20h65v2h3v3h2v48h-2v3h-7v4H51v-4h-7v-2h-3v-3h-2V25h2v-3h3Z"/>
+    <path fill="#8a73ba" d="M99 23h9v2h3v46h-2v2H96Z"/>
+    <path fill="#c1aff4" d="M44 23h53v2h2v46h-2v2H44v-2h-2V25h2Z"/>
+    <path fill="#fff0de" d="M44 23h53v2H45v2h-1v33h-2V25h2Z"/>
+    <path fill="#f6d6ee" d="M45 25h51v43H45Z"/>
+    <path d="M50 29h41v2h3v29h-3v2H50v-2h-3V31h3Z"/>
+    <path fill="#524c82" d="M52 32h37v2h2v23h-2v2H52v-2h-2V34h2Z"/>
+    <path fill="#302c60" d="M52 32h37v2h2v3H55v2h-2v17h-3V34h2Z"/>
+    <path fill="#ff7598" d="M62 40h6v2h2v2h2v-2h2v-2h6v2h2v5h-2v2h-2v2h-2v2h-2v2h-2v2h-2v-2h-2v-2h-2v-2h-2v-2h-2v-2h-2v-5h2Z"/>
+    <path fill="#ffcee5" d="M63 42h4v2h-2v2h-2Z"/>
+    <path d="M50 66h7v2h-7zM79 66h14v2H79zM103 32h2v10h-2zM107 32h2v10h-2zM48 76h61v15H48z"/>
+    <path fill="#ffdda6" d="M50 66h3v2h-3Z"/>
+    <path fill="#8a73ba" d="M51 79h55v10H51z"/>
+    <path d="M42 82h57v3h3v3h3v6H35v-6h3v-3h4Z"/>
+    <path fill="#ffe0f1" d="M43 84h55v2h2v3h2v2H38v-2h3v-3h2Z"/>
+    <path stroke="#9779bd" stroke-width="2" stroke-dasharray="4 2" d="M45 86h52M42 89h57"/>
+    <!-- Plant -->
+    <path d="M23 70h20v9h-2v12h-2v3H26v-3h-2V79h-2v-9Z"/>
+    <path fill="#fa8d78" d="M25 73h15v4H25zM27 79h11v12H27z"/>
+    <path fill="#ffc587" d="M27 73h5v4h-5zM28 79h3v11h-3z"/>
+    <path d="M30 70v-6h-8v-2h-3v-3h-2v-7h9v2h3V43h2v-3h5v3h2v13h4v-2h6v8h-2v3h-4v2h-7v4Z"/>
+    <path fill="#77aca5" d="M20 55h6v2h3v5h-6v-2h-3zM32 45h3v13h-3zM38 59h4v-2h4v4h-4v3h-4Z"/>
+    <!-- Sleeping cat -->
+    <path d="M100 78V65h3v2h4v3h8v-3h4v-2h3v8h9v2h5v3h3v4h3v7h-2v3h-4v2H99v-2h-3v-4h3v-2h3v-2h-2Z"/>
+    <path fill="#49417b" d="M103 71h2v2h12v-2h2v6h11v1h5v3h2v5h-15v-2h-4v-2h-15Z"/>
+    <path fill="#8976b2" d="M122 76h9v2h-9zM131 78h4v2h-4zM135 80h2v3h-2z"/>
+    <path fill="#ffbd9d" d="M104 78h4v1h-4zM113 78h4v1h-4zM110 80h2v1h-2z"/>
+    <path fill="#7561a1" d="M100 88h14v2h-14zM117 88h18v2h-18z"/>
+    <path d="M129 59h6v1h-2v2h-2v1h4v1h-6v-2h2v-2h-2zM138 48h8v2h-2v2h-2v2h4v2h-8v-2h2v-2h2v-2h-4Z"/>
+  </g>
+</svg>

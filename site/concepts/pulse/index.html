@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex">
+  <link rel="icon" href="../../assets/favicon.ico">
+  <link rel="stylesheet" href="../common.css">
+  <script src="../common.js" defer></script>
+  <title>Discodex — Live AI agent monitor for Windows</title>
+  <meta name="theme-color" content="#08090a">
+  <link rel="stylesheet" href="pulse.css">
+  <script src="signal.js" defer></script>
+  <link rel="stylesheet" href="../motion.css">
+  <script defer src="../motion.js"></script>
+  <script defer src="../tour.js"></script>
+</head>
+<body id="top" data-design="pulse">
+  <a class="skip" href="#main">Skip to content</a>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-mark" viewBox="99 94 300 314">
+      <path fill="currentColor" d="M136 110H236C325 110 384 171 384 250C384 272 381 292 372 304L315 271C317 264 318 257 318 250C318 206 282 170 236 170H182V332H236C254 332 270 328 282 320L316 370C292 385 266 392 236 392H136C125 392 116 383 116 372V130C116 119 125 110 136 110Z"/>
+      <circle cx="335" cy="328" r="28.5" fill="var(--accent)"/>
+    </symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 8h18M3 16h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m7 3 14 9L7 21Z"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M4 17c1-2 2-3.5 2-8a6 6 0 1 1 12 0c0 4.5 1 6 2 8ZM10 20q2 2 4 0"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5Z"/><path d="m8.5 11.5 2.5 2.5 4.5-5"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M5 20v-6M12 20V4M19 20V9"/></symbol>
+    <symbol id="i-screen" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="15" rx="3"/><path d="M9 21h6M8 3v3h8V3"/></symbol>
+    <!-- Third-party marks from Simple Icons (CC0) and the Discodex site -->
+    <symbol id="i-windows" viewBox="0 0 24 24"><path d="M1 1h10.2v10.2H1zm11.8 0H23v10.2H12.8zM1 12.8h10.2V23H1zm11.8 0H23V23H12.8z"/></symbol>
+    <symbol id="i-codex" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M6.2 4.4A6.6 6.6 0 0 1 18.6 6a6.4 6.4 0 0 1 2.6 10.9 6.7 6.7 0 0 1-11 4A6.6 6.6 0 0 1 1.8 13a6.5 6.5 0 0 1 4.4-8.6Zm.2 5 2.5 3.1-2.5 3.1L8 17l3.6-4.5L8 8Zm6.2 5.1v2h5.5v-2Z"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-github" viewBox="0 0 24 24"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></symbol>
+    <symbol id="i-claude" viewBox="0 0 24 24"><path d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/></symbol>
+    <symbol id="i-cursor" viewBox="0 0 24 24"><path d="M11.503.131 1.891 5.678a.84.84 0 0 0-.42.726v11.188c0 .3.162.575.42.724l9.609 5.55a1 1 0 0 0 .998 0l9.61-5.55a.84.84 0 0 0 .42-.724V6.404a.84.84 0 0 0-.42-.726L12.497.131a1.01 1.01 0 0 0-.996 0M2.657 6.338h18.55c.263 0 .43.287.297.515L12.23 22.918c-.062.107-.229.064-.229-.06V12.335a.59.59 0 0 0-.295-.51l-9.11-5.257c-.109-.063-.064-.23.061-.23"/></symbol>
+    <symbol id="i-googlegemini" viewBox="0 0 24 24"><path d="M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81"/></symbol>
+    <symbol id="i-githubcopilot" viewBox="0 0 24 24"><path d="M23.922 16.997C23.061 18.492 18.063 22.02 12 22.02 5.937 22.02.939 18.492.078 16.997A.641.641 0 0 1 0 16.741v-2.869a.883.883 0 0 1 .053-.22c.372-.935 1.347-2.292 2.605-2.656.167-.429.414-1.055.644-1.517a10.098 10.098 0 0 1-.052-1.086c0-1.331.282-2.499 1.132-3.368.397-.406.89-.717 1.474-.952C7.255 2.937 9.248 1.98 11.978 1.98c2.731 0 4.767.957 6.166 2.093.584.235 1.077.546 1.474.952.85.869 1.132 2.037 1.132 3.368 0 .368-.014.733-.052 1.086.23.462.477 1.088.644 1.517 1.258.364 2.233 1.721 2.605 2.656a.841.841 0 0 1 .053.22v2.869a.641.641 0 0 1-.078.256Zm-11.75-5.992h-.344a4.359 4.359 0 0 1-.355.508c-.77.947-1.918 1.492-3.508 1.492-1.725 0-2.989-.359-3.782-1.259a2.137 2.137 0 0 1-.085-.104L4 11.746v6.585c1.435.779 4.514 2.179 8 2.179 3.486 0 6.565-1.4 8-2.179v-6.585l-.098-.104s-.033.045-.085.104c-.793.9-2.057 1.259-3.782 1.259-1.59 0-2.738-.545-3.508-1.492a4.359 4.359 0 0 1-.355-.508Zm2.328 3.25c.549 0 1 .451 1 1v2c0 .549-.451 1-1 1-.549 0-1-.451-1-1v-2c0-.549.451-1 1-1Zm-5 0c.549 0 1 .451 1 1v2c0 .549-.451 1-1 1-.549 0-1-.451-1-1v-2c0-.549.451-1 1-1Zm3.313-6.185c.136 1.057.403 1.913.878 2.497.442.544 1.134.938 2.344.938 1.573 0 2.292-.337 2.657-.751.384-.435.558-1.15.558-2.361 0-1.14-.243-1.847-.705-2.319-.477-.488-1.319-.862-2.824-1.025-1.487-.161-2.192.138-2.533.529-.269.307-.437.808-.438 1.578v.021c0 .265.021.562.063.893Zm-1.626 0c.042-.331.063-.628.063-.894v-.02c-.001-.77-.169-1.271-.438-1.578-.341-.391-1.046-.69-2.533-.529-1.505.163-2.347.537-2.824 1.025-.462.472-.705 1.179-.705 2.319 0 1.211.175 1.926.558 2.361.365.414 1.084.751 2.657.751 1.21 0 1.902-.394 2.344-.938.475-.584.742-1.44.878-2.497Z"/></symbol>
+    <symbol id="i-opencode" viewBox="0 0 24 24"><path d="M22 24H2V0h20zM17 4.8H7v14.4h10z"/></symbol>
+  </svg>
+  <header class="frame">
+    <a class="brand" href="#top" aria-label="Discodex home"><svg aria-hidden="true" class="icon mark"><use href="#i-mark"/></svg>Discodex</a>
+    <nav aria-label="Main" id="links">
+        <a href="#live">Live agents</a>
+        <a href="#workbench">Workbench</a>
+        <a href="#tools">Providers</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+    <a class="source" href="https://github.com/braces157/discodex"><svg aria-hidden="true" class="icon github"><use href="#i-github"/></svg>GitHub <svg aria-hidden="true" class="icon arrow-up"><use href="#i-arrow-up"/></svg></a>
+    <button class="menu" aria-label="Toggle navigation" aria-expanded="false" aria-controls="links"><svg aria-hidden="true" class="icon menu"><use href="#i-menu"/></svg><svg aria-hidden="true" class="icon close"><use href="#i-close"/></svg></button>
+  </header>
+  <main id="main">
+    <div class="intro frame">
+      <a class="release mono" href="https://github.com/braces157/discodex/releases/latest"><i></i>Discodex v0.3.0 <svg aria-hidden="true" class="icon arrow"><use href="#i-arrow"/></svg></a>
+      <h1><span>Every agent.</span><br> <span>One <em>glance.</em></span></h1>
+      <p>Track live AI coding sessions, catch approval requests, and see what each run costs. Right from your Windows tray.</p>
+      <div class="actions"><a class="btn primary" href="https://github.com/braces157/discodex/releases/latest/download/discodex.exe"><svg aria-hidden="true" class="icon windows"><use href="#i-windows"/></svg>Download for Windows</a> <button type="button" class="btn secondary" data-tour aria-haspopup="dialog"><svg viewBox="0 0 24 24" class="icon play" aria-hidden="true"><path fill="currentColor" stroke="none" d="M5.5 4.6a1.4 1.4 0 0 1 2.1-1.2l13 7.4a1.4 1.4 0 0 1 0 2.4l-13 7.4a1.4 1.4 0 0 1-2.1-1.2Z"/></svg>Watch demo</button></div>
+    </div>
+    <section class="pulse" id="live" aria-label="Live agent preview">
+      <canvas aria-hidden="true"></canvas>
+      <div class="monitor"><div class="hud" aria-label="Sample live agent popup" role="group">
+          <div class="hud-title">
+            <strong id="run-status">2 agents working</strong>
+            <a href="#workbench" data-open>Open</a>
+            <button aria-expanded="true" aria-label="Toggle agent list" aria-controls="jobs"><svg aria-hidden="true" class="icon down"><use href="#i-down"/></svg></button>
+          </div>
+          <div id="jobs">
+            <div class="job">
+              <img width="34" height="34" src="../../assets/logos/codex.png" alt="">
+              <div class="job-info"><strong>atlas-api</strong><span>Codex · <span id="task">Running Rust tests</span></span></div>
+              <div class="elapsed"><span class="state" id="indicator"></span><span data-time="183">3m 03s</span></div>
+            </div>
+            <div class="job">
+              <img width="34" height="34" src="../../assets/logos/claude-code.png" alt="">
+              <div class="job-info"><strong>orbit-web</strong><span>Claude Code · <span id="other-task">Editing files</span></span></div>
+              <div class="elapsed"><span class="state plan"></span><span data-time="168">2m 48s</span></div>
+            </div>
+          </div>
+        </div></div>
+      <div class="switch" role="group" aria-label="Preview an agent state">
+          <button class="motion-toggle" aria-label="Pause animation"></button>
+          <button data-mode="running" aria-pressed="true">Running</button>
+          <button data-mode="waiting" aria-pressed="false">Needs input</button>
+          <button data-mode="done" aria-pressed="false">Finished</button>
+        </div>
+    </section>
+    <div class="tools-strip frame">
+      <span><svg aria-hidden="true" class="icon codex"><use href="#i-codex"/></svg>Codex</span>
+      <span><svg aria-hidden="true" class="icon claude"><use href="#i-claude"/></svg>Claude Code</span>
+      <span><svg aria-hidden="true" class="icon cursor"><use href="#i-cursor"/></svg>Cursor</span>
+      <span><svg aria-hidden="true" class="icon googlegemini"><use href="#i-googlegemini"/></svg>Gemini</span>
+      <span><svg aria-hidden="true" class="icon githubcopilot"><use href="#i-githubcopilot"/></svg>Copilot</span>
+      <span><svg aria-hidden="true" class="icon opencode"><use href="#i-opencode"/></svg>OpenCode</span>
+    </div>
+    <section id="workbench" class="section frame">
+      <div class="heading">
+        <div><span class="mono">Workbench</span>
+        <h2>See the whole <em>run.</em></h2></div>
+        <p>Open Workbench for step progress, session history, and estimated costs. Switch views below to see the Windows app in action.</p>
+      </div>
+      <div class="shot-tabs" role="group" aria-label="View Windows screenshots">
+          <button data-view="wb-live" aria-pressed="true">Live agents</button>
+          <button data-view="wb-overview" aria-pressed="false">Usage</button>
+          <button data-view="wb-projects" aria-pressed="false">Projects</button>
+          <button data-view="wb-sessions" aria-pressed="false">Sessions</button>
+          <button data-view="wb-budgets" aria-pressed="false">Budgets</button>
+          <button data-view="presence-priority" aria-pressed="false">Presence</button>
+        </div>
+      <figure>
+          <a class="shot" href="../../assets/screenshots/wb-live.png" target="_blank" rel="noopener">
+            <img src="../../assets/screenshots/wb-live.png" loading="lazy" width="2019" height="1499" alt="Live agents running, thinking and waiting for approval in Discodex Workbench">
+          </a>
+          <figcaption>
+            <span aria-live="polite">Live agents · Sample sessions</span>
+            <a class="original" href="../../assets/screenshots/wb-live.png" target="_blank" rel="noopener">Open full size <svg aria-hidden="true" class="icon expand"><use href="#i-expand"/></svg></a>
+          </figcaption>
+        </figure>
+      <div class="benefits">
+        <article>
+          <div class="vignette" aria-hidden="true">
+            <div class="mini-screen">
+              <div><i class="state"></i> 2 agents working</div>
+              <svg viewBox="0 0 25 30"><path d="M2 2L22 17L13 18L9 27Z" fill="white" stroke="#141414" stroke-width="2"/></svg>
+            </div>
+          </div>
+          <h3>Top-edge popup</h3><p>Hover at the top of your screen to see tasks and elapsed time without switching windows.</p>
+        </article>
+        <article>
+          <div class="vignette" aria-hidden="true">
+            <div class="mini-alert"><img src="../../assets/logos/claude-code.png" alt=""><div>Claude Code<small>Needs your approval</small></div><svg class="icon bell"><use href="#i-bell"/></svg></div>
+          </div>
+          <h3>Approval alerts</h3><p>See when a run needs input or finishes, even while you’re working in another editor.</p>
+        </article>
+        <article>
+          <div class="vignette" aria-hidden="true">
+            <div class="mini-chart"><span>Tokens</span><b>21.46M</b>
+              <svg viewBox="0 0 240 78" preserveAspectRatio="none">
+                <path d="M2 68Q31 25 49 37T97 53T153 28T198 25T238 4" pathLength="1"/>
+              </svg>
+            </div>
+          </div>
+          <h3>Local usage</h3><p>Follow token counts, cache savings, and estimated costs by model or project.</p>
+        </article>
+      </div>
+    </section>
+    <section id="tools" class="section frame">
+      <div class="heading"><div><span class="mono">Providers</span>
+        <h2>Check your <em>stack.</em></h2></div><p>Support varies by tool. Search for your editor or agent to see which details Discodex can track.</p></div>
+      <div class="finder">
+        <div class="find-controls">
+          <label><svg aria-hidden="true" class="icon search"><use href="#i-search"/></svg><input type="search" id="search" aria-label="Find your tool" placeholder="Find your tool" autocomplete="off"></label>
+          <div class="filters" role="group" aria-label="Filter by support">
+            <button data-filter="all" aria-pressed="true">All</button>
+            <button data-filter="rich" aria-pressed="false">Session activity</button>
+            <button data-filter="usage" aria-pressed="false">Usage</button>
+            <button data-filter="standard" aria-pressed="false">Focused app</button>
+          </div>
+        </div>
+        <ul id="list" aria-label="Supported providers" tabindex="0">
+          <li data-kind="rich usage"><img src="../../assets/logos/codex.png" width="34" height="34" loading="lazy" alt=""><div>OpenAI Codex<small>Session activity · Usage</small></div></li>
+          <li data-kind="rich usage"><img src="../../assets/logos/claude-code.png" width="34" height="34" loading="lazy" alt=""><div>Claude Code<small>Session activity · Usage</small></div></li>
+          <li data-kind="rich usage"><img src="../../assets/logos/antigravity.png" width="34" height="34" loading="lazy" alt=""><div>Google Antigravity<small>Session activity · Usage</small></div></li>
+          <li data-kind="rich usage"><img src="../../assets/logos/deepseek-harness.png" width="34" height="34" loading="lazy" alt=""><div>DeepSeek Harness<small>Session activity · Usage</small></div></li>
+          <li data-kind="rich usage"><img src="../../assets/logos/gemini-cli.png" width="34" height="34" loading="lazy" alt=""><div>Gemini CLI<small>Session activity · Usage</small></div></li>
+          <li data-kind="rich usage"><img src="../../assets/logos/qwen-code.png" width="34" height="34" loading="lazy" alt=""><div>Qwen Code<small>Session activity · Usage</small></div></li>
+          <li data-kind="rich usage"><img src="../../assets/logos/copilot-cli.png" width="34" height="34" loading="lazy" alt=""><div>GitHub Copilot CLI<small>Session activity · Usage</small></div></li>
+          <li data-kind="rich usage"><img src="../../assets/logos/factory-droid.png" width="34" height="34" loading="lazy" alt=""><div>Factory Droid<small>Session activity · Usage</small></div></li>
+          <li data-kind="rich standard"><img src="../../assets/logos/kiro.png" width="34" height="34" loading="lazy" alt=""><div>Kiro<small>Session activity · Focused app</small></div></li>
+          <li data-kind="rich standard"><img src="../../assets/logos/cursor.png" width="34" height="34" loading="lazy" alt=""><div>Cursor<small>Session activity · Focused app</small></div></li>
+          <li data-kind="rich standard"><img src="../../assets/logos/windsurf.png" width="34" height="34" loading="lazy" alt=""><div>Windsurf / Cascade<small>Session activity · Focused app</small></div></li>
+          <li data-kind="rich usage"><img src="../../assets/logos/junie.png" width="34" height="34" loading="lazy" alt=""><div>Junie (JetBrains)<small>Session activity · Usage</small></div></li>
+          <li data-kind="rich standard usage"><img src="../../assets/logos/aider.png" width="34" height="34" loading="lazy" alt=""><div>Aider<small>Session activity · Focused app · Usage</small></div></li>
+          <li data-kind="rich standard usage"><img src="../../assets/logos/cline.png" width="34" height="34" loading="lazy" alt=""><div>Cline<small>Session activity · Focused app · Usage</small></div></li>
+          <li data-kind="rich standard usage"><img src="../../assets/logos/roo-code.png" width="34" height="34" loading="lazy" alt=""><div>Roo Code<small>Session activity · Focused app · Usage</small></div></li>
+          <li data-kind="rich standard"><img src="../../assets/logos/continue.png" width="34" height="34" loading="lazy" alt=""><div>Continue<small>Session activity · Focused app</small></div></li>
+          <li data-kind="rich"><img src="../../assets/logos/goose.png" width="34" height="34" loading="lazy" alt=""><div>Block Goose<small>Session activity</small></div></li>
+          <li data-kind="rich usage"><img src="../../assets/logos/crush.png" width="34" height="34" loading="lazy" alt=""><div>Charm Crush<small>Session activity · Usage</small></div></li>
+          <li data-kind="rich standard usage"><img src="../../assets/logos/opencode.png" width="34" height="34" loading="lazy" alt=""><div>OpenCode<small>Session activity · Focused app · Usage</small></div></li>
+          <li data-kind="rich standard usage"><img src="../../assets/logos/zed.png" width="34" height="34" loading="lazy" alt=""><div>Zed<small>Session activity · Focused app · Usage</small></div></li>
+          <li data-kind="rich usage"><img src="../../assets/logos/kilo-code.png" width="34" height="34" loading="lazy" alt=""><div>Kilo Code<small>Session activity · Usage</small></div></li>
+          <li data-kind="rich standard"><img src="../../assets/logos/t3-code.png" width="34" height="34" loading="lazy" alt=""><div>T3 Code<small>Session activity · Focused app</small></div></li>
+          <li data-kind="standard"><img src="../../assets/logos/chatgpt.png" width="34" height="34" loading="lazy" alt=""><div>ChatGPT<small>Focused app</small></div></li>
+          <li data-kind="standard"><img src="../../assets/logos/claude.png" width="34" height="34" loading="lazy" alt=""><div>Claude<small>Focused app</small></div></li>
+          <li data-kind="standard"><img src="../../assets/logos/gemini.png" width="34" height="34" loading="lazy" alt=""><div>Google Gemini<small>Focused app</small></div></li>
+          <li data-kind="standard"><img src="../../assets/logos/trae.png" width="34" height="34" loading="lazy" alt=""><div>Trae<small>Focused app</small></div></li>
+          <li data-kind="standard"><img src="../../assets/logos/github-copilot.png" width="34" height="34" loading="lazy" alt=""><div>GitHub Copilot<small>Focused app</small></div></li>
+          <li data-kind="standard"><img src="../../assets/logos/perplexity.png" width="34" height="34" loading="lazy" alt=""><div>Perplexity<small>Focused app</small></div></li>
+          <li data-kind="standard"><img src="../../assets/logos/microsoft-copilot.png" width="34" height="34" loading="lazy" alt=""><div>Microsoft Copilot<small>Focused app</small></div></li>
+          <li data-kind="standard"><img src="../../assets/logos/poe.png" width="34" height="34" loading="lazy" alt=""><div>Poe<small>Focused app</small></div></li>
+          <li data-kind="activity"><img src="../../assets/logos/amp.png" width="34" height="34" loading="lazy" alt=""><div>Sourcegraph Amp<small>Activity only</small></div></li>
+          <li data-kind="rich standard usage"><img src="../../assets/logos/zcode.png" width="34" height="34" loading="lazy" alt=""><div>ZCode<small>Session activity · Focused app · Usage</small></div></li>
+        </ul>
+        <p id="empty" hidden>No tools found. <button>Clear filters</button></p>
+        <div class="results"><span id="count" role="status">32 providers</span><a href="https://github.com/braces157/discodex/blob/main/docs/PROVIDERS.md">Detection guide <svg aria-hidden="true" class="icon arrow-up"><use href="#i-arrow-up"/></svg></a></div>
+      </div>
+    </section>
+    <section id="faq" class="section frame">
+      <div><span class="mono">FAQ</span><h2>Good to <em>know.</em></h2></div>
+      <div class="answers">
+        <details open><summary>How do I see my running agents?</summary><p>Run <code>discodex.exe</code> and start a supported session. Hover at the top center of your screen for a quick update, or open Live in the tray dashboard for steps and recent runs. <a href="../../assets/screenshots/top-bar.png" target="_blank" rel="noopener">View the top bar</a>.</p></details>
+        <details><summary>When will I get a notification?</summary><p>The top bar can pop down for approvals and completed runs. Turn off automatic popups to use Windows completion notifications instead. The default minimum run time for these notifications is 30 seconds.</p></details>
+        <details><summary>What stays on my computer?</summary><p>Discodex calculates tokens and estimated costs from local session records. No Discodex account, telemetry, or cloud sync is involved. <a href="https://github.com/braces157/discodex/blob/main/docs/PRIVACY.md">Read the privacy guide</a>.</p></details>
+        <details><summary>Do I need Discord?</summary><p>No. Discord Rich Presence is optional. If you use it, you can share up to two activities and hide file or project names in the tray menu.</p></details>
+        <details><summary>Are cost estimates the same as my bill?</summary><p>The <a href="../../assets/screenshots/usage-dashboard-compact.png" target="_blank" rel="noopener">compact</a> and <a href="../../assets/screenshots/usage-dashboard-wide.png" target="_blank" rel="noopener">wide</a> dashboards use API rates for recognized models. They can differ from a subscription or negotiated plan. You can override rates locally. <a href="https://github.com/braces157/discodex/blob/main/docs/USAGE.md">See pricing details</a>.</p></details>
+      </div>
+    </section>
+    <section class="end section">
+      <h2>Keep your agents <em>in sight.</em></h2>
+      <a class="btn primary" href="https://github.com/braces157/discodex/releases/latest/download/discodex.exe"><svg aria-hidden="true" class="icon windows"><use href="#i-windows"/></svg>Download for Windows</a>
+      <p>Free for Windows 10 and 11 · No installer required</p>
+    </section>
+  </main>
+  <footer class="frame">
+    <a class="brand" href="#top" aria-label="Discodex home"><svg aria-hidden="true" class="icon mark"><use href="#i-mark"/></svg>Discodex</a>
+    <div><a href="https://github.com/braces157/discodex#readme">Documentation</a><a href="https://github.com/braces157/discodex/releases/latest">Releases</a><a href="https://github.com/braces157/discodex/issues">Support</a><a href="../index.html">Compare designs</a></div>
+  </footer>
+</body>
+</html>
