@@ -533,6 +533,8 @@ fn worker_loop(
             }
         }
 
+        // A deleted session must not become a completion when its deadline is due.
+        ingestion.prune_deleted_log_sessions(&mut activity);
         activity.expire_terminal_candidates(now);
         activity.discard_stale_active(now, SESSION_ACTIVE_TIMEOUT_MS);
 

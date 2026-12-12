@@ -512,6 +512,28 @@ impl ActivityState {
                     }
                 }
             }
+            ParsedEvent::StepAdvance => {
+                session.touch_active(now_ms);
+                if let Some(in_prog) = session
+                    .steps
+                    .iter()
+                    .position(|s| s.status == StepStatus::InProgress)
+                {
+                    session.steps[in_prog].status = StepStatus::Done;
+                    if let Some(next) = session.steps[in_prog + 1..]
+                        .iter_mut()
+                        .find(|s| s.status == StepStatus::Pending)
+                    {
+                        next.status = StepStatus::InProgress;
+                    }
+                } else if let Some(first_pending) = session
+                    .steps
+                    .iter_mut()
+                    .find(|s| s.status == StepStatus::Pending)
+                {
+                    first_pending.status = StepStatus::InProgress;
+                }
+            }
             ParsedEvent::TerminalCandidate => {
                 session.pending_daemon_tasks = 0;
                 if session.active {
@@ -584,8 +606,18 @@ impl ActivityState {
         }
     }
 
+    /// Removes a session whose backing log file was deleted or explicitly released,
+    /// clearing it from active presence without emitting a false completion alert.
     pub fn remove_session(&mut self, path: &Path) {
         self.sessions.remove(path);
+    }
+
+    pub fn active_session_paths(&self) -> Vec<(PathBuf, Provider)> {
+        self.sessions
+            .iter()
+            .filter(|(_, session)| session.active)
+            .map(|(path, session)| (path.clone(), session.provider))
+            .collect()
     }
 
     /// Discards historical completions and stale-expiry markers accumulated during startup bootstrap
@@ -2137,5 +2169,47 @@ mod tests {
         let snap = state.selected_presence().unwrap();
         assert_eq!(snap.project, "Discodex");
         assert!(snap.agent.is_none());
+    }
+
+    #[test]
+    fn step_advance_progresses_in_progress_and_remove_session_clears_ghost() {
+        let mut state = ActivityState::default();
+        let path = Path::new("claude/session-1.jsonl");
+        state.apply(
+            path,
+            Provider::ClaudeCode,
+            ParsedEvent::StepsUpdated {
+                steps: vec![
+                    StepItem {
+                        title: "Step A".to_string(),
+                        status: StepStatus::InProgress,
+                    },
+                    StepItem {
+                        title: "Step B".to_string(),
+                        status: StepStatus::Pending,
+                    },
+                    StepItem {
+                        title: "Step C".to_string(),
+                        status: StepStatus::Pending,
+                    },
+                ],
+            },
+            1_000,
+        );
+        state.apply(path, Provider::ClaudeCode, ParsedEvent::StepAdvance, 2_000);
+        let live = state.all_active_live_agents();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].steps[0].status, StepStatus::Done);
+        assert_eq!(live[0].steps[1].status, StepStatus::InProgress);
+        assert_eq!(live[0].steps[2].status, StepStatus::Pending);
+
+        state.apply(path, Provider::ClaudeCode, ParsedEvent::StepAdvance, 3_000);
+        state.apply(path, Provider::ClaudeCode, ParsedEvent::StepAdvance, 4_000);
+        let live = state.all_active_live_agents();
+        assert!(live[0].steps.iter().all(|s| s.status == StepStatus::Done));
+
+        state.remove_session(path);
+        assert!(state.all_active_live_agents().is_empty());
+        assert!(state.take_completed_live_agents().is_empty());
     }
 }

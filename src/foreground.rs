@@ -193,7 +193,9 @@ fn score_candidate_window(
 
     if let Some(target) = provider
         && (Provider::from_executable(exe) == Some(target)
-            || Provider::from_window(exe, title) == Some(target))
+            || Provider::from_window(exe, title) == Some(target)
+            || (target == Provider::ClaudeCode
+                && Provider::from_executable(exe) == Some(Provider::Claude)))
     {
         return if title_has_project { 100 } else { 85 };
     }
@@ -325,5 +327,33 @@ mod tests {
         assert_eq!(dsh_exact, 100);
         assert_eq!(dsh_other, 85);
         assert!(dsh_other > term);
+    }
+
+    #[test]
+    fn focuses_claude_desktop_window_for_claude_code() {
+        let claude_exact = score_candidate_window(
+            Some(Provider::ClaudeCode),
+            "claude-code",
+            "Discodex",
+            "claude.exe",
+            "Discodex — Claude",
+        );
+        let claude_plain = score_candidate_window(
+            Some(Provider::ClaudeCode),
+            "claude-code",
+            "Discodex",
+            "claude.exe",
+            "Claude",
+        );
+        let code_same_project = score_candidate_window(
+            Some(Provider::ClaudeCode),
+            "claude-code",
+            "Discodex",
+            "Code.exe",
+            "hud.rs - Discodex - Visual Studio Code",
+        );
+        assert_eq!(claude_exact, 100);
+        assert_eq!(claude_plain, 85);
+        assert!(claude_plain > code_same_project);
     }
 }
