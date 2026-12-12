@@ -32,20 +32,20 @@ use windows::{
                 AppendMenuW, CW_USEDEFAULT, ChangeWindowMessageFilterEx, CreatePopupMenu,
                 CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
                 DispatchMessageW, FindWindowW, GetCursorPos, GetWindowThreadProcessId, HICON,
-                HMENU, IDI_APPLICATION, KillTimer, LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-                MF_STRING, MSG, MSGFLT_ALLOW, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
-                PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, RegisterWindowMessageW,
-                SetForegroundWindow, SetTimer, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-                WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-                WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-                WS_OVERLAPPED,
+                HMENU, IDI_APPLICATION, KillTimer, LoadIconW, MF_CHECKED, MF_GRAYED, MF_POPUP,
+                MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MsgWaitForMultipleObjects, PM_REMOVE,
+                PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW,
+                RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_RIGHTBUTTON,
+                TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+                WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP,
+                WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
             },
         },
     },
     core::{PCWSTR, w},
 };
 
-use crate::{WorkerEvent, config::PrivacySettings};
+use crate::{WorkerEvent, config::PrivacySettings, hud_pet};
 
 const TRAY_WINDOW_CLASS: PCWSTR = w!("DiscodexTrayWindow");
 const TRAY_WINDOW_TITLE: PCWSTR = w!("Discodex");
@@ -71,6 +71,8 @@ const ID_DUAL_PRESENCE: usize = 1014;
 const ID_PRESENCE_PRIORITY: usize = 1015;
 const ID_WORKBENCH: usize = 1016;
 const ID_TOP_HUD: usize = 1017;
+const ID_PET_FIRST: usize = 1100;
+const ID_PET_LAST: usize = ID_PET_FIRST + hud_pet::PETS.len() - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayExitAction {
@@ -84,6 +86,7 @@ pub struct TrayStatus {
     pub foreground_detection: bool,
     pub dual_presence: bool,
     pub hud_enabled: bool,
+    pub hud_pet: &'static str,
     pub start_with_windows: bool,
     pub text: String,
     pub privacy: PrivacySettings,
@@ -550,6 +553,10 @@ unsafe extern "system" fn window_proc(
                     ID_TOP_HUD => {
                         let _ = globals.tx.send(WorkerEvent::ToggleTopHud);
                     }
+                    ID_PET_FIRST..=ID_PET_LAST => {
+                        let pet = &hud_pet::PETS[id - ID_PET_FIRST];
+                        let _ = globals.tx.send(WorkerEvent::SetHudPet(pet.id));
+                    }
                     ID_TOGGLE_ENABLED => {
                         let _ = globals.tx.send(WorkerEvent::ToggleEnabled);
                     }
@@ -646,6 +653,7 @@ unsafe fn show_menu(hwnd: HWND) {
             foreground_detection: false,
             dual_presence: false,
             hud_enabled: false,
+            hud_pet: hud_pet::DEFAULT,
             start_with_windows: false,
             text: "Unavailable".to_string(),
             privacy: PrivacySettings::default(),
@@ -684,6 +692,23 @@ unsafe fn show_menu(hwnd: HWND) {
         );
         append_item(menu, ID_TEST, "Test Presence", false, false);
         append_item(menu, ID_TOP_HUD, "Top-Edge HUD", status.hud_enabled, false);
+        if let Ok(pets) = CreatePopupMenu() {
+            for (index, pet) in hud_pet::PETS.iter().enumerate() {
+                if pet.id == "off" {
+                    let _ = AppendMenuW(pets, MF_SEPARATOR, 0, PCWSTR::null());
+                }
+                append_item(
+                    pets,
+                    ID_PET_FIRST + index,
+                    pet.label,
+                    status.hud_pet == pet.id,
+                    false,
+                );
+            }
+            if AppendMenuW(menu, MF_POPUP, pets.0 as usize, w!("HUD pet")).is_err() {
+                let _ = DestroyMenu(pets);
+            }
+        }
         append_item(
             menu,
             ID_DUAL_PRESENCE,

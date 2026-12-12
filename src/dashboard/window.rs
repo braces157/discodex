@@ -307,13 +307,12 @@ pub fn is_hud_suppressed() -> bool {
     false
 }
 
-/// Returns the monitor under the cursor and whether the cursor currently rests inside that
-/// monitor's top-center bezel hot-zone (`center ± 140px`, `y <= top + 6px`).
-pub fn cursor_bezel_state() -> (HudMonitor, bool) {
+/// Screen coordinates and scaling must come from the same cursor sample.
+pub fn cursor_bezel_state() -> Option<(HudMonitor, i32, i32)> {
     unsafe {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_err() {
-            return (HudMonitor::for_cursor(), false);
+            return None;
         }
         let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
@@ -321,7 +320,7 @@ pub fn cursor_bezel_state() -> (HudMonitor, bool) {
             ..Default::default()
         };
         if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return (HudMonitor::for_cursor(), false);
+            return None;
         }
         let (mut dx, mut dy) = (96, 96);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
@@ -333,8 +332,7 @@ pub fn cursor_bezel_state() -> (HudMonitor, bool) {
             right: rc.right,
             scale,
         };
-        let in_zone = crate::hud_sensor::is_in_hot_zone(pt.x, pt.y, rc.left, rc.top, rc.right);
-        (hm, in_zone)
+        Some((hm, pt.x, pt.y))
     }
 }
 

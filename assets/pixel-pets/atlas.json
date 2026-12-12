@@ -1,0 +1,116 @@
+{
+  "width": 60,
+  "height": 68,
+  "columns": 5,
+  "rows": 3,
+  "states": [
+    "idle",
+    "thinking",
+    "running",
+    "waiting",
+    "needs-input",
+    "done"
+  ],
+  "labels": {
+    "idle": "Idle",
+    "thinking": "Thinking",
+    "running": "Running tools",
+    "waiting": "Waiting",
+    "needs-input": "Needs input",
+    "done": "Done"
+  },
+  "fps": 8,
+  "framesPerState": 16,
+  "pets": [
+    {
+      "id": "sunny",
+      "name": "Sprout tabby",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "mochi",
+      "name": "Strawberry bunny",
+      "x": 60,
+      "y": 0
+    },
+    {
+      "id": "basil",
+      "name": "Pocket dragon",
+      "x": 120,
+      "y": 0
+    },
+    {
+      "id": "maple",
+      "name": "Red panda",
+      "x": 180,
+      "y": 0
+    },
+    {
+      "id": "beat",
+      "name": "DJ penguin",
+      "x": 240,
+      "y": 0
+    },
+    {
+      "id": "luna",
+      "name": "Midnight tuxedo",
+      "x": 0,
+      "y": 68
+    },
+    {
+      "id": "pip",
+      "name": "Daisy frog",
+      "x": 60,
+      "y": 68
+    },
+    {
+      "id": "toast",
+      "name": "Corgi",
+      "x": 120,
+      "y": 68
+    },
+    {
+      "id": "nori",
+      "name": "Axolotl",
+      "x": 180,
+      "y": 68
+    },
+    {
+      "id": "boo",
+      "name": "Little ghost",
+      "x": 240,
+      "y": 68
+    },
+    {
+      "id": "yuki",
+      "name": "Arctic fox",
+      "x": 0,
+      "y": 136
+    },
+    {
+      "id": "button",
+      "name": "Mushroom bear",
+      "x": 60,
+      "y": 136
+    },
+    {
+      "id": "echo",
+      "name": "Fruit bat",
+      "x": 120,
+      "y": 136
+    },
+    {
+      "id": "pico",
+      "name": "Hatchling",
+      "x": 180,
+      "y": 136
+    },
+    {
+      "id": "bandit",
+      "name": "Raccoon",
+      "x": 240,
+      "y": 136
+    }
+  ]
+}

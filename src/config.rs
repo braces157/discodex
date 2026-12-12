@@ -40,6 +40,7 @@ pub struct AppConfig {
 #[serde(default)]
 pub struct HudSettings {
     pub enabled: bool,
+    pub pet: String,
     pub hover_delay_ms: u64,
     pub auto_peek: bool,
     pub sound: bool,
@@ -49,6 +50,7 @@ impl Default for HudSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            pet: crate::hud_pet::DEFAULT.into(),
             hover_delay_ms: 240,
             auto_peek: true,
             sound: true,
@@ -285,17 +287,24 @@ impl AppConfig {
     /// Toggles `hud.enabled` against the current on-disk `config.toml` while
     /// preserving external edits, omitted `[privacy]` keys, and retained opt-outs.
     pub fn toggle_hud_enabled_file(&self, path: &Path) -> Result<Self, String> {
+        self.patch_hud(path, "enabled", |hud| toml::Value::Boolean(!hud.enabled))
+    }
+
+    pub fn set_hud_pet_file(&self, path: &Path, pet: &str) -> Result<Self, String> {
+        self.patch_hud(path, "pet", |_| toml::Value::String(pet.to_owned()))
+    }
+
+    fn patch_hud(
+        &self,
+        path: &Path,
+        key: &str,
+        value: impl Fn(&HudSettings) -> toml::Value,
+    ) -> Result<Self, String> {
         match Self::patch_file(path, self, |table, current| {
-            let next = !current.hud.enabled;
-            let hud_entry = table
+            let hud = table
                 .entry("hud")
                 .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-            if !hud_entry.is_table() {
-                *hud_entry = toml::Value::Table(toml::Table::new());
-            }
-            if let Some(hud_table) = hud_entry.as_table_mut() {
-                hud_table.insert("enabled".into(), toml::Value::Boolean(next));
-            }
+            hud.as_table_mut()?.insert(key.into(), value(&current.hud));
             Some(())
         })? {
             PatchOutcome::Updated { config, .. } | PatchOutcome::Unchanged(config) => Ok(config),
@@ -442,6 +451,7 @@ mod tests {
         assert!(config.privacy.show_project_names);
         assert!(config.privacy.show_file_names);
         assert!(config.hud.enabled);
+        assert_eq!(config.hud.pet, "sunny");
         assert_eq!(config.hud.hover_delay_ms, 240);
         assert!(config.hud.auto_peek);
         assert!(config.hud.sound);
@@ -481,6 +491,11 @@ mod tests {
         assert!(!toggled.hud.enabled);
         assert_eq!(toggled.hud.hover_delay_ms, 500);
         assert!(!toggled.privacy.show_project_names);
+
+        let selected = fallback.set_hud_pet_file(&path, "mochi").unwrap();
+        assert_eq!(selected.hud.pet, "mochi");
+        assert!(!selected.hud.enabled);
+        assert_eq!(AppConfig::load(&path).unwrap().hud.pet, "mochi");
 
         let disk = fs::read_to_string(&path).unwrap();
         assert!(disk.contains("show_project_names = false"));
