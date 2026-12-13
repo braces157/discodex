@@ -100,6 +100,7 @@ struct Record {
 struct SessionInfo {
     directory: Option<String>,
     model: Option<String>,
+    is_subagent: bool,
 }
 
 enum EventKind {
@@ -223,6 +224,15 @@ pub(crate) fn poll_connection(
 
     let mut events = Vec::new();
     for (session_id, mut rows) in grouped {
+        if sessions
+            .get(&session_id)
+            .is_some_and(|info| info.is_subagent)
+        {
+            for row in &rows {
+                seen.insert(row.key.clone());
+            }
+            continue;
+        }
         rows.sort_by_key(|row| row.seq);
 
         // The facts of the conversation come first, so the presence knows the
@@ -306,7 +316,17 @@ fn read_sessions(connection: &Connection) -> HashMap<String, SessionInfo> {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         let model = session_model(row);
-        sessions.insert(id, SessionInfo { directory, model });
+        let is_subagent = column_text_opt(row, "parent_id")
+            .or_else(|| column_text_opt(row, "parent_session_id"))
+            .is_some_and(|parent| !parent.trim().is_empty());
+        sessions.insert(
+            id,
+            SessionInfo {
+                directory,
+                model,
+                is_subagent,
+            },
+        );
     }
     sessions
 }

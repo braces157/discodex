@@ -76,6 +76,85 @@ fn is_t3_code_originator(originator: &str) -> bool {
         || normalized.starts_with("t3 code(")
 }
 
+fn is_codex_subagent_session_meta(line: &str) -> bool {
+    if !line.contains("\"session_meta\"") || !line.contains("\"subagent\"") {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("session_meta") {
+        return false;
+    }
+    match value.pointer("/payload/source") {
+        Some(serde_json::Value::String(s)) => s.trim().eq_ignore_ascii_case("subagent"),
+        Some(serde_json::Value::Object(map)) => map.contains_key("subagent"),
+        _ => false,
+    }
+}
+
+fn is_subagent_log_line(provider: Provider, path: &Path, line: &str) -> bool {
+    match provider {
+        Provider::Codex => is_codex_subagent_session_meta(line),
+        Provider::ClaudeCode => {
+            let is_agent_file = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.to_ascii_lowercase().starts_with("agent-"));
+            if !is_agent_file || !line.contains("\"isSidechain\"") {
+                return false;
+            }
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|v| v.get("isSidechain").and_then(serde_json::Value::as_bool))
+                .unwrap_or(false)
+        }
+        Provider::DeepSeekHarness => {
+            if !line.contains("subagent/descriptor") {
+                return false;
+            }
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|v| {
+                    v.get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .is_some_and(|t| t == "subagent/descriptor")
+        }
+        Provider::FactoryDroid => {
+            if !line.contains("\"session_start\"")
+                || (!line.contains("\"parent\"") && !line.contains("\"callingSessionId\""))
+            {
+                return false;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                return false;
+            };
+            if v.get("type").and_then(serde_json::Value::as_str) != Some("session_start") {
+                return false;
+            }
+            v.get("callingSessionId")
+                .or_else(|| v.get("parent"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        }
+        Provider::Cursor => {
+            if !line.contains("parentConversationId") && !line.contains("parent_conversation_id") {
+                return false;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                return false;
+            };
+            v.get("parentConversationId")
+                .or_else(|| v.get("parent_conversation_id"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        }
+        _ => false,
+    }
+}
+
 fn is_t3_code_codex_session_meta(line: &str) -> bool {
     if !line.contains("\"session_meta\"") || !line.contains("\"originator\"") {
         return false;
@@ -111,6 +190,7 @@ pub struct Ingestion {
     aider_found_any: bool,
     last_aider_scan_ms: i64,
     antigravity_workspace_checked: HashSet<PathBuf>,
+    antigravity_main_sessions: HashSet<PathBuf>,
     suppressed_logs: HashSet<PathBuf>,
     pub observations: HashMap<(PathBuf, PathBuf), ReadObservation>,
 }
@@ -128,6 +208,7 @@ impl Ingestion {
             aider_found_any: false,
             last_aider_scan_ms: 0,
             antigravity_workspace_checked: HashSet::new(),
+            antigravity_main_sessions: HashSet::new(),
             suppressed_logs: HashSet::new(),
             observations: HashMap::new(),
         }
@@ -308,10 +389,24 @@ impl Ingestion {
         }
         let result = match result {
             Ok(lines) => {
-                if source.provider == Provider::Codex
+                let suppress_t3_child = source.provider == Provider::Codex
                     && lines.iter().any(|line| is_t3_code_codex_session_meta(line))
-                    && self.has_t3_code_database()
-                {
+                    && self.has_t3_code_database();
+                let suppress_subagent_line = lines
+                    .iter()
+                    .any(|line| is_subagent_log_line(source.provider, path, line));
+                let suppress_antigravity_subagent = source.provider == Provider::Antigravity
+                    && !lines.is_empty()
+                    && !self.antigravity_main_sessions.contains(path)
+                    && match lookup_antigravity_subagent(path) {
+                        AntigravitySubagentLookup::Subagent => true,
+                        AntigravitySubagentLookup::Main => {
+                            self.antigravity_main_sessions.insert(path.to_path_buf());
+                            false
+                        }
+                        AntigravitySubagentLookup::Unknown => false,
+                    };
+                if suppress_t3_child || suppress_subagent_line || suppress_antigravity_subagent {
                     self.tailer.remove(path);
                     self.suppressed_logs.insert(path.to_path_buf());
                     activity.remove_session(path);
@@ -582,6 +677,47 @@ fn extract_antigravity_db_and_id(path: &Path) -> Option<(PathBuf, String)> {
         return Some((db_path, id.to_string()));
     }
     None
+}
+
+enum AntigravitySubagentLookup {
+    Subagent,
+    Main,
+    Unknown,
+}
+
+fn lookup_antigravity_subagent(path: &Path) -> AntigravitySubagentLookup {
+    let Some((db_path, conversation_id)) = extract_antigravity_db_and_id(path) else {
+        return AntigravitySubagentLookup::Unknown;
+    };
+    if !db_path.is_file() {
+        return AntigravitySubagentLookup::Unknown;
+    }
+    let Ok(connection) = sources::open_database(&db_path) else {
+        return AntigravitySubagentLookup::Unknown;
+    };
+    if connection
+        .query_row(
+            "SELECT 1 FROM conversation_parents WHERE conversation_id = ?1 LIMIT 1",
+            [conversation_id.as_str()],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    {
+        return AntigravitySubagentLookup::Subagent;
+    }
+    match connection.query_row(
+        "SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+        [conversation_id.as_str()],
+        |row| {
+            let parent = sources::column_text(row, 0).unwrap_or_default();
+            let depth = row.get::<_, i64>(1).unwrap_or(0);
+            Ok(!parent.trim().is_empty() || depth > 0)
+        },
+    ) {
+        Ok(true) => AntigravitySubagentLookup::Subagent,
+        Ok(false) => AntigravitySubagentLookup::Main,
+        Err(_) => AntigravitySubagentLookup::Unknown,
+    }
 }
 
 fn lookup_antigravity_workspace(path: &Path) -> AntigravityWorkspaceLookup {
@@ -1296,6 +1432,151 @@ mod tests {
             .map(|entry| entry.provider_slug)
             .collect();
         assert_eq!(fallback_slugs, vec!["codex"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn suppresses_codex_claude_deepseek_and_antigravity_subagent_logs() {
+        let root = std::env::temp_dir().join(format!(
+            "discodex-subagent-ingestion-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 1. Standalone Codex subagent (payload.source = {"subagent": {"thread_spawn": ...}})
+        let codex_root = root.join("codex");
+        std::fs::create_dir_all(&codex_root).unwrap();
+        let codex_sub = codex_root.join("rollout-2026-12-13T10-00-00-sub.jsonl");
+        std::fs::write(
+            &codex_sub,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"sub-1","originator":"codex_cli_rs","source":{"subagent":{"thread_spawn":{"parent_thread_id":"p-1"}}},"cwd":"C:\\work\\app"}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"task_started"}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        // 2. Claude Code subagent under subagents/ AND root agent-*.jsonl with isSidechain
+        let claude_root = root.join("claude");
+        let claude_nested = claude_root.join("proj").join("sess").join("subagents");
+        std::fs::create_dir_all(&claude_nested).unwrap();
+        let claude_nested_log = claude_nested.join("agent-123.jsonl");
+        std::fs::write(
+            &claude_nested_log,
+            r#"{"type":"user","cwd":"C:\\work\\app","message":{"role":"user","content":"sub"}}"#,
+        )
+        .unwrap();
+        let claude_root_agent = claude_root.join("proj").join("agent-456.jsonl");
+        std::fs::write(
+            &claude_root_agent,
+            concat!(
+                r#"{"type":"user","isSidechain":true,"cwd":"C:\\work\\app","message":{"role":"user","content":"sub"}}"#,
+                "\n",
+                r#"{"type":"result","isSidechain":true}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        // 3. DeepSeek Harness subagent with subagent/descriptor
+        let dsh_root = root.join("dsh");
+        let dsh_sub_dir = dsh_root.join("child-abc");
+        std::fs::create_dir_all(&dsh_sub_dir).unwrap();
+        let dsh_sub = dsh_sub_dir.join("session.v4.jsonl");
+        std::fs::write(
+            &dsh_sub,
+            concat!(
+                r#"{"type":"session","version":4,"cwd":"C:\\work\\app"}"#,
+                "\n",
+                r#"{"type":"subagent/descriptor","data":{"agentModel":"deepseek-v4-pro"}}"#,
+                "\n",
+                r#"{"type":"turn/start","time":1797171000000}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        // 4. Antigravity subagent recorded in conversation_summaries.db
+        let ag_root = root.join("antigravity");
+        let ag_brain = ag_root.join("brain");
+        let ag_sub_dir = ag_brain
+            .join("sub-conv-789")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&ag_sub_dir).unwrap();
+        let ag_db = ag_root.join("conversation_summaries.db");
+        {
+            let conn = rusqlite::Connection::open(&ag_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    workspace_uris TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    nesting_depth INTEGER NOT NULL DEFAULT 0
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries (conversation_id, workspace_uris, parent_conversation_id, nesting_depth) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params!["sub-conv-789", r#"["file:///c%3A/work/app"]"#, "parent-conv-1", 1],
+            )
+            .unwrap();
+        }
+        let ag_sub = ag_sub_dir.join("transcript.jsonl");
+        std::fs::write(
+            &ag_sub,
+            r#"{"step_index":1,"type":"USER_INPUT","created_at":"2026-12-13T10:00:00Z","content":"run"}"#,
+        )
+        .unwrap();
+
+        let mut ingestion = Ingestion::new(vec![
+            SessionSource {
+                provider: Provider::Codex,
+                root: codex_root,
+                store: SessionStore::LogFiles,
+            },
+            SessionSource {
+                provider: Provider::ClaudeCode,
+                root: claude_root,
+                store: SessionStore::LogFiles,
+            },
+            SessionSource {
+                provider: Provider::DeepSeekHarness,
+                root: dsh_root,
+                store: SessionStore::LogFiles,
+            },
+            SessionSource {
+                provider: Provider::Antigravity,
+                root: ag_brain,
+                store: SessionStore::LogFiles,
+            },
+        ]);
+        let mut activity = ActivityState::default();
+
+        for path in [
+            &codex_sub,
+            &claude_nested_log,
+            &claude_root_agent,
+            &dsh_sub,
+            &ag_sub,
+        ] {
+            ingestion.handle_path(&mut activity, path);
+        }
+
+        assert!(
+            activity.all_active_live_agents().is_empty(),
+            "subagent logs must not create active sessions: {:?}",
+            activity.all_active_live_agents()
+        );
+        assert!(
+            activity.take_completed_live_agents().is_empty(),
+            "subagent logs must not emit completions"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

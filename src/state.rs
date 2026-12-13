@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -196,17 +196,10 @@ impl SessionState {
     }
 }
 
-#[derive(Debug, Clone)]
-struct SubagentMeta {
-    agent: Option<String>,
-    project: Option<String>,
-    project_stack: Option<String>,
-}
-
 #[derive(Debug, Default)]
 pub struct ActivityState {
     sessions: HashMap<PathBuf, SessionState>,
-    subagents: HashMap<String, SubagentMeta>,
+    suppressed_subagents: HashSet<(Provider, String)>,
     completed_runs: Vec<crate::live_agents::CompletedAgentEntry>,
 }
 
@@ -215,6 +208,11 @@ fn is_default_project(project: &str, provider: Provider) -> bool {
 }
 
 impl ActivityState {
+    fn is_suppressed_subagent(&self, provider: Provider, path_lower: &str) -> bool {
+        self.suppressed_subagents
+            .iter()
+            .any(|(sub_provider, id)| *sub_provider == provider && path_lower.contains(id.as_str()))
+    }
     pub fn has_direct_project(&self, path: &Path) -> bool {
         self.sessions.get(path).is_some_and(|session| {
             !is_default_project(&session.project, session.provider) && !session.project_inherited
@@ -230,80 +228,37 @@ impl ActivityState {
     }
 
     pub fn apply(&mut self, path: &Path, provider: Provider, event: ParsedEvent, now_ms: i64) {
+        let path_lower = path.to_string_lossy().to_ascii_lowercase();
+        if self.is_suppressed_subagent(provider, &path_lower) {
+            self.sessions.remove(path);
+            return;
+        }
+
         let session = self.sessions.entry(path.to_path_buf()).or_default();
         session.provider = provider;
-
-        let path_lower = path.to_string_lossy().to_ascii_lowercase();
-        for (id, meta) in &self.subagents {
-            if path_lower.contains(id) {
-                if session.agent.is_none()
-                    && let Some(agent) = &meta.agent
-                {
-                    session.agent = Some(agent.clone());
-                }
-                if is_default_project(&session.project, session.provider)
-                    && let Some(proj) = &meta.project
-                {
-                    session.project = proj.clone();
-                    session.project_inherited = true;
-                    session.project_stack = meta.project_stack.clone();
-                }
-                break;
-            }
-        }
 
         match event {
             ParsedEvent::AgentDetected { agent } => {
                 session.agent = Some(agent);
             }
             ParsedEvent::SubagentSpawned {
-                conversation_id,
-                agent,
+                conversation_id, ..
             } => {
                 if session.active {
                     session.last_activity_ms = now_ms;
                 }
-                let resolved_agent = if !agent.is_empty() {
-                    Some(agent)
-                } else if let Some(a) = &session.agent {
-                    Some(a.clone())
-                } else if provider == Provider::Antigravity {
-                    Some("DeepCoder".to_string())
-                } else {
-                    None
-                };
-                let resolved_project = if !is_default_project(&session.project, session.provider) {
-                    Some(session.project.clone())
-                } else {
-                    None
-                };
-                let resolved_stack = session.project_stack.clone();
-
-                let meta = SubagentMeta {
-                    agent: resolved_agent,
-                    project: resolved_project,
-                    project_stack: resolved_stack,
-                };
-
-                let id_lower = conversation_id.to_ascii_lowercase();
-                self.subagents.insert(id_lower.clone(), meta.clone());
-                for (sess_path, sess) in &mut self.sessions {
-                    if sess_path
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(&id_lower)
-                    {
-                        if let Some(agent) = &meta.agent {
-                            sess.agent = Some(agent.clone());
-                        }
-                        if is_default_project(&sess.project, sess.provider)
-                            && let Some(proj) = &meta.project
-                        {
-                            sess.project = proj.clone();
-                            sess.project_inherited = true;
-                            sess.project_stack = meta.project_stack.clone();
-                        }
-                    }
+                let id_lower = conversation_id.trim().to_ascii_lowercase();
+                if !id_lower.is_empty() && !path_lower.contains(&id_lower) {
+                    self.suppressed_subagents
+                        .insert((provider, id_lower.clone()));
+                    self.sessions.retain(|sess_path, sess| {
+                        sess_path == path
+                            || sess.provider != provider
+                            || !sess_path
+                                .to_string_lossy()
+                                .to_ascii_lowercase()
+                                .contains(&id_lower)
+                    });
                 }
             }
             ParsedEvent::SessionMetadata { project, cwd } => {
@@ -312,12 +267,6 @@ impl ActivityState {
                 session.project_inherited = false;
                 session.project_stack = stack.clone();
 
-                for meta in self.subagents.values_mut() {
-                    if meta.project.is_none() {
-                        meta.project = Some(project.clone());
-                        meta.project_stack = stack.clone();
-                    }
-                }
                 for sess in self.sessions.values_mut() {
                     if sess.provider == provider && is_default_project(&sess.project, sess.provider)
                     {
@@ -1165,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn subagent_session_inherits_agent_from_spawn_event() {
+    fn spawned_subagent_session_is_suppressed_from_presence_live_and_completions() {
         let mut state = ActivityState::default();
         let parent_path = Path::new(
             r"C:\Users\PC\.gemini\antigravity\brain\parent-uuid\.system_generated\logs\transcript.jsonl",
@@ -1217,18 +1166,6 @@ mod tests {
             },
             1_500,
         );
-
-        let worker_initial = state.selected_presence().unwrap();
-        assert_eq!(worker_initial.provider, Provider::Antigravity);
-        assert_eq!(worker_initial.agent.as_deref(), Some("DeepCoder"));
-        assert_eq!(worker_initial.project, "Discodex");
-        assert_eq!(worker_initial.project_stack.as_deref(), Some("Rust"));
-        assert_eq!(worker_initial.phase, Phase::Thinking);
-        assert_eq!(
-            worker_initial.reasoning.as_deref(),
-            Some("Validating requirements")
-        );
-
         state.apply(
             worker_path,
             Provider::Antigravity,
@@ -1241,15 +1178,24 @@ mod tests {
             },
             2_000,
         );
+        state.apply(
+            worker_path,
+            Provider::Antigravity,
+            ParsedEvent::Completed,
+            3_000,
+        );
+
+        // Only the parent session should be active, and the subagent completion must not alert.
+        let live = state.all_active_live_agents();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].project, "Discodex");
+        assert!(state.take_completed_live_agents().is_empty());
 
         let presence = state.selected_presence().unwrap();
         assert_eq!(presence.provider, Provider::Antigravity);
-        assert_eq!(presence.agent.as_deref(), Some("DeepCoder"));
         assert_eq!(presence.project, "Discodex");
-        assert_eq!(presence.project_stack.as_deref(), Some("Rust"));
-        assert_eq!(presence.phase, Phase::RunningTools);
-        assert_eq!(presence.activity, "Editing files");
-        assert_eq!(presence.current_file.as_deref(), Some("main.rs"));
+        assert_eq!(presence.phase, Phase::Thinking);
+        assert!(presence.current_file.is_none());
     }
 
     #[test]
@@ -2136,10 +2082,21 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_subagent_inherits_project_without_antigravity_agent_fallback() {
+    fn deepseek_subagent_is_suppressed_even_if_child_started_before_spawn_event() {
         let mut state = ActivityState::default();
         let parent = Path::new("dsh/session-parent/session.v4.jsonl.zstd");
         let child = Path::new("dsh/01b77326-0c11-464e-852a-d3125168702e/session.v4.jsonl.zstd");
+        // Child emits an event before the parent's SubagentSpawned arrives.
+        state.apply(
+            child,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 1_000,
+            },
+            1_000,
+        );
+        assert_eq!(state.all_active_live_agents().len(), 1);
+
         state.apply(
             parent,
             Provider::DeepSeekHarness,
@@ -2147,7 +2104,7 @@ mod tests {
                 project: "Discodex".to_string(),
                 cwd: env!("CARGO_MANIFEST_DIR").to_string(),
             },
-            1_000,
+            1_200,
         );
         state.apply(
             parent,
@@ -2158,17 +2115,18 @@ mod tests {
             },
             1_500,
         );
+        // Existing child session is pruned without recording a completion, and future events are ignored.
+        assert!(state.selected_presence().is_none());
+        assert!(state.take_completed_live_agents().is_empty());
+
         state.apply(
             child,
             Provider::DeepSeekHarness,
-            ParsedEvent::TaskStarted {
-                started_at_ms: 2_000,
-            },
+            ParsedEvent::Completed,
             2_000,
         );
-        let snap = state.selected_presence().unwrap();
-        assert_eq!(snap.project, "Discodex");
-        assert!(snap.agent.is_none());
+        assert!(state.selected_presence().is_none());
+        assert!(state.take_completed_live_agents().is_empty());
     }
 
     #[test]

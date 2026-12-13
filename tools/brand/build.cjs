@@ -31,78 +31,98 @@ function ico(frames) {
   return Buffer.concat([header, ...frames.map(frame => frame.data)]);
 }
 
-function artwork(svg) {
-  return svg.replace(/<\/?svg[^>]*>/g, '').replace(/<title>.*?<\/title>/s, '');
-}
+const ink = '#1B1C19';
+const paper = '#FAF9F2';
+const orange = '#FC4B15';
+const svg = (w, h, content) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" role="img">
+  <title>Discodex — Beacon</title>
+  ${content}
+</svg>\n`;
 
-function preview(svg) {
-  const icon = artwork(svg);
-  const use = (x, y, size) => `<g transform="translate(${x} ${y}) scale(${size / 512})">${icon}</g>`;
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="960" viewBox="0 0 1440 960">
-  <rect width="1440" height="960" fill="#F4F3E9"/>
-  <g font-family="Segoe UI, Arial, sans-serif" fill="#20291F">
-    <text x="80" y="70" font-size="14" letter-spacing="3">DISCODEX / BRAND IDENTITY</text>
-    <text x="1360" y="70" font-size="14" text-anchor="end">01 / PRESENCE</text>
-    ${use(92, 157, 308)}
-    <text x="452" y="329" font-size="110" font-weight="600" letter-spacing="-5">discodex<tspan fill="#7B963C">.</tspan></text>
-    <text x="458" y="382" font-size="23" fill="#646C5C">Your activity, in good company.</text>
-    <path d="M80 535H1360" stroke="#CFD4C5"/>
-    <text x="80" y="587" font-size="13" letter-spacing="2">BUILT TO BE RECOGNIZED</text>
-    <rect x="80" y="620" width="610" height="222" rx="18" fill="#E6E9DC"/>
-    <rect x="718" y="620" width="642" height="222" rx="18" fill="#20291F"/>
-    ${[96, 64, 48, 32, 24, 16].map((size, i) => use([112, 240, 340, 430, 510, 580][i], 676 + (96 - size) / 2, size)).join('')}
-    ${[96, 64, 48, 32, 24, 16].map((size, i) => use(754 + i * 96, 676 + (96 - size) / 2, size)).join('')}
-    <text x="112" y="816" font-size="12" fill="#646C5C">APP / TRAY / FAVICON</text>
-    <text x="754" y="816" font-size="12" fill="#A9B29F">DARK BACKGROUNDS</text>
-    <circle cx="92" cy="900" r="10" fill="#20291F"/>
-    <text x="114" y="905" font-size="13">Forest charcoal / #20291F</text>
-    <circle cx="450" cy="900" r="10" fill="#F4F3E9" stroke="#BCC4B0"/>
-    <text x="472" y="905" font-size="13">Warm ivory / #F4F3E9</text>
-    <circle cx="800" cy="900" r="10" fill="#C5F277"/>
-    <text x="822" y="905" font-size="13">Live lime / #C5F277</text>
-  </g>
-</svg>`;
-}
-
-function social(svg) {
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630">
-  <rect width="1200" height="630" fill="#F4F3E9"/>
-  <g transform="translate(72 145) scale(.59)">${artwork(svg)}</g>
-  <g font-family="Segoe UI, Arial, sans-serif" fill="#20291F">
-    <text x="425" y="286" font-size="88" font-weight="600" letter-spacing="-4">discodex<tspan fill="#7B963C">.</tspan></text>
-    <text x="430" y="344" font-size="28">Your work. In good company.</text>
-    <text x="430" y="392" font-size="20" fill="#646C5C">AI coding activity, live in Discord.</text>
-    <path d="M88 520H1112" stroke="#CFD4C5"/>
-    <text x="88" y="562" font-size="16" fill="#646C5C">WINDOWS / OPEN SOURCE / PRIVATE BY DESIGN</text>
-  </g>
-</svg>`;
+function preview(mark, word, icon) {
+  const at = (art, x, y, scale) =>
+    `<g transform="translate(${x} ${y}) scale(${scale})">${art}</g>`;
+  const row = (art, y) => [96, 64, 48, 32, 24, 16].map((s, i) =>
+    at(art, 785 + i * 96 - s / 2, y - s / 2, s / 256)).join('');
+  const clean = art => art.replace(/ id="[^"]+"/g, '');
+  const body = clean(mark);
+  const type = clean(word);
+  const reverse = body.replaceAll(ink, paper);
+  return svg(1400, 850, `<rect width="1400" height="850" fill="${paper}"/>
+  <rect y="380" width="1400" height="320" fill="${ink}"/>
+  <g font-family="Segoe UI, Arial, sans-serif">
+    <g font-size="18" letter-spacing="2" fill="${ink}">
+      <text x="75" y="72">DISCODEX / BEACON</text>
+      <text x="1325" y="72" text-anchor="end">LIVE AGENT MONITOR</text>
+    </g>
+    <path d="M75 104H1325" stroke="#CBCAC4"/>
+    ${at(body+type, 70, 171, .49)}
+    ${at(reverse+type.replaceAll(ink, paper), 70, 477, .49)}
+    ${row(clean(icon), 234)}
+    ${row(reverse, 540)}
+    <g font-size="15" text-anchor="middle">
+      ${[96,64,48,32,24,16].map((s,i) => `<text x="${785+i*96}" y="318" fill="#605F5B">${s} px</text><text x="${785+i*96}" y="624" fill="#CDCCC6">${s} px</text>`).join('')}
+    </g>
+    ${[["Signal orange",orange],["Charcoal",ink],["Ivory",paper]].map(([name,color],i) =>
+      `<g transform="translate(${80+i*440} 775)"><circle r="15" cx="15" fill="${color}" stroke="${i===2?'#BCBCB5':color}"/><text x="50" y="7" font-size="21" fill="${ink}">${name}   ${color}</text></g>`).join('')}
+  </g>`);
 }
 
 async function main() {
-  const svg = await fs.readFile(path.join(brand, 'discodex-icon.svg'), 'utf8');
-  const bare = svg.replace(/\s*<rect id="plate"[^>]*\/>/, '').replace('0 0 512 512', '96 90 304 312');
-  const mono = bare.replaceAll('#C5F277', '#F4F3E9');
-  await fs.writeFile(path.join(brand, 'discodex-mark.svg'), bare.replaceAll('#F4F3E9', '#20291F'));
-  await fs.writeFile(path.join(brand, 'discodex-mono-dark.svg'), mono.replaceAll('#F4F3E9', '#20291F'));
-  await fs.writeFile(path.join(brand, 'discodex-mono-light.svg'), mono);
-  await fs.mkdir(site, { recursive: true });
+  // The approved lockup contains the vector mark and outlined Geist lettering.
+  const master = await fs.readFile(path.join(brand, 'discodex-horizontal.svg'), 'utf8');
+  const group = id => master.match(new RegExp(`<g id="${id}"[^>]*>[^]*?</g>`))[0];
+  const mark = group('symbol');
+  const word = group('wordmark');
+  const reverse = mark.replaceAll(ink, paper);
+  // Extend the ivory backing slightly past the lower edge to keep
+  // the body visible on both dark and light taskbars and browser tabs.
+  const outline = 'M8 64H248V80A16 16 0 0 0 232 96V152A72 72 0 0 1 160 224H96A72 72 0 0 1 24 152V96A16 16 0 0 0 8 80Z';
+  const backing = `<path fill="${paper}" d="${outline}"/>`;
+  const icon = backing + '\n  ' + mark;
+  const square = art => svg(256, 256, art);
+  const stacked = svg(980, 742, `<g transform="translate(202 -48) scale(2.25)">${mark}</g>
+  <g transform="translate(-280 492)">${word}</g>`);
+  const variants = {
+    'mark': square(mark),
+    'on-dark': square(reverse),
+    'icon': square(icon),
+    'mono-dark': square(mark.replaceAll(orange, ink)),
+    'mono-light': square(mark.replaceAll(orange, paper).replaceAll(ink, paper)),
+    'horizontal-dark': master.replaceAll(ink, paper),
+    'stacked': stacked,
+    'stacked-dark': stacked.replaceAll(ink, paper),
+    'wordmark': svg(978, 208, `<g transform="translate(-280 -24)">${word}</g>`),
+  };
+  for (const [name, data] of Object.entries(variants)) {
+    await fs.writeFile(path.join(brand, `discodex-${name}.svg`), data);
+  }
+  // Align the top rail to two whole pixels in the smallest ICO frame.
+  const small = variants.icon.replaceAll('M8 40H248', 'M8 32H248');
   const images = new Map();
   for (const size of sizes) {
-    const data = await png(svg, size);
+    const data = await png(size === 16 ? small : variants.icon, size);
     images.set(size, data);
     await fs.writeFile(path.join(brand, `discodex-${size}.png`), data);
   }
-  const iconSizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
-  await fs.writeFile(path.join(root, 'assets/discodex.ico'), ico(iconSizes.map(size => ({ size, data: images.get(size) }))));
-  await fs.writeFile(path.join(site, 'favicon.ico'), ico([16, 32, 48, 64].map(size => ({ size, data: images.get(size) }))));
-  for (const size of [64, 192, 256]) {
+  await fs.writeFile(path.join(brand, 'discodex-on-dark-64.png'), await png(variants['on-dark'], 64));
+  const frames = sizes => ico(sizes.map(size => ({ size, data: images.get(size) })));
+  await fs.writeFile(path.join(root, 'assets/discodex.ico'), frames([16,20,24,32,40,48,64,128,256]));
+  await fs.writeFile(path.join(site, 'favicon.ico'), frames([16,32,48,64]));
+  for (const size of [64,192,256]) {
     await fs.writeFile(path.join(site, `discodex-${size}.png`), images.get(size));
   }
-  await fs.writeFile(path.join(site, 'discodex.svg'), svg);
-  await fs.writeFile(path.join(brand, 'preview.svg'), preview(svg));
-  await sharp(Buffer.from(preview(svg))).png().toFile(path.join(brand, 'preview.png'));
-  await sharp(Buffer.from(social(svg))).png().toFile(path.join(site, 'og-card.png'));
-  console.log(`Built ${sizes.length} PNG sizes, SVG variants, Windows ICO, favicon, preview, and social card.`);
+  await fs.writeFile(path.join(site, 'discodex.svg'), variants.mark);
+  await fs.writeFile(path.join(site, 'discodex-on-dark.svg'), variants['on-dark']);
+  await fs.writeFile(path.join(site, 'discodex-mono.svg'), variants['mono-dark']);
+  const card = svg(1200, 630, `<rect width="1200" height="630" fill="${paper}"/>
+  <g transform="translate(100 170) scale(.8)">${mark}${word}</g>
+  <text x="600" y="435" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="38" fill="${ink}">Live AI agent tracking for Windows</text>`);
+  await sharp(Buffer.from(card)).png().toFile(path.join(site, 'og-card.png'));
+  const sheet = preview(mark, word, icon);
+  await fs.writeFile(path.join(brand, 'preview.svg'), sheet);
+  await sharp(Buffer.from(sheet)).png().toFile(path.join(brand, 'preview.png'));
+  console.log('Built Beacon artwork, preview, PNG sizes, Windows icon and site icons.');
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

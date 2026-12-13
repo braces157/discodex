@@ -3,7 +3,7 @@
   --paper:#eeede7;--print:#1b1c19;--accent:#ff6032;--lilac:#ff906c;--pink:#ff906c;
   --night:#191a18;--line:#393936;--panel:#242522;
 }
-.classic-only,.cat,.room,.brand img {display:none}
+.classic-only,.cat,.room {display:none}
 .hero {
   color-scheme:light;color:var(--print);overflow:clip;
   background:radial-gradient(ellipse at 34% 17%,#fbfaf5 0%,transparent 70%),var(--paper);
@@ -17,7 +17,7 @@
 .wrap {width:min(88%,1350px)}
 .hero nav {height:94px;border-bottom:1px solid #191b1b33}
 nav .brand {font-size:25px;font-weight:730;letter-spacing:-.05em}
-.brand .dx {display:block;width:39px;height:29px;color:#fc4b15}
+.brand svg {width:35px}
 .links a,.github {font:540 14px Geist,Arial,sans-serif;color:inherit;letter-spacing:-.02em}
 .links a .icon,.github .icon:last-child {color:inherit}
 .github {border-color:#1a1a194a;border-radius:100px;padding:10px 16px}
@@ -254,7 +254,7 @@ nav .brand {font-size:25px;font-weight:730;letter-spacing:-.05em}
   .wrap {width:90%}
   .hero nav {height:65px;gap:9px}
   nav .brand {font-size:20px;gap:5px}
-  .brand .dx {width:32px}
+  .brand svg {width:29px}
   .github {padding:7px 10px;font-size:13px;gap:6px}
   .lead-layout {padding-top:33px;gap:calc(16vw + 15px)}
   .hero h1 {font-size:15.5vw}

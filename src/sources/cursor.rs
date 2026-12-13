@@ -84,6 +84,9 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
     if !value.is_object() {
         return Vec::new();
     }
+    if parent_conversation_id(&value).is_some() {
+        return Vec::new();
+    }
 
     match value.get("type").and_then(Value::as_str) {
         Some("turn_ended") => {
@@ -155,12 +158,6 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
     }
     if let Some(metadata) = metadata {
         events.insert(0, metadata);
-    }
-    if let Some(conversation_id) = parent_conversation_id(&value) {
-        events.push(ParsedEvent::SubagentSpawned {
-            conversation_id,
-            agent: String::new(),
-        });
     }
 
     events

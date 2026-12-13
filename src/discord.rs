@@ -3,7 +3,7 @@ use discord_rich_presence::{DiscordIpc, DiscordIpcClient, activity};
 use crate::{config::PrivacySettings, events::StepSummary, provider::Provider, state::Phase};
 
 const DISCODEX_LOGO_URL: &str =
-    "https://raw.githubusercontent.com/braces157/discodex/main/assets/brand/discodex-512.png";
+    "https://raw.githubusercontent.com/braces157/discodex/main/assets/brand/discodex-512.png?v=2";
 const MIN_ACTIVITY_UPDATE_MS: i64 = 5_000;
 const HEALTHCHECK_MIN_AGE_MS: i64 = 15_000;
 
@@ -640,7 +640,7 @@ mod tests {
             );
             assert_eq!(
                 assets["small_image"],
-                "https://raw.githubusercontent.com/braces157/discodex/main/assets/brand/discodex-512.png",
+                "https://raw.githubusercontent.com/braces157/discodex/main/assets/brand/discodex-512.png?v=2",
                 "Provider {provider:?} missing the Discodex badge"
             );
             assert_eq!(assets["small_text"], "Discodex");

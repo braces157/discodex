@@ -55,6 +55,15 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
 /// read. Only the workspace path, the model id and the parent session of a
 /// sub-agent are used.
 fn parse_session_start(record: &Value) -> Vec<ParsedEvent> {
+    let parent = record
+        .get("callingSessionId")
+        .or_else(|| record.get("parent"))
+        .and_then(Value::as_str)
+        .and_then(sanitize_token);
+    if parent.is_some() {
+        return Vec::new();
+    }
+
     let mut events = Vec::new();
 
     if let Some(cwd) = record.get("cwd").and_then(Value::as_str)
@@ -72,18 +81,6 @@ fn parse_session_start(record: &Value) -> Vec<ParsedEvent> {
         .and_then(sanitize_token)
     {
         events.push(ParsedEvent::AgentDetected { agent });
-    }
-
-    let parent = record
-        .get("callingSessionId")
-        .or_else(|| record.get("parent"))
-        .and_then(Value::as_str)
-        .and_then(sanitize_token);
-    if let Some(conversation_id) = parent {
-        events.push(ParsedEvent::SubagentSpawned {
-            conversation_id,
-            agent: "Factory subagent".to_string(),
-        });
     }
 
     if let Some(started_at_ms) = record.get("timestamp").and_then(timestamp_ms) {
@@ -526,16 +523,9 @@ mod tests {
     }
 
     #[test]
-    fn reports_subagent_sessions_and_tool_blocks_in_own_records() {
+    fn suppresses_subagent_session_start_and_parses_tool_blocks_in_own_records() {
         let header = r#"{"type":"session_start","id":"s2","parent":"0f7d6c2a-9a1b-4d3e-8c55-2f1c9a7b4e10","cwd":"C:\\Users\\me\\Documents\\Workspace"}"#;
-        let events = parse_line(header);
-        assert!(
-            events.contains(&ParsedEvent::SubagentSpawned {
-                conversation_id: "0f7d6c2a-9a1b-4d3e-8c55-2f1c9a7b4e10".to_string(),
-                agent: "Factory subagent".to_string(),
-            }),
-            "subagent missing: {events:?}"
-        );
+        assert!(parse_line(header).is_empty());
 
         let use_record = r#"{"type":"tool_use","id":"call_9","name":"Write","input":{"file_path":"C:\\Users\\me\\Documents\\Workspace\\src\\lib.rs"}}"#;
         assert_eq!(

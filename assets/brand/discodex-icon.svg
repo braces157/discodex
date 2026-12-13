@@ -1,6 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
-  <title>Discodex</title>
-  <rect id="plate" x="24" y="24" width="464" height="464" rx="102" fill="#20291F"/>
-  <path fill="#F4F3E9" d="M136 110H236C325 110 384 171 384 250C384 272 381 292 372 304L315 271C317 264 318 257 318 250C318 206 282 170 236 170H182V332H236C254 332 270 328 282 320L316 370C292 385 266 392 236 392H136C125 392 116 383 116 372V130C116 119 125 110 136 110Z"/>
-  <circle cx="335" cy="328" r="28.5" fill="#C5F277"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img">
+  <title>Discodex — Beacon</title>
+  <path fill="#FAF9F2" d="M8 64H248V80A16 16 0 0 0 232 96V152A72 72 0 0 1 160 224H96A72 72 0 0 1 24 152V96A16 16 0 0 0 8 80Z"/>
+  <g id="symbol">
+    <path fill="#1B1C19" fill-rule="evenodd" d="M8 40H248V72A24 24 0 0 0 224 96V152A64 64 0 0 1 160 216H96A64 64 0 0 1 32 152V96A24 24 0 0 0 8 72ZM72 80H136A48 48 0 0 1 136 176H72Z"/>
+    <path fill="#FC4B15" fill-rule="evenodd" d="M8 40H248V64H8ZM116.86 104H136A24 24 0 0 1 136 152H104Z"/>
+  </g>
 </svg>

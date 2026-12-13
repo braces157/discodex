@@ -75,7 +75,7 @@ body:not([data-design=console]) .console-only {display:none}
 nav,.brand,.links,.links a,.github,.btn,.release,.actions,.sound,.partners,.partners>* {display:flex;align-items:center}
 nav {height:clamp(85px,7.2vw,114px);position:relative;z-index:3;justify-content:space-between}
 .brand {gap:10px;font-size:27px;letter-spacing:-1.5px;font-weight:780;line-height:1}
-.brand svg {width:36px;height:36px}
+.brand svg {width:36px;height:auto;--beacon:#fc4b15}
 .links {position:absolute;left:50%;translate:-50% 0;gap:clamp(24px,2.8vw,56px)}
 .links a,.github {font-size:15px;letter-spacing:-.03em;font-weight:580;gap:5px;padding-block:10px;white-space:nowrap}
 .links a:hover,.release:hover {color:#432874}
@@ -437,7 +437,7 @@ footer small {width:100%;color:var(--muted);margin-top:18px;font-size:13px}
 
 /* The original scene is still available at ?theme=sunset. */
 .sunset .studio, .sunset .display, .sunset .ambience {display:contents}
-.sunset :is(.room,.code-backdrop,.requirements,.cat,.brand img,.metric-art) {display:none}
+.sunset :is(.room,.code-backdrop,.requirements,.cat,.metric-art) {display:none}
 .sunset .landscape {background:url(assets/signal.webp) center/100% 100% no-repeat}
 .tag .icon {fill:none;stroke:currentColor}
 #discord .tag .icon {fill:currentColor;stroke:none}

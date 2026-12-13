@@ -215,24 +215,23 @@ fn sqlite_utc_ms(text: &str) -> Option<i64> {
 
 fn row_events(row: &MessageRow, seen: &mut HashSet<String>) -> Vec<ParsedEvent> {
     let mut events = Vec::new();
+    if row
+        .session
+        .session_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("subagent"))
+    {
+        return events;
+    }
 
-    if seen.insert(format!("meta:{}", row.session_id)) {
-        if let Some(cwd) = row.session.working_dir.as_deref()
-            && let Some(project) = project_name(cwd)
-        {
-            events.push(ParsedEvent::SessionMetadata {
-                project,
-                cwd: cwd.to_string(),
-            });
-        }
-        if row.session.session_type.as_deref() == Some("subagent") {
-            // The conversation id is the session that carries the subagent, so
-            // the presence of that conversation shows the subagent.
-            events.push(ParsedEvent::SubagentSpawned {
-                conversation_id: row.session_id.clone(),
-                agent: "goose subagent".to_string(),
-            });
-        }
+    if seen.insert(format!("meta:{}", row.session_id))
+        && let Some(cwd) = row.session.working_dir.as_deref()
+        && let Some(project) = project_name(cwd)
+    {
+        events.push(ParsedEvent::SessionMetadata {
+            project,
+            cwd: cwd.to_string(),
+        });
     }
     if let Some(agent) = model_id(&row.session)
         && seen.insert(format!("model:{}:{}", row.session_id, agent))
@@ -783,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn pairs_tool_calls_and_reports_a_subagent_conversation() {
+    fn suppresses_subagent_conversations() {
         let path = temp_db("subagent");
         {
             let connection = create_db(&path);
@@ -814,30 +813,9 @@ mod tests {
 
         let mut seen = HashSet::new();
         let events = poll(&path, &mut seen);
-        let parsed: Vec<ParsedEvent> = events.iter().map(|event| event.event.clone()).collect();
-        assert_eq!(
-            parsed,
-            vec![
-                ParsedEvent::SessionMetadata {
-                    project: "goose-demo".to_string(),
-                    cwd: r"C:\workspace\goose-demo".to_string(),
-                },
-                ParsedEvent::SubagentSpawned {
-                    conversation_id: "20251021_5".to_string(),
-                    agent: "goose subagent".to_string(),
-                },
-                ParsedEvent::TrackedToolStarted {
-                    call_id: "call-1".to_string(),
-                    activity: ToolActivity {
-                        label: "Exploring project".to_string(),
-                        file: None,
-                        language: None,
-                    },
-                },
-                ParsedEvent::TrackedToolFinished {
-                    call_id: "call-1".to_string(),
-                },
-            ]
+        assert!(
+            events.is_empty(),
+            "subagent session must not emit events: {events:?}"
         );
 
         let _ = std::fs::remove_file(&path);

@@ -794,6 +794,9 @@ fn aider_roots(home: &Path) -> Vec<PathBuf> {
 }
 
 pub fn is_session_log(provider: Provider, path: &Path) -> bool {
+    if has_ancestor_dir(path, "subagents") {
+        return false;
+    }
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -846,6 +849,9 @@ pub fn is_session_log(provider: Provider, path: &Path) -> bool {
 
 /// JSON documents that are rewritten in place by the provider.
 pub fn is_session_document(provider: Provider, path: &Path) -> bool {
+    if has_ancestor_dir(path, "subagents") {
+        return false;
+    }
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())

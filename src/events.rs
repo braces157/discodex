@@ -234,6 +234,13 @@ fn parse_claude_line(line: &str) -> Vec<ParsedEvent> {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return Vec::new();
     };
+    if value
+        .get("isSidechain")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Vec::new();
+    }
     let Some(top_type) = value.get("type").and_then(Value::as_str) else {
         return Vec::new();
     };

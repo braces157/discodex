@@ -54,14 +54,13 @@
   <script>document.body.dataset.design = design</script>
   <a class="skip" href="#main">Skip to content</a>
   <svg class="library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-    <symbol id="dx" viewBox="0 0 42 30"><path fill="currentColor" d="M0 3h16l7 12-7 12H0l7-12zm20 0h8l7 12-7 12h-8l7-12zm13 0h9l-5 9-4-7zm0 24 4-9 5 9z"/></symbol>
     <symbol id="i-wave" viewBox="0 0 24 24"><path d="M2 12h4l3-9 5 18 3-9h5"/></symbol>
     <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
     <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h7m6 0h3M4 18h3m6 0h7"/><circle cx="14" cy="6" r="3"/><circle cx="10" cy="18" r="3"/></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><path d="M7 10V7a5 5 0 0 1 10 0v3M12 14v3"/><rect x="4" y="10" width="16" height="11" rx="3"/></symbol>
-    <symbol id="brand" viewBox="0 0 32 32">
-      <path fill="currentColor" d="M1 2h21v3h5v4h3v12h-7V11h-4V9H9v14h10v7H1Z"/>
-      <path fill="#ff725f" d="M22 23h8v8h-8z"/>
+    <symbol id="brand" viewBox="8 40 240 176">
+      <path fill="currentColor" fill-rule="evenodd" d="M8 40H248V72A24 24 0 0 0 224 96V152A64 64 0 0 1 160 216H96A64 64 0 0 1 32 152V96A24 24 0 0 0 8 72ZM72 80H136A48 48 0 0 1 136 176H72Z"/>
+      <path fill="var(--beacon, currentColor)" fill-rule="evenodd" d="M8 40H248V64H8ZM116.86 104H136A24 24 0 0 1 136 152H104Z"/>
     </symbol>
     <symbol id="i-windows" viewBox="0 0 24 24"><path d="M1 1h10.2v10.2H1zm11.8 0H23v10.2H12.8zM1 12.8h10.2V23H1zm11.8 0H23V23H12.8z"/></symbol>
     <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4a1 1 0 0 1 1.5-.87l14 8a1 1 0 0 1 0 1.74l-14 8A1 1 0 0 1 6 20z"/></symbol>
@@ -89,7 +88,7 @@
     <div class="landscape" aria-hidden="true"><i class="beacon"></i></div>
     <div class="stars" aria-hidden="true"><svg aria-hidden="true" class="icon"><use href="#i-spark"/></svg><svg aria-hidden="true" class="icon"><use href="#i-spark"/></svg><svg aria-hidden="true" class="icon"><use href="#i-spark"/></svg><svg aria-hidden="true" class="icon"><use href="#i-spark"/></svg><svg aria-hidden="true" class="icon"><use href="#i-spark"/></svg></div>
     <nav class="wrap" aria-label="Main">
-      <a class="brand" href="#top" aria-label="Discodex home"><svg class="console-only dx" viewBox="0 0 42 30" aria-hidden="true"><use href="#dx"/></svg><img src="assets/discodex.svg" width="38" height="38" alt=""><svg viewBox="0 0 32 32" aria-hidden="true"><use href="#brand"/></svg>Discodex</a>
+      <a class="brand" href="#top" aria-label="Discodex home"><svg viewBox="0 0 240 176" aria-hidden="true"><use href="#brand"/></svg>Discodex</a>
       <div class="links" id="links">
         <a href="#features">Live agents</a>
         <a href="#usage">Workbench</a>
@@ -127,7 +126,7 @@
         </svg>
         <div class="studio">
           <div class="console-only plate" aria-hidden="true">
-            <svg viewBox="0 0 42 30"><use href="#dx"/></svg>Discodex
+            <svg viewBox="0 0 240 176"><use href="#brand"/></svg>Discodex
             <span>AGENT MONITOR</span><i></i><b></b>
           </div>
           <div class="room" aria-hidden="true">
@@ -262,7 +261,7 @@
           <span class="demo-label">Interactive preview</span>
         </div>
         <div class="console-only chin" aria-hidden="true">
-          <svg viewBox="0 0 42 30"><use href="#dx"/></svg>
+          <svg viewBox="0 0 240 176"><use href="#brand"/></svg>
           <span>Discodex</span><i></i><b></b>
         </div>
       </div>
@@ -534,7 +533,7 @@
       </div>
       <div class="stage">
         <div class="console-only receiver" aria-hidden="true">
-          <svg viewBox="0 0 42 30"><use href="#dx"/></svg>
+          <svg viewBox="0 0 240 176"><use href="#brand"/></svg>
           <span>Rich Presence</span><div class="equalizer"></div><i></i>
         </div>
         <div class="presence">
@@ -589,7 +588,7 @@ cargo build --release</pre>
           <button class="reprint" type="button" aria-label="Replay receipt animation" title="Print again"></button>
           <div class="feed" aria-hidden="true">
             <div class="ticket">
-              <strong><svg viewBox="0 0 42 30"><use href="#dx"/></svg>Discodex</strong>
+              <strong><svg viewBox="0 0 240 176"><use href="#brand"/></svg>Discodex</strong>
               <div><span>Windows 10 / 11</span><span>Free</span></div>
               <div><span>Installer</span><span>None</span></div>
               <div><span>Account</span><span>None</span></div>
@@ -602,7 +601,7 @@ cargo build --release</pre>
   </main>
 
   <footer class="wrap">
-    <a class="brand" href="#top" aria-label="Discodex home"><svg class="console-only dx" viewBox="0 0 42 30" aria-hidden="true"><use href="#dx"/></svg><img src="assets/discodex.svg" width="38" height="38" alt=""><svg viewBox="0 0 32 32" aria-hidden="true"><use href="#brand"/></svg>Discodex</a>
+    <a class="brand" href="#top" aria-label="Discodex home"><svg viewBox="0 0 240 176" aria-hidden="true"><use href="#brand"/></svg>Discodex</a>
     <div><a href="#discord">Discord integration</a><a href="https://github.com/braces157/discodex">GitHub</a><a href="https://github.com/braces157/discodex/issues">Issues</a><a href="https://github.com/braces157/discodex/blob/main/SECURITY.md">Security</a><a href="#top">Back to top ↑</a></div>
     <small>© <span id="year">2026</span> braces157. Independent project, unaffiliated with Discord or the listed providers.</small>
   </footer>
