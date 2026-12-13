@@ -292,6 +292,10 @@ fn row_events(
         return events;
     }
 
+    if parents.contains_key(&row.session_id) {
+        return events;
+    }
+
     if seen.insert(format!("meta:{}", row.session_id))
         && let Some(workspace) = workspace
         && let Some(project) = project_name(workspace)
@@ -299,21 +303,6 @@ fn row_events(
         events.push(ParsedEvent::SessionMetadata {
             project,
             cwd: workspace.to_string(),
-        });
-    }
-
-    if let Some(parent) = parents.get(&row.session_id)
-        && seen.insert(format!("sub:{}", row.session_id))
-        && let Some(conversation_id) = sanitize_id(parent)
-    {
-        let agent = row
-            .model
-            .as_deref()
-            .and_then(sanitize_model_id)
-            .unwrap_or_else(|| "Crush Subagent".to_string());
-        events.push(ParsedEvent::SubagentSpawned {
-            conversation_id,
-            agent,
         });
     }
 
@@ -1073,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_a_subagent_of_its_parent_conversation() {
+    fn suppresses_subagent_sessions_with_parent_session_id() {
         let root = temp_root("subagent");
         let database = root.join("project").join(".crush").join("crush.db");
         {
@@ -1095,32 +1084,10 @@ mod tests {
 
         let mut seen = HashSet::new();
         let events = poll(&database, &mut seen);
-        let parsed: Vec<ParsedEvent> = events.iter().map(|event| event.event.clone()).collect();
-        assert_eq!(
-            parsed,
-            vec![
-                ParsedEvent::SessionMetadata {
-                    project: "project".to_string(),
-                    cwd: root.join("project").to_string_lossy().to_string(),
-                },
-                ParsedEvent::SubagentSpawned {
-                    conversation_id: "session-1".to_string(),
-                    agent: "claude-sonnet-4-5".to_string(),
-                },
-                ParsedEvent::AgentDetected {
-                    agent: "claude-sonnet-4-5".to_string(),
-                },
-                ParsedEvent::TrackedToolStarted {
-                    call_id: "call_01".to_string(),
-                    activity: ToolActivity {
-                        label: "Reading project files".to_string(),
-                        file: Some("src".to_string()),
-                        language: None,
-                    },
-                },
-            ]
+        assert!(
+            events.is_empty(),
+            "subagent session must not emit events: {events:?}"
         );
-        assert!(events.iter().all(|event| event.session == "session-2"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

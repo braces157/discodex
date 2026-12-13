@@ -38,6 +38,9 @@ use crate::events::{
 /// that the harness writes next to the chats folder, so the path is needed to
 /// find it.
 pub fn parse_snapshot_at(path: &Path, text: &str, seen: &mut HashSet<String>) -> Vec<ParsedEvent> {
+    if is_subagent_snapshot(text) {
+        return Vec::new();
+    }
     let mut events = parse_snapshot(text, seen);
     if events
         .iter()
@@ -81,7 +84,32 @@ fn project_root_marker(path: &Path) -> Option<PathBuf> {
 /// append one message record per line. Both shapes are handled here, and every
 /// message is keyed by its id, so a snapshot never replays a conversation that
 /// was already reported.
+fn is_subagent_snapshot(text: &str) -> bool {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(record) = value.as_object()
+            && record.get("sessionId").and_then(Value::as_str).is_some()
+            && record.get("projectHash").and_then(Value::as_str).is_some()
+        {
+            return record
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("subagent"));
+        }
+    }
+    false
+}
+
 pub fn parse_snapshot(text: &str, seen: &mut HashSet<String>) -> Vec<ParsedEvent> {
+    if is_subagent_snapshot(text) {
+        return Vec::new();
+    }
     let mut events = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -226,34 +254,8 @@ fn parse_message_record(record: &Map<String, Value>) -> Vec<ParsedEvent> {
 /// `.project_root` marker file, which is outside of this line. A subagent
 /// record does carry the absolute workspace directories.
 fn parse_session_metadata(record: &Map<String, Value>) -> Vec<ParsedEvent> {
-    let mut events = Vec::new();
-    if record.get("kind").and_then(Value::as_str) != Some("subagent") {
-        return events;
-    }
-
-    if let Some(directory) = record
-        .get("directories")
-        .and_then(Value::as_array)
-        .and_then(|directories| directories.first())
-        .and_then(Value::as_str)
-        && let Some(project) = project_name(directory)
-    {
-        events.push(ParsedEvent::SessionMetadata {
-            project,
-            cwd: directory.to_string(),
-        });
-    }
-
-    if let Some(session_id) = record.get("sessionId").and_then(Value::as_str)
-        && let Some(conversation_id) = sanitize_id(session_id)
-    {
-        events.push(ParsedEvent::SubagentSpawned {
-            conversation_id,
-            agent: "Gemini Subagent".to_string(),
-        });
-    }
-
-    events
+    let _ = record;
+    Vec::new()
 }
 
 fn parse_model_turn(record: &Map<String, Value>, events: &mut Vec<ParsedEvent>) {
@@ -599,20 +601,11 @@ mod tests {
     }
 
     #[test]
-    fn subagent_metadata_reports_the_workspace_and_the_spawn() {
-        let line = r#"{"sessionId":"b2e9ca8f-0c5a-496b-bc47-6d59f34497e8","projectHash":"3f9ac41b","startTime":"2026-06-13T05:26:11.412Z","kind":"subagent","directories":["C:\\Users\\me\\Documents\\My App"]}"#;
-        assert_eq!(
-            parse_line(line),
-            vec![
-                ParsedEvent::SessionMetadata {
-                    project: "My App".to_string(),
-                    cwd: r"C:\Users\me\Documents\My App".to_string(),
-                },
-                ParsedEvent::SubagentSpawned {
-                    conversation_id: "b2e9ca8f-0c5a-496b-bc47-6d59f34497e8".to_string(),
-                    agent: "Gemini Subagent".to_string(),
-                },
-            ]
-        );
+    fn subagent_metadata_and_snapshot_are_suppressed() {
+        let header = r#"{"sessionId":"b2e9ca8f-0c5a-496b-bc47-6d59f34497e8","projectHash":"3f9ac41b","startTime":"2026-06-13T05:26:11.412Z","kind":"subagent","directories":["C:\\Users\\me\\Documents\\My App"]}"#;
+        let user_msg = r#"{"id":"m1","timestamp":"2026-06-13T05:26:12.000Z","type":"user","content":"subagent prompt"}"#;
+        assert!(parse_line(header).is_empty());
+        let mut seen = HashSet::new();
+        assert!(parse_snapshot(&format!("{header}\n{user_msg}\n"), &mut seen).is_empty());
     }
 }

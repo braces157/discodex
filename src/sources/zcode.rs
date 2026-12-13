@@ -67,7 +67,7 @@ fn poll_connection_at(
     now_ms: i64,
 ) -> Vec<StoreEvent> {
     let initial_poll = !seen.contains(BOOTSTRAP_MARKER);
-    let sessions = load_session_dirs(connection);
+    let (sessions, subagent_sessions) = load_sessions(connection);
     let mut start_events = Vec::new();
     let mut completion_events = Vec::new();
     let mut turn_statuses = HashMap::<String, SessionTurnStatus>::new();
@@ -75,6 +75,7 @@ fn poll_connection_at(
     let turns_ok = poll_turns(
         connection,
         &sessions,
+        &subagent_sessions,
         seen,
         initial_poll,
         now_ms,
@@ -85,6 +86,7 @@ fn poll_connection_at(
     let models_ok = poll_models(
         connection,
         &sessions,
+        &subagent_sessions,
         &turn_statuses,
         seen,
         initial_poll,
@@ -94,6 +96,7 @@ fn poll_connection_at(
     let parts_ok = poll_tool_parts(
         connection,
         &sessions,
+        &subagent_sessions,
         &turn_statuses,
         seen,
         initial_poll,
@@ -109,20 +112,28 @@ fn poll_connection_at(
     start_events
 }
 
-fn load_session_dirs(connection: &Connection) -> HashMap<String, String> {
+fn load_sessions(connection: &Connection) -> (HashMap<String, String>, HashSet<String>) {
     let mut map = HashMap::new();
-    let Ok(mut stmt) = connection
-        .prepare("SELECT id, directory, path FROM session ORDER BY time_updated DESC LIMIT 200")
+    let mut subagents = HashSet::new();
+    let Ok(mut stmt) =
+        connection.prepare("SELECT * FROM session ORDER BY time_updated DESC LIMIT 200")
     else {
-        return map;
+        return (map, subagents);
     };
     let Ok(mut rows) = stmt.query([]) else {
-        return map;
+        return (map, subagents);
     };
     while let Ok(Some(row)) = rows.next() {
         let Some(id) = column_text_opt(row, "id").filter(|s| !s.trim().is_empty()) else {
             continue;
         };
+        if column_text_opt(row, "parent_id")
+            .or_else(|| column_text_opt(row, "parent_session_id"))
+            .is_some_and(|parent| !parent.trim().is_empty())
+        {
+            subagents.insert(id);
+            continue;
+        }
         let cwd = column_text_opt(row, "directory")
             .or_else(|| column_text_opt(row, "path"))
             .map(|s| s.trim().to_string())
@@ -131,7 +142,7 @@ fn load_session_dirs(connection: &Connection) -> HashMap<String, String> {
             map.insert(id, cwd);
         }
     }
-    map
+    (map, subagents)
 }
 
 fn emit_session_metadata(
@@ -178,6 +189,7 @@ fn session_turn_is_closed(
 fn poll_turns(
     connection: &Connection,
     sessions: &HashMap<String, String>,
+    subagent_sessions: &HashSet<String>,
     seen: &mut HashSet<String>,
     initial_poll: bool,
     now_ms: i64,
@@ -233,6 +245,9 @@ fn poll_turns(
     }
 
     for (session_id, turn_id, status, started_at, _) in records {
+        if subagent_sessions.contains(&session_id) {
+            continue;
+        }
         let status_lower = status.trim().to_ascii_lowercase();
         let key = format!("turn:{session_id}:{turn_id}:{status_lower}");
         if !seen.insert(key) {
@@ -276,9 +291,11 @@ fn poll_turns(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn poll_models(
     connection: &Connection,
     sessions: &HashMap<String, String>,
+    subagent_sessions: &HashSet<String>,
     turn_statuses: &HashMap<String, SessionTurnStatus>,
     seen: &mut HashSet<String>,
     initial_poll: bool,
@@ -320,6 +337,9 @@ fn poll_models(
     records.reverse();
 
     for (id, session_id, model_id, variant, status, started_at) in records {
+        if subagent_sessions.contains(&session_id) {
+            continue;
+        }
         let status_lower = status.trim().to_ascii_lowercase();
         let key = format!("model:{id}:{status_lower}");
         if !seen.insert(key) {
@@ -402,9 +422,11 @@ fn sanitize_short_label(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn poll_tool_parts(
     connection: &Connection,
     sessions: &HashMap<String, String>,
+    subagent_sessions: &HashSet<String>,
     turn_statuses: &HashMap<String, SessionTurnStatus>,
     seen: &mut HashSet<String>,
     initial_poll: bool,
@@ -459,6 +481,9 @@ fn poll_tool_parts(
     records.sort_by_key(|(_, _, updated_ms, _)| *updated_ms);
 
     for (id, session_id, updated_ms, data) in records {
+        if subagent_sessions.contains(&session_id) {
+            continue;
+        }
         let Some(part_type) = data.get("type").and_then(Value::as_str) else {
             continue;
         };

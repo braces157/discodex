@@ -62,6 +62,7 @@ const TIME_COLUMNS: &[&str] = &[
 struct SessionInfo {
     directory: Option<String>,
     model: Option<Value>,
+    is_subagent: bool,
 }
 
 struct EventRecord {
@@ -397,6 +398,9 @@ fn query_session_info_by_id(connection: &Connection, session: &str) -> Option<Se
         return Some(SessionInfo {
             directory: column_text_opt(row, "directory"),
             model: json_column(row, "model"),
+            is_subagent: column_text_opt(row, "parent_id")
+                .or_else(|| column_text_opt(row, "parent_session_id"))
+                .is_some_and(|parent| !parent.trim().is_empty()),
         });
     }
     None
@@ -415,6 +419,9 @@ fn query_session_info_by_scan(connection: &Connection, session: &str) -> Option<
                 return Some(SessionInfo {
                     directory: column_text_opt(row, "directory"),
                     model: json_column(row, "model"),
+                    is_subagent: column_text_opt(row, "parent_id")
+                        .or_else(|| column_text_opt(row, "parent_session_id"))
+                        .is_some_and(|parent| !parent.trim().is_empty()),
                 });
             }
         }
@@ -444,6 +451,9 @@ fn record_events(
     let mut events = Vec::new();
     let data = record.data.clone().unwrap_or(Value::Null);
     let info = session_info(connection, cache, &record.session);
+    if info.as_ref().is_some_and(|info| info.is_subagent) {
+        return events;
+    }
 
     let workspace = session_workspace(&data, info.as_ref());
     let labels = model_labels(&data, info.as_ref());
@@ -775,6 +785,9 @@ fn message_events(
     let mut events = Vec::new();
     let data = record.data.clone().unwrap_or(Value::Null);
     let info = session_info(connection, cache, &record.session);
+    if info.as_ref().is_some_and(|info| info.is_subagent) {
+        return events;
+    }
 
     let workspace = info
         .as_ref()

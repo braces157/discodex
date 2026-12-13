@@ -33,6 +33,13 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
     if !value.is_object() {
         return Vec::new();
     }
+    if value
+        .get("isSidechain")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Vec::new();
+    }
     let Some(record_type) = value.get("type").and_then(Value::as_str) else {
         return Vec::new();
     };

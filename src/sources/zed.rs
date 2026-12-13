@@ -39,6 +39,7 @@ const DATABASE_PATHS: &[&str] = &["threads.db", "threads/threads.db"];
 
 struct ThreadRow {
     id: String,
+    parent_id: Option<String>,
     folder_paths: Option<String>,
     updated_at: Option<String>,
     created_at: Option<String>,
@@ -123,6 +124,7 @@ fn thread_row(row: &rusqlite::Row<'_>) -> Option<ThreadRow> {
     let data = column_bytes(row, "data")?;
     Some(ThreadRow {
         id,
+        parent_id: column_text_opt(row, "parent_id").filter(|s| !s.trim().is_empty()),
         folder_paths: column_text_opt(row, "folder_paths"),
         updated_at: column_text_opt(row, "updated_at"),
         created_at: column_text_opt(row, "created_at"),
@@ -144,6 +146,9 @@ fn column_bytes(row: &rusqlite::Row<'_>, name: &str) -> Option<Vec<u8>> {
 }
 
 fn row_events(row: &ThreadRow, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
+    if row.parent_id.is_some() {
+        return Vec::new();
+    }
     let Some(session) = sanitize_session_id(&row.id) else {
         return Vec::new();
     };
