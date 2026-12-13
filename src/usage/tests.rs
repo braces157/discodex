@@ -2430,3 +2430,234 @@ fn claude_resumed_session_deduplicates_against_archived_original_and_zcode_singu
     assert_eq!(zsnap.projects.len(), 1);
     assert_eq!(zsnap.projects[0].project, "ZRepo");
 }
+
+#[test]
+fn codex_forked_subagent_with_inherited_parent_session_meta_does_not_collide_with_parent() {
+    let f = Fixture::new();
+    let repo = f.0.join("MotionWM");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let cwd = repo.to_string_lossy().into_owned();
+
+    let parent_meta = json!({
+        "timestamp": "2026-12-13T12:41:15.883Z",
+        "type": "session_meta",
+        "payload": {
+            "id": "parent-session-1",
+            "timestamp": "2026-12-13T12:41:15.665Z",
+            "cwd": cwd,
+            "source": "vscode"
+        }
+    });
+    let mut parent_turn_1 = total("2026-12-13T12:41:23.000Z", 1_000_000, 1_000);
+    parent_turn_1["payload"]["info"]["last_token_usage"] =
+        parent_turn_1["payload"]["info"]["total_token_usage"].clone();
+    let mut parent_turn_2 = total("2026-12-13T12:43:00.000Z", 1_050_000, 1_100);
+    parent_turn_2["payload"]["info"]["last_token_usage"] = json!({
+        "input_tokens": 50_000, "cached_input_tokens": 25_000,
+        "cache_write_input_tokens": 0, "output_tokens": 100, "reasoning_output_tokens": 50
+    });
+    let mut parent_turn_3 = total("2026-12-13T12:45:00.000Z", 1_100_000, 1_200);
+    parent_turn_3["payload"]["info"]["last_token_usage"] = json!({
+        "input_tokens": 50_000, "cached_input_tokens": 25_000,
+        "cache_write_input_tokens": 0, "output_tokens": 100, "reasoning_output_tokens": 50
+    });
+    f.write(
+        "rollout-parent.jsonl",
+        &[
+            parent_meta.clone(),
+            context("codex/gpt-6.3-astra", "high"),
+            parent_turn_1,
+            parent_turn_2,
+            parent_turn_3,
+        ],
+    );
+
+    // Forked Codex subagent rollouts include line 1 (child session_meta with forked_from_id)
+    // followed immediately by line 2 (copied parent session_meta without forked_from_id).
+    let child_meta = json!({
+        "timestamp": "2026-12-13T12:42:30.229Z",
+        "type": "session_meta",
+        "payload": {
+            "id": "subagent-session-1",
+            "forked_from_id": "parent-session-1",
+            "timestamp": "2026-12-13T12:42:30.228Z",
+            "cwd": cwd,
+            "source": {"subagent": {"thread_spawn": {"parent_thread_id": "parent-session-1"}}}
+        }
+    });
+    let mut child_turn_1 = total("2026-12-13T12:42:35.000Z", 20_000, 200);
+    child_turn_1["payload"]["info"]["last_token_usage"] =
+        child_turn_1["payload"]["info"]["total_token_usage"].clone();
+    let mut child_turn_2 = total("2026-12-13T12:44:00.000Z", 45_000, 350);
+    child_turn_2["payload"]["info"]["last_token_usage"] = json!({
+        "input_tokens": 25_000, "cached_input_tokens": 12_500,
+        "cache_write_input_tokens": 0, "output_tokens": 150, "reasoning_output_tokens": 75
+    });
+    f.write(
+        "rollout-subagent.jsonl",
+        &[
+            child_meta,
+            parent_meta,
+            context("codex/gpt-6.3-astra", "high"),
+            child_turn_1,
+            child_turn_2,
+        ],
+    );
+
+    let snapshot = f.scanner(Provider::Codex).scan();
+    assert_eq!(snapshot.rows.len(), 1);
+    assert_eq!(snapshot.sessions.len(), 2);
+    let row = &snapshot.rows[0];
+    assert_eq!(row.sessions, 2);
+    assert_eq!(row.input_tokens, Some(1_145_000));
+    assert_eq!(row.output_tokens, Some(1_550));
+    assert!(
+        !snapshot
+            .warnings
+            .iter()
+            .any(|w| w.contains("cumulative counters decreased")),
+        "interleaved parent and forked subagent must not trigger cumulative counter regression: {:?}",
+        snapshot.warnings
+    );
+}
+
+#[test]
+fn codex_forked_subagent_preserves_fork_boundary_and_falls_back_to_parent_cwd() {
+    let f = Fixture::new();
+    let repo = f.0.join("InheritedRepo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let cwd = repo.to_string_lossy().into_owned();
+
+    let child_meta_no_cwd = json!({
+        "timestamp": "2026-12-13T12:42:30.229Z",
+        "type": "session_meta",
+        "payload": {
+            "id": "subagent-session-2",
+            "forked_from_id": "parent-session-2",
+            "timestamp": "2026-12-13T12:42:30.228Z"
+        }
+    });
+    let parent_meta_with_cwd = json!({
+        "timestamp": "2026-12-13T12:42:30.229Z",
+        "type": "session_meta",
+        "payload": {
+            "id": "parent-session-2",
+            "timestamp": "2026-12-13T12:41:15.665Z",
+            "cwd": cwd
+        }
+    });
+    // Pre-fork inherited record must become a baseline, not counted usage, even after line 2.
+    let inherited_pre_fork = total("2026-12-13T12:41:50.000Z", 500_000, 500);
+    let post_fork = total("2026-12-13T12:42:40.000Z", 520_000, 540);
+    f.write(
+        "rollout-subagent.jsonl",
+        &[
+            child_meta_no_cwd,
+            parent_meta_with_cwd,
+            context("codex/gpt-6.3-astra", "high"),
+            inherited_pre_fork,
+            post_fork,
+        ],
+    );
+
+    let snapshot = f.scanner(Provider::Codex).scan();
+    assert_eq!(snapshot.rows.len(), 1);
+    assert_eq!(snapshot.rows[0].input_tokens, Some(20_000));
+    assert_eq!(snapshot.rows[0].output_tokens, Some(40));
+    assert_eq!(snapshot.projects.len(), 1);
+    assert_eq!(snapshot.projects[0].project, "InheritedRepo");
+}
+
+#[test]
+fn store_v4_to_v5_clears_live_cache_and_preserves_archives() {
+    let f = Fixture::new();
+    let db_path = f.0.join("discodex.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO schema_meta (key, value) VALUES ('schema_version', '4');
+         CREATE TABLE source_files (
+             source_key TEXT PRIMARY KEY,
+             scope_key TEXT NOT NULL,
+             provider TEXT NOT NULL,
+             bytes INTEGER NOT NULL,
+             modified_ns INTEGER,
+             extra_bytes INTEGER NOT NULL DEFAULT 0,
+             extra_mod_ns INTEGER,
+             parsed_blob BLOB NOT NULL,
+             updated_at_ms INTEGER NOT NULL
+         );
+         INSERT INTO source_files VALUES ('src-1', 'scope', 'codex', 100, 1, 0, NULL, X'00', 1);
+         CREATE TABLE archived_sessions (
+             provider TEXT NOT NULL,
+             session_id TEXT NOT NULL,
+             project_label TEXT NOT NULL,
+             records_blob BLOB NOT NULL,
+             archived_at_ms INTEGER NOT NULL,
+             PRIMARY KEY (provider, session_id)
+         );
+         INSERT INTO archived_sessions VALUES ('codex', 'arch-1', 'Proj', X'00', 1);
+         CREATE TABLE session_summaries (
+             origin TEXT NOT NULL CHECK (origin IN ('live', 'archived')),
+             provider TEXT NOT NULL,
+             session_id TEXT NOT NULL,
+             project_label TEXT NOT NULL,
+             primary_model TEXT NOT NULL,
+             effort TEXT NOT NULL,
+             started_at_ms INTEGER NOT NULL,
+             last_seen_ms INTEGER NOT NULL,
+             task_time_ms INTEGER,
+             requests INTEGER NOT NULL,
+             input_tokens INTEGER,
+             cached_input_tokens INTEGER,
+             cache_write_tokens INTEGER,
+             output_tokens INTEGER,
+             reasoning_tokens INTEGER,
+             estimated_cost_usd REAL,
+             cache_savings_usd REAL,
+             cost_partial INTEGER NOT NULL DEFAULT 0,
+             archived_at_ms INTEGER,
+             PRIMARY KEY (origin, provider, session_id)
+         );
+         INSERT INTO session_summaries VALUES ('live', 'codex', 'live-1', 'Proj', 'm', '', 1, 2, NULL, 1, 999, 0, 0, 1, 0, NULL, NULL, 0, NULL);
+         INSERT INTO session_summaries VALUES ('archived', 'codex', 'arch-1', 'Proj', 'm', '', 1, 2, NULL, 1, 100, 0, 0, 1, 0, NULL, NULL, 0, 1);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let _store = UsageStore::open(&db_path).expect("v4 DB should migrate cleanly to v5");
+
+    let verify = rusqlite::Connection::open(&db_path).unwrap();
+    let version: String = verify
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let source_count: i64 = verify
+        .query_row("SELECT COUNT(*) FROM source_files", [], |r| r.get(0))
+        .unwrap();
+    let live_summaries: i64 = verify
+        .query_row(
+            "SELECT COUNT(*) FROM session_summaries WHERE origin = 'live'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let archived_summaries: i64 = verify
+        .query_row(
+            "SELECT COUNT(*) FROM session_summaries WHERE origin = 'archived'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let archived_blobs: i64 = verify
+        .query_row("SELECT COUNT(*) FROM archived_sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, "5");
+    assert_eq!(source_count, 0);
+    assert_eq!(live_summaries, 0);
+    assert_eq!(archived_summaries, 1);
+    assert_eq!(archived_blobs, 1);
+}
