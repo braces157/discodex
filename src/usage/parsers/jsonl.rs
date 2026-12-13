@@ -47,8 +47,22 @@ fn parse_codex_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Resu
             let payload = &value["payload"];
             let kind = match value["type"].as_str().unwrap_or("") {
                 "session_meta" => {
-                    if let Some(id) = identity(&payload["id"]) {
+                    // Forked Codex subagent rollouts emit the child's session_meta on line 1
+                    // followed by a copied parent session_meta on line 2. Keep the file's own
+                    // session identity and fork boundary from the first session_meta that
+                    // establishes a session ID, while still allowing cwd/project fallback.
+                    if session.is_none()
+                        && let Some(id) = identity(&payload["id"])
+                    {
                         session = Some(id);
+                        forked = identity(&payload["forked_from_id"]).is_some();
+                        fork_time = payload
+                            .get("timestamp")
+                            .and_then(timestamp_ms)
+                            .or((time > 0).then_some(time));
+                        if forked {
+                            warnings.insert("codex forked history excludes inherited records before the fork timestamp. The first post-fork cumulative record requires a baseline or explicit last-request usage; otherwise its attribution remains unknown.".to_owned());
+                        }
                     }
                     if project.is_none() {
                         project = extract_project_from_fields(
@@ -59,14 +73,6 @@ fn parse_codex_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Resu
                     }
                     if let (Some(sess), Some(proj)) = (&session, &project) {
                         parsed.record_project_label(sess, Some(proj.clone()));
-                    }
-                    forked = identity(&payload["forked_from_id"]).is_some();
-                    fork_time = payload
-                        .get("timestamp")
-                        .and_then(timestamp_ms)
-                        .or((time > 0).then_some(time));
-                    if forked {
-                        warnings.insert("codex forked history excludes inherited records before the fork timestamp. The first post-fork cumulative record requires a baseline or explicit last-request usage; otherwise its attribution remains unknown.".to_owned());
                     }
                     None
                 }
