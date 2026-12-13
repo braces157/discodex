@@ -56,7 +56,6 @@ pub const WIDE_HEIGHT: f32 = 868.0;
 
 pub struct Assets {
     pub brand: Arc<Image>,
-    hud_brand: Mutex<Option<Arc<Image>>>,
     pub providers: BTreeMap<&'static str, Arc<Image>>,
     raw_providers: BTreeMap<&'static str, &'static [u8]>,
     hud_providers: Mutex<BTreeMap<&'static str, Arc<Image>>>,
@@ -156,9 +155,8 @@ impl Assets {
         Self {
             brand: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
-                include_bytes!("../../assets/brand/discodex-64.png").to_vec(),
+                include_bytes!("../../assets/brand/discodex-on-dark-64.png").to_vec(),
             )),
-            hud_brand: Mutex::new(None),
             providers,
             raw_providers,
             hud_providers: Mutex::new(BTreeMap::new()),
@@ -166,19 +164,7 @@ impl Assets {
     }
 
     pub fn hud_brand_icon(&self) -> Arc<Image> {
-        let mut guard = self
-            .hud_brand
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(img) = guard.as_ref() {
-            return img.clone();
-        }
-        let raw = include_bytes!("../../assets/brand/discodex-64.png");
-        let processed = blend_dark_plate_to_black(raw)
-            .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
-            .unwrap_or_else(|| self.brand.clone());
-        *guard = Some(processed.clone());
-        processed
+        self.brand.clone()
     }
 
     pub fn provider_icon(&self, provider: &str) -> Option<Arc<Image>> {

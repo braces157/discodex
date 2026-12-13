@@ -32,10 +32,10 @@ use windows::{
             },
             WindowsAndMessaging::{
                 FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetWindowLongW, GetWindowRect,
-                HWND_TOPMOST, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
-                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-                SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, WM_CLOSE,
-                WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                GetWindowThreadProcessId, HWND_TOPMOST, PostMessageW, SW_HIDE, SW_RESTORE,
+                SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
+                WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
                 WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
             },
         },
@@ -68,17 +68,13 @@ pub fn is_hud_open() -> bool {
     unsafe { FindWindowW(None, w!("Discodex HUD")).is_ok() }
 }
 
-pub fn show_hud(peek: bool) -> io::Result<()> {
-    if is_hud_open() {
-        return Ok(());
-    }
+pub fn spawn_hud(peek: bool) -> io::Result<Child> {
     let mut cmd = ProcessCommand::new(std::env::current_exe()?);
     cmd.arg("--hud");
     if peek {
         cmd.arg("--peek");
     }
-    cmd.creation_flags(0x08000000).spawn()?;
-    Ok(())
+    cmd.creation_flags(0x08000000).spawn()
 }
 
 pub fn acquire_hud_mutex() -> windows::core::Result<Option<UsageMutex>> {
@@ -147,9 +143,14 @@ impl HudMonitor {
     }
 }
 
-pub fn close_hud_window() {
+pub fn close_hud_window(owner: Option<u32>) {
     unsafe {
         if let Ok(hwnd) = FindWindowW(None, w!("Discodex HUD")) {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if owner.is_some_and(|expected| pid != expected) {
+                return;
+            }
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }

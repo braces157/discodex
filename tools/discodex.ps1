@@ -8,6 +8,7 @@ param(
 
     [switch]$Wait,
     [switch]$SkipPath,
+    [switch]$WakeRecovery,
     [switch]$NoStart
 )
 
@@ -128,7 +129,7 @@ function Get-DiscodexTrayProcesses {
         }
         $cmdLine = [string]$cim.CommandLine
         # Exclude standalone dashboard/CLI modes so they neither block start nor get force-stopped.
-        if ($cmdLine -match '(^|\s)--(usage|diagnostics|quit|stop)(\s|$)') {
+        if ($cmdLine -match '(^|\s)--(hud|usage|workbench|presence|live|projects|sessions|budgets|stats|json|diagnostics|quit|stop)(\s|$)') {
             continue
         }
         $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
@@ -324,6 +325,52 @@ function Start-Discodex {
     }
 }
 
+function Register-DiscodexWakeRecovery {
+    # The tray can refresh the HUD itself. This covers loss of the entire process tree.
+    $service = New-Object -ComObject 'Schedule.Service'
+    $service.Connect()
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $task = $service.NewTask(0)
+    $task.RegistrationInfo.Description = 'Recover a missing Discodex tray after wake or unlock if Start with Windows is enabled.'
+    $task.Principal.UserId = $user
+    $task.Principal.LogonType = 3 # TASK_LOGON_INTERACTIVE_TOKEN
+    $task.Principal.RunLevel = 0
+    $task.Settings.DisallowStartIfOnBatteries = $false
+    $task.Settings.StopIfGoingOnBatteries = $false
+    $task.Settings.ExecutionTimeLimit = 'PT0S'
+    $task.Settings.MultipleInstances = 2 # Ignore duplicate wake events while running
+    $unlock = $task.Triggers.Create(11) # TASK_TRIGGER_SESSION_STATE_CHANGE
+    $unlock.StateChange = 8 # TASK_SESSION_UNLOCK
+    $unlock.UserId = $user
+    $unlock.Delay = 'PT5S'
+    $wake = $task.Triggers.Create(0) # TASK_TRIGGER_EVENT
+    $wake.Subscription = @'
+<QueryList><Query Id="0" Path="System"><Select Path="System">*[System[(Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=507) or (Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1)]]</Select></Query></QueryList>
+'@
+    $wake.Delay = 'PT5S'
+    $action = $task.Actions.Create(0)
+    $action.Path = $InstalledExe
+    $action.Arguments = '--recover'
+    $action.WorkingDirectory = $InstallDir
+    $name = "Discodex Wake Recovery ($user)"
+    $folder = $service.GetFolder('\')
+    [void]$folder.RegisterTaskDefinition($name, $task, 6, $user, $null, 3)
+    Write-Output "Registered $name."
+}
+
+function Update-DiscodexShellIcons {
+    if (-not ('Discodex.ShellIcons' -as [type])) {
+        Add-Type -Namespace Discodex -Name ShellIcons -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern void SHChangeNotify(int change, uint flags, string path, System.IntPtr unused);
+'@
+    }
+    foreach ($path in $InstalledExe, $ShortcutPath) {
+        # SHCNE_UPDATEITEM, SHCNF_PATHW. Leave other apps' icons and pins alone.
+        [Discodex.ShellIcons]::SHChangeNotify(0x2000, 0x5, $path, [IntPtr]::Zero)
+    }
+}
+
 function Install-DiscodexIntegration {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
@@ -340,7 +387,12 @@ function Install-DiscodexIntegration {
     $lnk.IconLocation = "$InstalledExe,0"
     $lnk.Description = 'Discodex — AI Discord Rich Presence'
     $lnk.Save()
+    Update-DiscodexShellIcons
     Write-Output "Start Menu shortcut updated: $ShortcutPath"
+
+    if ($WakeRecovery) {
+        Register-DiscodexWakeRecovery
+    }
 
     if (-not $SkipPath) {
         if (-not (Test-UserPathContains -TargetDir $InstallDir)) {
