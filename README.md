@@ -1,12 +1,15 @@
 <div align="center">
-  <img src="site/assets/discodex-256.png" alt="Discodex logo" width="88" height="88" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/assets/discodex-on-dark.svg" />
+    <img src="site/assets/discodex.svg" alt="Discodex logo" width="88" height="88" />
+  </picture>
   <h1>Discodex</h1>
   <p><strong>Live AI agent tracking, notifications, and local usage analytics for Windows.</strong></p>
 
   <p>
     <a href="https://github.com/braces157/discodex/actions/workflows/ci.yml"><img src="https://github.com/braces157/discodex/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/braces157/discodex/releases/latest"><img src="https://img.shields.io/github/v/release/braces157/discodex?color=c5e86c&labelColor=232820" alt="Latest Release" /></a>
-    <a href="https://braces157.github.io/discodex/"><img src="https://img.shields.io/badge/website-live-232820?labelColor=232820&color=c5e86c" alt="Website" /></a>
+    <a href="https://github.com/braces157/discodex/releases/latest"><img src="https://img.shields.io/github/v/release/braces157/discodex?color=fc4b15&labelColor=1b1c19" alt="Latest Release" /></a>
+    <a href="https://braces157.github.io/discodex/"><img src="https://img.shields.io/badge/website-live-1b1c19?labelColor=1b1c19&color=fc4b15" alt="Website" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows11&logoColor=white" alt="Windows 10 / 11" />
     <img src="https://img.shields.io/badge/rust-1.89%2B-000000?logo=rust&logoColor=white" alt="Rust 1.89+" />
   </p>

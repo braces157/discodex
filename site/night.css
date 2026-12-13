@@ -23,10 +23,10 @@ body {font-family:Geist,Arial,sans-serif;color:#f4f5f6;letter-spacing:0}
   height:auto;color-scheme:dark;background:var(--night);color:inherit;
   overflow:visible;
 }
-.hero .stars,.landscape,.brand svg {display:none}
+.hero .stars,.landscape {display:none}
 .hero nav {height:80px}
 .brand {font-size:22px;gap:8px;letter-spacing:-.035em;font-weight:620}
-.brand img {width:35px;height:auto}
+.brand svg {width:32px}
 .links {gap:clamp(20px,2.5vw,40px)}
 .links a,.github {font-size:14px;letter-spacing:-.008em;font-weight:475}
 .links a {color:#b8bbc2}
@@ -282,7 +282,7 @@ footer div {color:#b6bbc4}
   .run-picker button {padding-inline:13px;font-size:13px}
   .hero nav {height:68px;gap:14px}
   .brand {font-size:21px}
-  .brand img {width:33px}
+  .brand svg {width:30px}
   .github {margin-left:auto;font-size:13px}
   .menu {display:grid;place-content:center;gap:6px;width:34px;height:44px}
   .menu span {width:22px;height:2px;background:currentColor}
