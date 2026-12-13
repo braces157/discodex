@@ -33,12 +33,13 @@ use windows::{
                 CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
                 DispatchMessageW, FindWindowW, GetCursorPos, GetWindowThreadProcessId, HICON,
                 HMENU, IDI_APPLICATION, KillTimer, LoadIconW, MF_CHECKED, MF_GRAYED, MF_POPUP,
-                MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MsgWaitForMultipleObjects, PM_REMOVE,
-                PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW,
-                RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_RIGHTBUTTON,
-                TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-                WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP,
-                WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+                MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MsgWaitForMultipleObjects,
+                PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PM_REMOVE, PeekMessageW,
+                PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, RegisterWindowMessageW,
+                SetForegroundWindow, SetTimer, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+                WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+                WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_TIMER,
+                WNDCLASSW, WS_OVERLAPPED,
             },
         },
     },
@@ -512,6 +513,17 @@ unsafe extern "system" fn window_proc(
     }
 
     match message {
+        WM_POWERBROADCAST
+            if matches!(
+                wparam.0 as u32,
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND
+            ) =>
+        {
+            if let Some(globals) = GLOBALS.get() {
+                let _ = globals.tx.send(WorkerEvent::Resume);
+            }
+            LRESULT(1)
+        }
         WM_TIMER if wparam == WPARAM(RETRY_TIMER_ID) => {
             re_add_tray_icon(hwnd, true);
             LRESULT(0)

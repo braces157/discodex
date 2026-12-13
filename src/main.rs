@@ -48,6 +48,7 @@ enum WorkerEvent {
     ToggleEnabled,
     ToggleDualPresence,
     ToggleTopHud,
+    Resume,
     SetTheme(&'static appearance::Theme),
     SetHudPet(&'static str),
     ToggleForegroundDetection,
@@ -88,7 +89,9 @@ fn log_line(msg: &str) {
             .append(true)
             .open(path)
         {
-            let _ = writeln!(f, "[{}] {}", now_ms(), msg);
+            // One append per record so the tray and its HUD don't interleave timestamps.
+            let line = format!("[{}] [pid={}] {msg}\n", now_ms(), std::process::id());
+            let _ = f.write_all(line.as_bytes());
         }
     }
 }
@@ -123,6 +126,7 @@ fn main() -> std::process::ExitCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CliAction {
     Run { replace: bool },
+    Recover,
     Quit,
     Usage,
     Hud { peek: bool },
@@ -181,6 +185,7 @@ where
             "--hud" => hud = true,
             "--peek" => peek = true,
             "--diagnostics" => return CliAction::Diagnostics,
+            "--recover" => return CliAction::Recover,
             "--quit" | "--stop" => quit = true,
             "--replace" | "--restart" => replace = true,
             _ => {}
@@ -224,6 +229,21 @@ fn acquire_single_instance(
 fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let action = parse_cli_action(std::env::args().skip(1));
     match action {
+        CliAction::Recover => {
+            // A clean exit removes the per-session PID file. Only recover a lost
+            // tray, never undo Exit, a disabled startup entry, or a new install.
+            if instance::is_running()
+                || instance::read_tray_pid().is_none()
+                || !config::startup_matches_current_exe()
+                || !AppConfig::path()
+                    .ok()
+                    .and_then(|p| AppConfig::load(&p).ok())
+                    .is_some_and(|config| config.start_with_windows)
+            {
+                return Ok(std::process::ExitCode::SUCCESS);
+            }
+            log_line("wake recovery: previous tray disappeared without a clean exit");
+        }
         CliAction::Usage => {
             dashboard::run_standalone()?;
             return Ok(std::process::ExitCode::SUCCESS);
@@ -667,6 +687,12 @@ fn worker_loop(
         };
 
         match event {
+            WorkerEvent::Resume => {
+                hud_sensor.resume();
+                if let Some(preloader) = &usage_preloader {
+                    preloader.request_refresh();
+                }
+            }
             WorkerEvent::Paths(paths) => {
                 if let Some(preloader) = &usage_preloader {
                     match usage_cache::classify_changed_paths(&paths, &config_path, &rates_path) {
@@ -1051,6 +1077,7 @@ mod tests {
         );
         assert_eq!(parse_cli_action(["--quit"]), CliAction::Quit);
         assert_eq!(parse_cli_action(["--stop"]), CliAction::Quit);
+        assert_eq!(parse_cli_action(["--recover"]), CliAction::Recover);
         assert_eq!(
             parse_cli_action(["--replace"]),
             CliAction::Run { replace: true }

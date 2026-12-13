@@ -40,6 +40,10 @@ Right-click the tray icon and enable **Start with Windows**. Discodex writes a p
 
 Disable the same menu item to remove that entry.
 
+The tray automatically refreshes its top bar after standby and restarts a crashed HUD with a delay of up to 30 seconds. Check `%APPDATA%\Discodex\discodex.log` for HUD process IDs, exit codes and resume events.
+
+For an installed copy, run `tools\discodex.ps1 install -WakeRecovery` to add a per-user Windows task that checks for a lost tray on wake and unlock. It runs only while you are signed in. Recovery requires **Start with Windows**, the matching enabled Windows startup entry and a leftover tray PID file. Choosing **Exit** removes that file. To remove the task, delete **Discodex Wake Recovery** for your account in Task Scheduler.
+
 ## Build from source
 
 Install Rust 1.85 or newer, then run:

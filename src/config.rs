@@ -448,8 +448,33 @@ fn effective_secondary_application_id(
     (!candidate.is_empty() && candidate != primary.trim()).then_some(candidate)
 }
 
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+pub fn startup_matches_current_exe() -> bool {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(command) = hkcu
+        .open_subkey(RUN_KEY)
+        .and_then(|key| key.get_value::<String, _>("Discodex"))
+    else {
+        return false;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    if !command.eq_ignore_ascii_case(&format!("\"{}\"", exe.display())) {
+        return false;
+    }
+    // Respect the separate Startup Apps switch in Windows Settings.
+    match hkcu
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run")
+        .and_then(|key| key.get_raw_value("Discodex"))
+    {
+        Ok(value) => matches!(value.bytes.first(), Some(2 | 6)),
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
 pub fn set_start_with_windows(enabled: bool) -> io::Result<()> {
-    const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
 
     if enabled {

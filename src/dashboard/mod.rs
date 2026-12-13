@@ -64,7 +64,7 @@ use crate::{
 
 pub use hud::run_hud;
 pub use window::{
-    close_hud_window, is_hud_open, show, show_hud, show_presence, show_workbench, signal_hud_peek,
+    close_hud_window, is_hud_open, show, show_presence, show_workbench, signal_hud_peek, spawn_hud,
 };
 
 pub fn run_standalone() -> Result<(), Box<dyn std::error::Error>> {
