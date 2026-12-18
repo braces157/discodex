@@ -151,7 +151,9 @@ pub fn run_standalone() -> Result<(), Box<dyn std::error::Error>> {
             cx.quit();
             return;
         }
-        if !workbench {
+        if workbench {
+            window::install_workbench_resize_guard();
+        } else {
             placement.apply();
         }
         cx.activate(true);
