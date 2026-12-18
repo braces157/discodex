@@ -25,7 +25,8 @@ use super::{
     format::{format_cost, format_relative_time},
     theme::{Assets, FONT_ICON, FONT_UI, provider_display, with_alpha},
     window::{
-        HudMonitor, HudPeekEvent, acquire_hud_mutex, configure_hud_window, cursor_bezel_state,
+        HudMonitor, HudPeekEvent, HudSuppressionSignal, acquire_hud_mutex, configure_hud_window,
+        cursor_bezel_state, hud_suppression_signal, is_any_mouse_button_down,
         is_cursor_near_island, is_hud_suppressed, is_primary_mouse_down, position_hud_window,
         set_hud_visible, show_workbench,
     },
@@ -59,6 +60,7 @@ const HUD_RECENT_DONE_WINDOW_MS: i64 = 12_000;
 const HUD_REFRESH_INTERVAL_MS: u64 = 500;
 const HUD_CONFIG_REFRESH_MS: u64 = 3_000;
 const HUD_SUPPRESS_POLL_MS: u64 = 250;
+const HUD_SUPPRESS_ONSET_MS: i64 = 200;
 const HUD_RESTING_TICK_MS: u64 = 100;
 const HUD_RESTING_PULSE_MS: u64 = 200;
 const HUD_MAX_VISIBLE_AGENTS: usize = 6;
@@ -192,6 +194,46 @@ enum HudMode {
     Tucking,
 }
 
+/// Asymmetric debounce filter for resting HUD suppression.
+/// Immediate fullscreen/presentation hides at once; transient candidates (`GUI_INMOVESIZE`,
+/// `QUNS_BUSY`) must stay asserted for `HUD_SUPPRESS_ONSET_MS` so brief titlebar clicks or
+/// single-sample shell glitches never blink the bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HudSuppressionFilter {
+    hidden: bool,
+    pending_since_ms: Option<i64>,
+}
+
+impl HudSuppressionFilter {
+    fn update(&mut self, signal: HudSuppressionSignal, now_ms: i64) -> bool {
+        if signal.immediate_fullscreen {
+            self.pending_since_ms = None;
+            self.hidden = true;
+        } else if signal.transient_candidate {
+            if !self.hidden {
+                let start = *self.pending_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(start) >= HUD_SUPPRESS_ONSET_MS {
+                    self.hidden = true;
+                    self.pending_since_ms = None;
+                }
+            }
+        } else {
+            self.pending_since_ms = None;
+            self.hidden = false;
+        }
+        self.hidden
+    }
+
+    fn reset(&mut self) {
+        self.hidden = false;
+        self.pending_since_ms = None;
+    }
+
+    fn is_pending_or_hidden(&self) -> bool {
+        self.hidden || self.pending_since_ms.is_some()
+    }
+}
+
 pub fn run_hud(peek: bool) -> Result<(), Box<dyn std::error::Error>> {
     let Some(_guard) = acquire_hud_mutex()? else {
         return Ok(());
@@ -294,7 +336,7 @@ struct HudView {
     dwell: EdgeDwellTracker,
     dwell_progress: f32,
     resting_in_zone: bool,
-    cached_suppressed: bool,
+    suppression: HudSuppressionFilter,
     last_suppressed_check: Instant,
     last_resting_pulse: Instant,
     rows: Vec<HudAgentRow>,
@@ -412,7 +454,7 @@ impl HudView {
             dwell: EdgeDwellTracker::new(),
             dwell_progress: 0.0,
             resting_in_zone: false,
-            cached_suppressed: initial_suppressed,
+            suppression: HudSuppressionFilter::default(),
             last_suppressed_check: now,
             last_resting_pulse: now,
             rows,
@@ -798,7 +840,7 @@ impl HudView {
             }
         }
 
-        // Hide the resting bezel bar automatically during fullscreen games/videos or drags.
+        // Hide the resting bezel bar automatically during fullscreen games/videos or window drags.
         if self.mode == HudMode::Resting {
             let (cursor_mon, in_zone) = cursor_bezel_state()
                 .map(|(monitor, x, y)| {
@@ -807,14 +849,16 @@ impl HudView {
                 })
                 .unwrap_or((self.monitor, false));
             self.resting_in_zone = in_zone;
+            let now_ms = crate::now_ms();
             if in_zone
+                || self.suppression.is_pending_or_hidden()
                 || now.duration_since(self.last_suppressed_check)
                     >= Duration::from_millis(HUD_SUPPRESS_POLL_MS)
             {
                 self.last_suppressed_check = now;
-                self.cached_suppressed = is_hud_suppressed();
+                self.suppression.update(hud_suppression_signal(), now_ms);
             }
-            let suppressed = self.cached_suppressed;
+            let suppressed = self.suppression.hidden;
             if suppressed != self.fullscreen_hidden {
                 self.fullscreen_hidden = suppressed;
                 let visible = !suppressed;
@@ -835,10 +879,10 @@ impl HudView {
                     .detach();
             }
 
-            let now_ms = crate::now_ms();
+            let dwell_suppressed = suppressed || (in_zone && is_any_mouse_button_down());
             let triggered = self.dwell.tick(
                 in_zone,
-                suppressed,
+                dwell_suppressed,
                 false,
                 now_ms,
                 self.hud_settings.hover_delay_ms,
@@ -879,6 +923,7 @@ impl HudView {
         }
         self.resting_in_zone = false;
 
+        self.suppression.reset();
         if self.fullscreen_hidden {
             self.fullscreen_hidden = false;
             cx.foreground_executor()
@@ -2503,6 +2548,53 @@ fn merge_recent_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suppression_filter_rejects_short_pulses_and_hides_sustained_drags_or_fullscreen() {
+        let mut filter = HudSuppressionFilter::default();
+        let clear = HudSuppressionSignal::default();
+        let transient = HudSuppressionSignal {
+            immediate_fullscreen: false,
+            transient_candidate: true,
+        };
+        let fullscreen = HudSuppressionSignal {
+            immediate_fullscreen: true,
+            transient_candidate: false,
+        };
+
+        // Brief titlebar click or single-sample QUNS_BUSY blip (< 200ms) never hides the bar.
+        assert!(!filter.update(transient, 1_000));
+        assert!(filter.is_pending_or_hidden());
+        assert!(!filter.update(transient, 1_100));
+        assert!(!filter.update(clear, 1_180));
+        assert!(!filter.is_pending_or_hidden());
+
+        // Repeated short pulses must not accumulate across clear gaps.
+        assert!(!filter.update(transient, 1_300));
+        assert!(!filter.update(clear, 1_420));
+        assert!(!filter.update(transient, 1_500));
+        assert!(!filter.update(clear, 1_650));
+
+        // Sustained window move/size drag (>= 200ms) hides cleanly and recovers immediately.
+        assert!(!filter.update(transient, 2_000));
+        assert!(!filter.update(transient, 2_199));
+        assert!(filter.update(transient, 2_200));
+        assert!(filter.update(transient, 2_600));
+        assert!(!filter.update(clear, 2_700));
+        assert!(!filter.is_pending_or_hidden());
+
+        // Unambiguous D3D fullscreen or presentation mode hides immediately without onset lag.
+        assert!(filter.update(fullscreen, 3_000));
+        // Downgrading directly to a transient signal keeps it hidden without a visible flash.
+        assert!(filter.update(transient, 3_100));
+        assert!(!filter.update(clear, 3_200));
+
+        // Reset clears both hidden and pending states.
+        assert!(filter.update(fullscreen, 4_000));
+        filter.reset();
+        assert!(!filter.hidden);
+        assert!(!filter.is_pending_or_hidden());
+    }
 
     #[test]
     fn resting_hover_covers_the_scaled_bar_but_stops_below_it() {
