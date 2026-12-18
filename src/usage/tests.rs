@@ -584,9 +584,27 @@ fn official_prices_missing_writes_old_models_exact_overrides_and_unknown_ids() {
             .iter()
             .any(|w| w.contains("Codex cache-write counts"))
     );
-    f.write("one.jsonl", &[meta(), context("gpt-6.3-astra", ""), event]);
+    f.write(
+        "one.jsonl",
+        &[meta(), context("gpt-6.3-astra", ""), event.clone()],
+    );
     let astra = scanner.scan();
     assert!((astra.rows[0].estimated_cost_usd.unwrap() - 0.00122).abs() < 1e-12);
+    f.write(
+        "one.jsonl",
+        &[meta(), context("codex/gpt-6.2-sol", ""), event.clone()],
+    );
+    let sol_62 = scanner.scan();
+    assert!((sol_62.rows[0].estimated_cost_usd.unwrap() - 0.000305).abs() < 1e-12);
+    f.write("one.jsonl", &[meta(), context("gpt-5.5", ""), event]);
+    let gpt_55 = scanner.scan();
+    assert!((gpt_55.rows[0].estimated_cost_usd.unwrap() - 0.000875).abs() < 1e-12);
+    assert!(
+        !gpt_55
+            .warnings
+            .iter()
+            .any(|w| w.contains("Codex cache-write counts"))
+    );
 }
 
 #[test]
@@ -1787,6 +1805,14 @@ fn effort_suffixed_models_resolve_to_base_rates_without_overriding_exact_ids() {
     assert_eq!(hydrogen_xhigh.input_per_million, 1.5);
     assert_eq!(hydrogen_xhigh.cached_input_per_million, 0.075);
     assert_eq!(hydrogen_xhigh.output_per_million, 7.5);
+
+    for model in ["gemini-helium-high", "gemini-helium-xhigh"] {
+        let helium = rates.resolve("antigravity", model).unwrap();
+        assert_eq!(helium.model, "gemini-helium");
+        assert_eq!(helium.input_per_million, 1.5);
+        assert_eq!(helium.cached_input_per_million, 0.075);
+        assert_eq!(helium.output_per_million, 7.5);
+    }
 
     let neon_med = rates
         .resolve("antigravity", "gemini-4-neon-medium")
