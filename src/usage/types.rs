@@ -14,10 +14,11 @@ use crate::provider::SessionStore;
 pub(crate) const MAX_FILES: usize = 20_000;
 pub(crate) const MAX_ENTRIES: usize = 200_000;
 pub(crate) const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
-pub(crate) const MAX_SCAN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MAX_STREAMING_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_SCAN_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 pub(crate) const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_RECORDS: usize = 100_000;
-pub(crate) const MAX_SCAN_RECORDS: usize = 500_000;
+pub(crate) const MAX_SCAN_RECORDS: usize = 1_000_000;
 pub(crate) const MAX_ZED_BLOB_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const AIDER_MAX_DIR_DEPTH: usize = 2;
 pub const HOUR_MS: i64 = 3_600_000;
@@ -456,6 +457,15 @@ pub(crate) struct Fingerprint {
     pub(crate) modified: Option<SystemTime>,
     pub(crate) extra_bytes: u64,
     pub(crate) extra_modified: Option<SystemTime>,
+}
+
+impl Fingerprint {
+    pub(crate) fn latest_modified(&self) -> Option<SystemTime> {
+        match (self.modified, self.extra_modified) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
 }
 
 pub(crate) struct DiscoveredSource {

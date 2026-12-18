@@ -162,10 +162,22 @@ pub(crate) fn read_zstd_bytes(
     Ok(Some(out))
 }
 
+pub(crate) const JSONL_READER_CAPACITY: usize = 64 * 1024;
+
 pub(crate) fn for_each_jsonl_value(
+    reader: impl BufRead,
+    provider: &str,
+    warnings: &mut BTreeSet<String>,
+    handle: impl FnMut(usize, Value, &mut BTreeSet<String>) -> bool,
+) -> io::Result<()> {
+    for_each_jsonl_value_filtered(reader, provider, warnings, |_| true, handle)
+}
+
+pub(crate) fn for_each_jsonl_value_filtered(
     mut reader: impl BufRead,
     provider: &str,
     warnings: &mut BTreeSet<String>,
+    mut might_match: impl FnMut(&[u8]) -> bool,
     mut handle: impl FnMut(usize, Value, &mut BTreeSet<String>) -> bool,
 ) -> io::Result<()> {
     let mut buffer = Vec::new();
@@ -197,10 +209,14 @@ pub(crate) fn for_each_jsonl_value(
             }
             continue;
         }
-        if buffer.iter().all(|b| b.is_ascii_whitespace()) {
+        let trimmed = trim_ascii_bytes(&buffer);
+        if trimmed.is_empty() {
             continue;
         }
-        let value: Value = match serde_json::from_slice(&buffer) {
+        if trimmed.starts_with(b"{") && trimmed.ends_with(b"}") && !might_match(trimmed) {
+            continue;
+        }
+        let value: Value = match serde_json::from_slice(trimmed) {
             Ok(value) => value,
             Err(_) => {
                 warnings.insert(format!(
@@ -214,6 +230,24 @@ pub(crate) fn for_each_jsonl_value(
         }
     }
     Ok(())
+}
+
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 pub(crate) fn push_record(parsed: &mut ParsedFile, provider: &str, record: Record) -> bool {

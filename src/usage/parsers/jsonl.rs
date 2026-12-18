@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::HashMap,
     fs::File,
     io::{self, BufRead, BufReader, Cursor, Read},
@@ -8,12 +9,16 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    extract_project_from_fields, for_each_jsonl_value, identity, is_zstd_path, label, number,
-    push_record, read_capped_bytes, read_zstd_bytes, task_id, timestamp_ms,
+    JSONL_READER_CAPACITY, extract_project_from_fields, for_each_jsonl_value,
+    for_each_jsonl_value_filtered, identity, is_zstd_path, label, number, push_record,
+    read_capped_bytes, read_zstd_bytes, task_id, timestamp_ms,
 };
 use crate::usage::{
     project::{ProjectResolver, resolve_project_name},
-    types::{Context, MAX_FILE_BYTES, MAX_RECORDS, ParsedFile, Record, RecordKind, TokenUsage},
+    types::{
+        Context, MAX_FILE_BYTES, MAX_RECORDS, MAX_STREAMING_FILE_BYTES, ParsedFile, Record,
+        RecordKind, TokenUsage,
+    },
 };
 
 pub(super) fn parse_codex_file(path: &Path) -> io::Result<ParsedFile> {
@@ -24,10 +29,32 @@ pub(super) fn parse_codex_file(path: &Path) -> io::Result<ParsedFile> {
         };
         parse_codex_reader(Cursor::new(bytes), &mut parsed)?;
     } else {
-        let reader = BufReader::new(File::open(path)?.take(MAX_FILE_BYTES + 1));
+        let reader = BufReader::with_capacity(
+            JSONL_READER_CAPACITY,
+            File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
+        );
         parse_codex_reader(reader, &mut parsed)?;
     }
     Ok(parsed)
+}
+
+fn codex_line_might_match(trimmed: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(trimmed) else {
+        return true;
+    };
+    if let Some(rest) = s.strip_prefix(r#"{"timestamp":""#)
+        && let Some((_, after_ts)) = rest.split_once('"')
+        && after_ts.starts_with(r#","type":"response_item""#)
+    {
+        return false;
+    }
+    s.contains("token_count")
+        || s.contains("turn_context")
+        || s.contains("session_meta")
+        || s.contains("task_started")
+        || s.contains("turn_started")
+        || s.contains("task_complete")
+        || s.contains("turn_complete")
 }
 
 fn parse_codex_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Result<()> {
@@ -38,10 +65,11 @@ fn parse_codex_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Resu
     let mut forked = false;
     let mut fork_time = None;
     let mut warnings = std::mem::take(&mut parsed.warnings);
-    for_each_jsonl_value(
+    for_each_jsonl_value_filtered(
         reader,
         "codex",
         &mut warnings,
+        codex_line_might_match,
         |sequence, value, warnings| {
             let time = value.get("timestamp").and_then(timestamp_ms).unwrap_or(0);
             let payload = &value["payload"];
@@ -180,7 +208,10 @@ fn parse_codex_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Resu
 
 pub(super) fn parse_claude_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let reader = BufReader::new(File::open(path)?.take(MAX_FILE_BYTES + 1));
+    let reader = BufReader::with_capacity(
+        JSONL_READER_CAPACITY,
+        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
+    );
     let mut session = None;
     let mut resolver = ProjectResolver::default();
     let mut last_effort = String::new();
@@ -307,15 +338,28 @@ pub(super) fn parse_antigravity_file(
     provider: &str,
 ) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let reader = BufReader::new(File::open(path)?.take(MAX_FILE_BYTES + 1));
+    let reader = BufReader::with_capacity(
+        JSONL_READER_CAPACITY,
+        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
+    );
     let session = antigravity_session_id(path, root);
     let mut resolver = ProjectResolver::default();
     let mut last_model = String::new();
+    let has_project = Cell::new(false);
     let mut warnings = std::mem::take(&mut parsed.warnings);
-    for_each_jsonl_value(
+    for_each_jsonl_value_filtered(
         reader,
         provider,
         &mut warnings,
+        |trimmed| {
+            if !has_project.get() {
+                return true;
+            }
+            let Ok(s) = std::str::from_utf8(trimmed) else {
+                return true;
+            };
+            s.contains("PLANNER_RESPONSE") || s.contains("CHECKPOINT")
+        },
         |sequence, value, warnings| {
             if !parsed.session_projects.contains_key(&session) {
                 let proj = crate::events::extract_antigravity_cwd_from_value(&value)
@@ -335,6 +379,9 @@ pub(super) fn parse_antigravity_file(
                         )
                     });
                 parsed.record_project_label(&session, proj);
+                if parsed.session_projects.contains_key(&session) {
+                    has_project.set(true);
+                }
             }
             let kind_str = value["type"].as_str().unwrap_or("");
             if !matches!(kind_str, "PLANNER_RESPONSE" | "CHECKPOINT") {
@@ -401,7 +448,10 @@ pub(super) fn parse_deepseek_file(path: &Path) -> io::Result<ParsedFile> {
         };
         parse_deepseek_reader(Cursor::new(bytes), &mut parsed)?;
     } else {
-        let reader = BufReader::new(File::open(path)?.take(MAX_FILE_BYTES + 1));
+        let reader = BufReader::with_capacity(
+            JSONL_READER_CAPACITY,
+            File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
+        );
         parse_deepseek_reader(reader, &mut parsed)?;
     }
     Ok(parsed)
@@ -662,7 +712,10 @@ pub(super) fn parse_gemini_file(path: &Path) -> io::Result<ParsedFile> {
         return Ok(parsed);
     }
 
-    let reader = BufReader::new(File::open(path)?.take(MAX_FILE_BYTES + 1));
+    let reader = BufReader::with_capacity(
+        JSONL_READER_CAPACITY,
+        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
+    );
     let mut session = None;
     let mut resolver = ProjectResolver::default();
     let mut by_id = HashMap::<String, usize>::new();
@@ -725,7 +778,10 @@ pub(super) fn parse_gemini_file(path: &Path) -> io::Result<ParsedFile> {
 
 pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let reader = BufReader::new(File::open(path)?.take(MAX_FILE_BYTES + 1));
+    let reader = BufReader::with_capacity(
+        JSONL_READER_CAPACITY,
+        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
+    );
     let mut session = None;
     let mut resolver = ProjectResolver::default();
     let mut telemetry = Vec::new();

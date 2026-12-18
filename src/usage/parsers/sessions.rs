@@ -7,13 +7,17 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    extract_project_from_fields, for_each_jsonl_value, identity, label, number, push_record,
-    read_capped_bytes, resolve_project_from_path, system_time_ms, timestamp_ms,
+    JSONL_READER_CAPACITY, extract_project_from_fields, for_each_jsonl_value, identity, label,
+    number, push_record, read_capped_bytes, resolve_project_from_path, system_time_ms,
+    timestamp_ms,
 };
 use crate::usage::{
     discovery::fnv1a_64,
     project::ProjectResolver,
-    types::{Context, MAX_FILE_BYTES, MAX_RECORDS, ParsedFile, Record, RecordKind, TokenUsage},
+    types::{
+        Context, MAX_FILE_BYTES, MAX_RECORDS, MAX_STREAMING_FILE_BYTES, ParsedFile, Record,
+        RecordKind, TokenUsage,
+    },
 };
 
 pub(crate) fn droid_log_path(settings_path: &Path) -> Option<PathBuf> {
@@ -148,7 +152,10 @@ fn copilot_usage_from_obj(u: &Value) -> TokenUsage {
 
 pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let reader = BufReader::new(File::open(path)?.take(MAX_FILE_BYTES + 1));
+    let reader = BufReader::with_capacity(
+        JSONL_READER_CAPACITY,
+        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
+    );
     let fallback_session = path
         .parent()
         .and_then(|p| p.file_name())
@@ -350,7 +357,10 @@ pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
 
 pub(super) fn parse_junie_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let reader = BufReader::new(File::open(path)?.take(MAX_FILE_BYTES + 1));
+    let reader = BufReader::with_capacity(
+        JSONL_READER_CAPACITY,
+        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
+    );
     let dir_session = path
         .parent()
         .and_then(|p| p.file_name())
