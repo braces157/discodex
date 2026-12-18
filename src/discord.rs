@@ -432,11 +432,32 @@ pub(crate) fn build_activity_with_type(
     };
     truncate_in_place(&mut state, 128);
 
-    let mut activity = activity::Activity::new()
-        .name(provider)
-        .details(details)
-        .state(state)
-        .timestamps(activity::Timestamps::new().start(snapshot.started_at_ms));
+    let mut activity = if matches!(activity_type, Some(activity::ActivityType::Watching)) {
+        let mut combined = if details.is_empty() {
+            state
+        } else if state.is_empty() {
+            details
+        } else {
+            format!("{details} • {state}")
+        };
+        truncate_in_place(&mut combined, 128);
+        // Discord renders `Watching {name}` on the header and only two body lines (`details`,
+        // `state`). A ZWSP name keeps the header reading `Watching`, puts the provider on the
+        // bold first line like `Playing`, and `StatusDisplayType::Details` keeps member-list
+        // status text reading `Watching {provider}`.
+        activity::Activity::new()
+            .name("\u{200b}")
+            .details(provider)
+            .state(combined)
+            .status_display_type(activity::StatusDisplayType::Details)
+            .timestamps(activity::Timestamps::new().start(snapshot.started_at_ms))
+    } else {
+        activity::Activity::new()
+            .name(provider)
+            .details(details)
+            .state(state)
+            .timestamps(activity::Timestamps::new().start(snapshot.started_at_ms))
+    };
     if let Some(kind) = activity_type {
         activity = activity.activity_type(kind);
     }
@@ -778,7 +799,10 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(secondary["type"], 3);
-        assert_eq!(secondary["name"], "Claude Code");
+        assert_eq!(secondary["name"], "\u{200b}");
+        assert_eq!(secondary["status_display_type"], 2);
+        assert_eq!(secondary["details"], "Claude Code");
+        assert_eq!(secondary["state"], "Discodex • Rust • Editing files");
     }
 
     #[test]
