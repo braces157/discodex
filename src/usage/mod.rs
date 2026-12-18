@@ -10,6 +10,7 @@ mod types;
 mod tests;
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap},
     hash::{Hash, Hasher},
     io,
@@ -18,17 +19,20 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::provider::SessionSource;
+use crate::provider::{SessionSource, SessionStore};
 
 use self::{
     aggregate::{
         aggregate_period, collect_sorted_sessions, reconcile_claude, snapshot_live_sessions,
     },
     discovery::{collect_source, expand_sources, supported},
-    parsers::parse_source,
+    parsers::{is_zstd_path, parse_source},
     pricing::{RateIndex, load_rates},
     store::{UsageStore, anonymize_parsed_file, db_path_from_rates, opaque_source_key},
-    types::{CachedFile, MAX_FILE_BYTES, MAX_FILES, MAX_SCAN_BYTES, MAX_SCAN_RECORDS},
+    types::{
+        CachedFile, DiscoveredSource, MAX_FILE_BYTES, MAX_FILES, MAX_SCAN_BYTES, MAX_SCAN_RECORDS,
+        MAX_STREAMING_FILE_BYTES,
+    },
 };
 
 pub use self::{
@@ -40,6 +44,49 @@ pub use self::{
         UsageDay, UsageHour, UsagePeriod, UsageRow, UsageSnapshot, current_hour_start_ms,
     },
 };
+
+pub(crate) fn max_file_bytes_for(provider: &str, path: &Path, store: SessionStore) -> u64 {
+    if store == SessionStore::Sqlite {
+        return MAX_STREAMING_FILE_BYTES;
+    }
+    let is_plain_jsonl = !is_zstd_path(path)
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
+    if is_plain_jsonl
+        && matches!(
+            provider,
+            "codex"
+                | "claude-code"
+                | "antigravity"
+                | "t3-code"
+                | "deepseek-harness"
+                | "gemini-cli"
+                | "qwen-code"
+                | "copilot-cli"
+                | "junie"
+        )
+    {
+        MAX_STREAMING_FILE_BYTES
+    } else {
+        MAX_FILE_BYTES
+    }
+}
+
+/// Orders discovered sources newest-first (considering SQLite WAL / sidecar mtimes)
+/// with a deterministic `(provider, path)` tie-break so safety caps never starve
+/// recent sessions or providers sorted later alphabetically.
+pub(crate) fn ordered_candidates(
+    files: BTreeMap<(String, PathBuf), DiscoveredSource>,
+) -> Vec<((String, PathBuf), DiscoveredSource)> {
+    let mut candidates: Vec<_> = files.into_iter().collect();
+    candidates.sort_by(|(key_a, disc_a), (key_b, disc_b)| {
+        Reverse(disc_a.fingerprint.latest_modified())
+            .cmp(&Reverse(disc_b.fingerprint.latest_modified()))
+            .then_with(|| key_a.cmp(key_b))
+    });
+    candidates
+}
 
 /// Computes a deterministic 128-bit digest of all currently discovered usage sources'
 /// full fingerprints (`bytes`, `modified`, `extra_bytes`, `extra_modified`) under the same
@@ -61,9 +108,9 @@ pub fn compute_sources_fingerprint(sources: &[SessionSource]) -> Option<String> 
 
     let mut current = BTreeMap::new();
     let mut used_bytes = 0u64;
-    for (key, discovered) in files.into_iter().take(MAX_FILES) {
+    for (key, discovered) in ordered_candidates(files).into_iter().take(MAX_FILES) {
         let fp = discovered.fingerprint;
-        if fp.bytes > MAX_FILE_BYTES {
+        if fp.bytes > max_file_bytes_for(&key.0, &key.1, discovered.store) {
             continue;
         }
         used_bytes = used_bytes.saturating_add(fp.bytes);
@@ -470,14 +517,16 @@ impl UsageScanner {
             );
         }
         if files.len() > MAX_FILES {
-            base_warnings.insert(format!(
-                "Coverage capped at {MAX_FILES} files in deterministic path order."
-            ));
+            base_warnings.insert(format!("Coverage capped at {MAX_FILES} most recent files."));
         }
 
-        // Hydrate matching sources lazily in candidate order after byte/cancellation checks
-        // so scan limits and cancellation stop SQLite decoding immediately.
-        let candidates: Vec<_> = files.into_iter().take(MAX_FILES).collect();
+        // Hydrate matching sources lazily in newest-first candidate order after byte/cancellation
+        // checks so scan limits and cancellation stop SQLite decoding immediately without starving
+        // recent sessions or later providers.
+        let candidates: Vec<_> = ordered_candidates(files)
+            .into_iter()
+            .take(MAX_FILES)
+            .collect();
 
         let mut used_bytes = 0u64;
         let mut retained = BTreeSet::new();
@@ -494,19 +543,20 @@ impl UsageScanner {
                 return None;
             }
             let fingerprint = discovered.fingerprint;
-            if fingerprint.bytes > MAX_FILE_BYTES {
+            let file_limit = max_file_bytes_for(&key.0, &key.1, discovered.store);
+            if fingerprint.bytes > file_limit {
                 base_warnings.insert(format!(
                     "Coverage excludes files larger than {} MiB.",
-                    MAX_FILE_BYTES / 1024 / 1024
+                    file_limit / 1024 / 1024
                 ));
                 continue;
             }
             used_bytes = used_bytes.saturating_add(fingerprint.bytes);
             if used_bytes > MAX_SCAN_BYTES {
-                base_warnings.insert(
-                    "Coverage capped at 2 GiB of source files in deterministic path order."
-                        .to_owned(),
-                );
+                base_warnings.insert(format!(
+                    "Coverage capped at {} GiB of most recent source files.",
+                    MAX_SCAN_BYTES / (1024 * 1024 * 1024)
+                ));
                 break;
             }
             let opaque_key = opaque_source_key(&key.0, &key.1);
@@ -555,7 +605,9 @@ impl UsageScanner {
             retained_records =
                 retained_records.saturating_add(self.cache[&key].parsed.records.len());
             if retained_records > MAX_SCAN_RECORDS {
-                base_warnings.insert(format!("Coverage capped at {MAX_SCAN_RECORDS} usage/task metadata records in deterministic file order."));
+                base_warnings.insert(format!(
+                    "Coverage capped at {MAX_SCAN_RECORDS} usage/task metadata records in newest-first file order."
+                ));
                 break;
             }
             retained.insert(key);

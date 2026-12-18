@@ -2687,3 +2687,249 @@ fn store_v4_to_v5_clears_live_cache_and_preserves_archives() {
     assert_eq!(archived_summaries, 1);
     assert_eq!(archived_blobs, 1);
 }
+
+#[test]
+fn ordered_candidates_prioritizes_newest_modified_across_providers_and_wal() {
+    use std::time::Duration;
+
+    let t1 = UNIX_EPOCH + Duration::from_secs(1_000);
+    let t2 = UNIX_EPOCH + Duration::from_secs(2_000);
+    let t3 = UNIX_EPOCH + Duration::from_secs(3_000);
+    let t4 = UNIX_EPOCH + Duration::from_secs(4_000);
+
+    let mut files = BTreeMap::new();
+    let insert = |files: &mut BTreeMap<(String, PathBuf), DiscoveredSource>,
+                  provider: &str,
+                  path: &str,
+                  store: SessionStore,
+                  modified: Option<SystemTime>,
+                  extra_modified: Option<SystemTime>| {
+        files.insert(
+            (provider.to_owned(), PathBuf::from(path)),
+            DiscoveredSource {
+                fingerprint: types::Fingerprint {
+                    bytes: 128,
+                    modified,
+                    extra_bytes: 0,
+                    extra_modified,
+                },
+                root: PathBuf::from("root"),
+                store,
+            },
+        );
+    };
+
+    insert(
+        &mut files,
+        "antigravity",
+        "a/old.jsonl",
+        SessionStore::LogFiles,
+        Some(t1),
+        None,
+    );
+    insert(
+        &mut files,
+        "codex",
+        "2026/04/old.jsonl",
+        SessionStore::LogFiles,
+        Some(t1),
+        None,
+    );
+    insert(
+        &mut files,
+        "codex",
+        "2026/12/today.jsonl",
+        SessionStore::LogFiles,
+        Some(t3),
+        None,
+    );
+    insert(
+        &mut files,
+        "t3-code",
+        "recent/transcript.jsonl",
+        SessionStore::LogFiles,
+        Some(t4),
+        None,
+    );
+    insert(
+        &mut files,
+        "zcode",
+        "db/zcode.sqlite",
+        SessionStore::Sqlite,
+        Some(t1),
+        Some(t2),
+    );
+    insert(
+        &mut files,
+        "codex",
+        "2026/01/no-mtime.jsonl",
+        SessionStore::LogFiles,
+        None,
+        None,
+    );
+
+    let ordered: Vec<(String, PathBuf)> = ordered_candidates(files)
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            (
+                "t3-code".to_owned(),
+                PathBuf::from("recent/transcript.jsonl")
+            ),
+            ("codex".to_owned(), PathBuf::from("2026/12/today.jsonl")),
+            ("zcode".to_owned(), PathBuf::from("db/zcode.sqlite")),
+            ("antigravity".to_owned(), PathBuf::from("a/old.jsonl")),
+            ("codex".to_owned(), PathBuf::from("2026/04/old.jsonl")),
+            ("codex".to_owned(), PathBuf::from("2026/01/no-mtime.jsonl")),
+        ]
+    );
+}
+
+#[test]
+fn streaming_file_size_limit_exceeds_buffered_limit_for_plain_jsonl_and_sqlite() {
+    assert_eq!(
+        max_file_bytes_for(
+            "codex",
+            Path::new("rollout-2026-12-13.jsonl"),
+            SessionStore::LogFiles,
+        ),
+        MAX_STREAMING_FILE_BYTES
+    );
+    assert_eq!(
+        max_file_bytes_for("zcode", Path::new("zcode.sqlite"), SessionStore::Sqlite,),
+        MAX_STREAMING_FILE_BYTES
+    );
+    assert_eq!(
+        max_file_bytes_for(
+            "codex",
+            Path::new("rollout-2026-12-13.jsonl.zstd"),
+            SessionStore::LogFiles,
+        ),
+        MAX_FILE_BYTES
+    );
+    assert_eq!(
+        max_file_bytes_for(
+            "gemini-cli",
+            Path::new("chats/session.json"),
+            SessionStore::JsonLineSnapshot,
+        ),
+        MAX_FILE_BYTES
+    );
+    assert_eq!(
+        max_file_bytes_for(
+            "gemini-cli",
+            Path::new("chats/session.jsonl"),
+            SessionStore::JsonLineSnapshot,
+        ),
+        MAX_STREAMING_FILE_BYTES
+    );
+    const { assert!(MAX_STREAMING_FILE_BYTES > MAX_FILE_BYTES) };
+    const { assert!(MAX_SCAN_BYTES >= 16 * 1024 * 1024 * 1024) };
+}
+
+#[test]
+fn codex_prefilter_skips_response_items_and_preserves_usage_and_malformed_warnings() {
+    let f = Fixture::new();
+    let path = f.0.join("rollout-prefilter.jsonl");
+    let mut file = fs::File::create(&path).unwrap();
+    // Standard Codex timestamp-first response_item (including text that mentions token_count)
+    writeln!(
+        file,
+        r#"{{"timestamp":"2026-12-19T01:00:00Z","type":"session_meta","payload":{{"id":"sess-pre","timestamp":"2026-12-19T01:00:00Z"}}}}"#
+    )
+    .unwrap();
+    writeln!(
+        file,
+        r#"{{"timestamp":"2026-12-19T01:00:01Z","type":"turn_context","payload":{{"model":"codex/gpt-6.3-astra","effort":"high"}}}}"#
+    )
+    .unwrap();
+    writeln!(
+        file,
+        r#"{{"timestamp":"2026-12-19T01:00:02Z","type":"response_item","payload":{{"type":"function_call_output","output":"mentioning token_count in stdout"}}}}"#
+    )
+    .unwrap();
+    writeln!(
+        file,
+        r#"{{"timestamp":"2026-12-19T01:00:03Z","type":"event_msg","payload":{{"type":"agent_message","message":"irrelevant chatter"}}}}"#
+    )
+    .unwrap();
+    // Alphabetical key ordering (as produced by serde_json::json!) still matches
+    writeln!(file, "{}", total("2026-12-19T01:00:04Z", 12_000, 345)).unwrap();
+    // Truncated trailing write must still trigger malformed warning
+    writeln!(
+        file,
+        r#"{{"timestamp":"2026-12-19T01:00:05Z","type":"event_msg""#
+    )
+    .unwrap();
+
+    let snapshot = f.scanner(Provider::Codex).scan();
+    assert_eq!(snapshot.rows.len(), 1);
+    assert_eq!(snapshot.rows[0].model, "codex/gpt-6.3-astra");
+    assert_eq!(snapshot.rows[0].input_tokens, Some(12_000));
+    assert_eq!(snapshot.rows[0].output_tokens, Some(345));
+    assert!(
+        snapshot.warnings.iter().any(|w| w.contains("malformed")),
+        "expected malformed warning for truncated trailing line: {:?}",
+        snapshot.warnings
+    );
+}
+
+#[test]
+fn antigravity_prefilter_preserves_project_and_planner_usage() {
+    let f = Fixture::new();
+    let repo = f.0.join("MyAgProject");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let transcript =
+        f.0.join("conv-pre")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let mut file = fs::File::create(&transcript).unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({
+            "type": "USER_INPUT",
+            "cwd": repo.to_string_lossy(),
+            "created_at": "2026-12-19T01:00:00Z"
+        })
+    )
+    .unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({
+            "type": "GENERIC",
+            "payload": "huge tool output skipped after project resolved",
+            "created_at": "2026-12-19T01:00:01Z"
+        })
+    )
+    .unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({
+            "type": "PLANNER_RESPONSE",
+            "step_index": 1,
+            "model": "gemini-4-neon-high",
+            "input_tokens": 500,
+            "cache_read_tokens": 1_500,
+            "output_tokens": 200,
+            "created_at": "2026-12-19T01:00:02Z"
+        })
+    )
+    .unwrap();
+
+    let snapshot = f.scanner(Provider::Antigravity).scan();
+    assert_eq!(snapshot.rows.len(), 1);
+    assert_eq!(snapshot.rows[0].model, "gemini-4-neon-high");
+    assert_eq!(snapshot.rows[0].input_tokens, Some(2_000));
+    assert_eq!(snapshot.rows[0].cached_input_tokens, Some(1_500));
+    assert_eq!(snapshot.rows[0].output_tokens, Some(200));
+    assert_eq!(snapshot.projects.len(), 1);
+    assert_eq!(snapshot.projects[0].project, "MyAgProject");
+}
