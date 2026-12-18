@@ -23,6 +23,14 @@ cache_write_per_million = 10.0
 
 [[rates]]
 provider = "codex"
+model = "gpt-6.2-sol"
+input_per_million = 2.0
+cached_input_per_million = 0.1
+output_per_million = 10.0
+cache_write_per_million = 2.5
+
+[[rates]]
+provider = "codex"
 model = "gpt-6.1-sol"
 input_per_million = 2.0
 cached_input_per_million = 0.1
@@ -84,6 +92,14 @@ input_per_million = 0.2
 cached_input_per_million = 0.02
 output_per_million = 1.2
 cache_write_per_million = 0.25
+
+[[rates]]
+provider = "codex"
+model = "gpt-5.5"
+input_per_million = 5.0
+cached_input_per_million = 0.5
+output_per_million = 30.0
+cache_write_per_million = 5.0
 
 [[rates]]
 provider = "codex"
@@ -347,6 +363,13 @@ cached_input_per_million = 0.1
 output_per_million = 5.0
 cache_write_per_million = 1.25
 cache_write_1h_per_million = 2.0
+
+[[rates]]
+provider = "gemini-cli"
+model = "gemini-helium"
+input_per_million = 1.5
+cached_input_per_million = 0.075
+output_per_million = 7.5
 
 [[rates]]
 provider = "gemini-cli"
