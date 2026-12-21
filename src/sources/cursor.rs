@@ -229,8 +229,6 @@ fn parts_of(value: &Value) -> Vec<Part<'_>> {
                         }
                     }
                     "tool_result" => parts.push(Part::ToolResult),
-                    // A block without a type is only understood when it is
-                    // unambiguously a text or a tool call.
                     "" => {
                         if let Some(text) = item.get("text").and_then(Value::as_str) {
                             parts.push(Part::Text(text));
@@ -364,7 +362,6 @@ fn record_timestamp_ms(value: &Value) -> Option<i64> {
     })
 }
 
-/// Only trust a leading IDE timestamp block, never a timestamp within the prompt.
 fn timestamp_block_ms(text: &str) -> Option<i64> {
     let trimmed = text.trim_start();
     let rest = trimmed.strip_prefix("<timestamp>")?;
@@ -386,7 +383,6 @@ fn parse_timestamp_text(text: &str) -> Option<i64> {
     parse_locale_timestamp(text)
 }
 
-/// Parse `Sunday, Jul 26, 2026, 1:06 PM (UTC+3)`.
 fn parse_locale_timestamp(text: &str) -> Option<i64> {
     let trimmed = text.trim();
     let open = trimmed.rfind('(')?;
@@ -452,7 +448,6 @@ fn parse_locale_timestamp(text: &str) -> Option<i64> {
         .map(|time| time.timestamp_millis())
 }
 
-/// Split `1:06 PM` into the clock and the half of the day.
 fn split_meridiem(text: &str) -> Option<(&str, bool)> {
     let trimmed = text.trim();
     let (clock, meridiem) = trimmed.rsplit_once(' ')?;
@@ -466,7 +461,6 @@ fn split_meridiem(text: &str) -> Option<(&str, bool)> {
     None
 }
 
-/// Turn `UTC+3`, `UTC+03:00` or `GMT-5` into a RFC 3339 offset.
 fn normalize_offset(text: &str) -> Option<String> {
     let upper = text.trim().to_ascii_uppercase();
     let rest = upper

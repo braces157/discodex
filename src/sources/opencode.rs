@@ -137,8 +137,6 @@ pub(crate) fn poll_connection(
     let mut events = Vec::new();
     let mut cache: HashMap<String, Option<SessionInfo>> = HashMap::new();
 
-    // The durable event log is the primary source; the message projection is
-    // only read when the log does not exist.
     if !poll_event_log(connection, &mut cache, seen, &mut events) {
         poll_messages(connection, &mut cache, seen, &mut events);
     }
@@ -146,7 +144,6 @@ pub(crate) fn poll_connection(
     events
 }
 
-/// Return false if the event log or its type column is missing so polling can use messages.
 fn poll_event_log(
     connection: &Connection,
     cache: &mut HashMap<String, Option<SessionInfo>>,
@@ -506,8 +503,6 @@ fn record_events(
                 None => events.push(ParsedEvent::ToolFinished),
             }
         }
-        // "session.created" needs no event of its own: the workspace and the
-        // model are reported with the first row of the session.
         _ => {}
     }
 
@@ -535,7 +530,6 @@ fn push_session_facts(
     }
 }
 
-/// Prefer the session row, then session.created, then an absolute tool path.
 fn session_workspace(data: &Value, info: Option<&SessionInfo>) -> Option<(String, String)> {
     if let Some(directory) = info
         .and_then(|info| info.directory.clone())
@@ -884,7 +878,6 @@ mod tests {
         assert!(!found.contains(&root.join("opencode.db-shm")));
         assert!(!found.contains(&root.join("unrelated.db")));
 
-        // A root that does not exist yields nothing.
         assert!(databases(&root.join("missing")).is_empty());
 
         let _ = std::fs::remove_dir_all(&root);

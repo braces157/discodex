@@ -183,15 +183,12 @@ fn tool_result_event(block: &Value) -> Vec<ParsedEvent> {
     if let Some(call_id) = call_id_of_result(block).and_then(sanitize_id) {
         return vec![ParsedEvent::TrackedToolFinished { call_id }];
     }
-    // Without a call id the call cannot be paired. It is still reported when
-    // the record carries a result payload; a bare record carries no activity.
     if has_result_payload(block) {
         return vec![ParsedEvent::ToolFinished];
     }
     Vec::new()
 }
 
-/// Droid names such as ApplyPatch and Execute need mapping before classification.
 fn tool_activity(name: &str, input: &Value) -> ToolActivity {
     let command = input
         .get("command")

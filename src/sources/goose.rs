@@ -104,7 +104,6 @@ pub(crate) fn poll_connection(
     events
 }
 
-/// Fall back to messages alone if the session join fails after a schema change.
 fn read_rows(connection: &Connection) -> Option<Vec<MessageRow>> {
     query_joined(connection).or_else(|| query_split(connection))
 }
@@ -126,8 +125,6 @@ fn query_joined(connection: &Connection) -> Option<Vec<MessageRow>> {
     let mut out = Vec::new();
     while let Some(row) = rows.next().ok()? {
         let session = session_row(row);
-        // The joined query fixes the column order, so the content is read by
-        // index here and by name in the fallback query.
         let content = column_json(row, 3);
         if let Some(message) = message_row(row, Some(session), content) {
             out.push(message);
@@ -258,8 +255,6 @@ fn row_events(row: &MessageRow, seen: &mut HashSet<String>) -> Vec<ParsedEvent> 
                 if base_tool_name(name).eq_ignore_ascii_case("final_output")
                     && let Some(id) = id.as_deref()
                 {
-                    // The final answer tool closes the turn; remember the call
-                    // so that its response can end the conversation.
                     seen.insert(format!("final:{}:{}", row.session_id, id));
                 }
                 match id {
@@ -321,7 +316,6 @@ fn tool_activity(name: &str, arguments: Option<&Value>) -> ToolActivity {
     ToolActivity::with_file(label, file)
 }
 
-/// The tool name without the extension namespace (`developer__shell`).
 fn base_tool_name(name: &str) -> &str {
     match name.rsplit_once("__") {
         Some((_, base)) if !base.is_empty() => base,

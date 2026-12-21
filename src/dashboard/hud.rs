@@ -157,10 +157,6 @@ enum HudMode {
     Tucking,
 }
 
-/// Asymmetric debounce filter for resting HUD suppression.
-/// Immediate fullscreen/presentation hides at once; transient candidates (`GUI_INMOVESIZE`,
-/// `QUNS_BUSY`) must stay asserted for `HUD_SUPPRESS_ONSET_MS` so brief titlebar clicks or
-/// single-sample shell glitches never blink the bar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct HudSuppressionFilter {
     hidden: bool,
@@ -542,11 +538,9 @@ impl HudView {
         self.mode = HudMode::Resting;
         self.peek_mode = false;
         self.show_recent_done = false;
-        // Completed rows belong to the peek only. A snapshot may not change again.
         self.rows.retain(|row| row.kind != HudKind::Done);
         self.dwell_progress = 0.0;
         self.lip_w.snap_to(HUD_BAR_W);
-        // Disarm dwell tracker until cursor leaves top edge so it won't bounce back open.
         self.dwell.tick(
             false,
             false,
@@ -595,7 +589,6 @@ impl HudView {
             }
         }
 
-        // Advance from wall time, so delayed ticks never build up a queue of frames.
         if self.pet.is_some() && matches!(self.mode, HudMode::Compact | HudMode::Expanded) {
             let frame = self.current_pet_frame();
             if frame != self.pet_frame {
@@ -814,20 +807,17 @@ mod tests {
             transient_candidate: false,
         };
 
-        // Brief titlebar click or single-sample QUNS_BUSY blip (< 200ms) never hides the bar.
         assert!(!filter.update(transient, 1_000));
         assert!(filter.is_pending_or_hidden());
         assert!(!filter.update(transient, 1_100));
         assert!(!filter.update(clear, 1_180));
         assert!(!filter.is_pending_or_hidden());
 
-        // Repeated short pulses must not accumulate across clear gaps.
         assert!(!filter.update(transient, 1_300));
         assert!(!filter.update(clear, 1_420));
         assert!(!filter.update(transient, 1_500));
         assert!(!filter.update(clear, 1_650));
 
-        // Sustained window move/size drag (>= 200ms) hides cleanly and recovers immediately.
         assert!(!filter.update(transient, 2_000));
         assert!(!filter.update(transient, 2_199));
         assert!(filter.update(transient, 2_200));
@@ -835,13 +825,10 @@ mod tests {
         assert!(!filter.update(clear, 2_700));
         assert!(!filter.is_pending_or_hidden());
 
-        // Unambiguous D3D fullscreen or presentation mode hides immediately without onset lag.
         assert!(filter.update(fullscreen, 3_000));
-        // Downgrading directly to a transient signal keeps it hidden without a visible flash.
         assert!(filter.update(transient, 3_100));
         assert!(!filter.update(clear, 3_200));
 
-        // Reset clears both hidden and pending states.
         assert!(filter.update(fullscreen, 4_000));
         filter.reset();
         assert!(!filter.hidden);
@@ -917,7 +904,6 @@ mod tests {
             ]
         );
 
-        // Outside an auto-peek, completed runs do not linger in active HUD rows.
         let idle_snap = LiveAgentSnapshot {
             updated_at_ms: 10_000,
             active: vec![],

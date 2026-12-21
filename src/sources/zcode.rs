@@ -77,7 +77,6 @@ fn poll_connection_at(
         completions: Vec::new(),
     };
 
-    // A missing table must not prevent the other tables from being polled.
     let turns_ok = poll.poll_turns(connection);
     let models_ok = poll.poll_models(connection);
     let parts_ok = poll.poll_tool_parts(connection);
@@ -133,8 +132,6 @@ fn load_sessions(connection: &Connection) -> (HashMap<String, String>, HashSet<S
     (map, subagents)
 }
 
-// Skip malformed records, but discard the whole batch on a SQLite read error
-// so a later poll can retry it without partially advancing the seen keys.
 fn read_records<T>(
     stmt: &mut rusqlite::Statement<'_>,
     parse: impl Fn(&rusqlite::Row<'_>) -> Option<T>,
@@ -288,7 +285,6 @@ impl Poll<'_> {
             let thinking = status_lower == "running"
                 && (!self.initial_poll || self.is_fresh_for_bootstrap(started_at))
                 && !self.session_turn_is_closed(&session_id, started_at);
-            // Bootstrap emits metadata before the model. Live updates reverse that order.
             if thinking && self.initial_poll {
                 self.emit_session_metadata(&session_id);
             }
@@ -523,7 +519,6 @@ mod tests {
         let conn = create_test_db(&db);
 
         let base_now = 1_795_920_000_000_i64;
-        // Historical completed turn before Discodex starts must not activate presence.
         conn.execute(
             "INSERT INTO session VALUES ('s-old', 'C:/secret/old-repo', NULL, ?1, ?1)",
             [base_now - 3_600_000],
@@ -542,7 +537,6 @@ mod tests {
         }
         assert!(state.selected_presence().is_none());
 
-        // New live turn starts with model + tool call carrying private command/content.
         conn.execute(
             "INSERT INTO session VALUES ('s-live', ?1, NULL, ?2, ?2)",
             rusqlite::params![env!("CARGO_MANIFEST_DIR"), base_now + 1_000],
@@ -613,7 +607,6 @@ mod tests {
         assert_eq!(snap.current_language.as_deref(), Some("Rust"));
         assert_eq!(snap.started_at_ms, base_now + 1_000);
 
-        // Tool completes -> Thinking, then turn completes -> idle.
         conn.execute(
             "UPDATE part SET time_updated = ?1, data = ?2 WHERE id = 'p-1'",
             rusqlite::params![
@@ -664,7 +657,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("db.sqlite");
 
-        // 1. Failed bootstrap when `part` table is missing must NOT set BOOTSTRAP_MARKER.
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch(
             "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL, path TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
@@ -677,7 +669,6 @@ mod tests {
         let _ = poll_at(&db, &mut seen, base_now);
         assert!(!seen.contains(BOOTSTRAP_MARKER));
 
-        // Now add `part` with historical step-start; bootstrap still suppresses it.
         conn.execute_batch(
             "CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
         )
@@ -694,7 +685,6 @@ mod tests {
         assert!(seen.contains(BOOTSTRAP_MARKER));
         assert!(state.selected_presence().is_none());
 
-        // 2. Turn starts, emits step-start, and completes in the same poll -> stays idle.
         conn.execute(
             "INSERT INTO session VALUES ('s1', ?1, NULL, ?2, ?2)",
             rusqlite::params![env!("CARGO_MANIFEST_DIR"), base_now + 1_000],
@@ -720,7 +710,6 @@ mod tests {
         }
         assert!(state.selected_presence().is_none());
 
-        // 3. Model switch-back A -> A -> B -> A emits [A, B, A].
         conn.execute(
             "INSERT INTO model_usage VALUES ('mu-1', 's1', 'GLM-5.3-Flash', 'max', 'completed', ?1)",
             [base_now + 2_100],
@@ -757,7 +746,6 @@ mod tests {
             ]
         );
 
-        // 4. Older turn completes and newer turn starts in the same poll -> stays active.
         conn.execute(
             "INSERT INTO turn_usage VALUES ('s1', 't-prev', 'completed', ?1, ?2)",
             [base_now + 3_100, base_now + 3_200],

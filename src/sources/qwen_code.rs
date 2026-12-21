@@ -184,8 +184,6 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
         _ => {}
     }
 
-    // The workspace is only announced together with real activity, so a
-    // bookkeeping record never creates a presence of its own.
     if events.is_empty() {
         return events;
     }
@@ -208,7 +206,6 @@ fn session_metadata(value: &Value) -> Option<ParsedEvent> {
     })
 }
 
-/// Ignore workspaces that live inside the harness' own storage directory.
 fn is_internal_path(path: &str) -> bool {
     path.split(['\\', '/'])
         .any(|segment| segment.eq_ignore_ascii_case(".qwen"))
@@ -264,7 +261,6 @@ fn canonical_tool_name(name: &str) -> &str {
     }
 }
 
-/// Route project searches through grep because the shared classifier checks search first.
 fn label_name(canonical: &str) -> &str {
     match canonical {
         "grep_search" => "grep",

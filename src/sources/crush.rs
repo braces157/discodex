@@ -226,7 +226,6 @@ fn parts_column(row: &rusqlite::Row<'_>, index: usize) -> Option<Value> {
     }
 }
 
-/// Skip zstd frames until the adapter supports compressed parts.
 fn is_compressed(row: &rusqlite::Row<'_>, index: usize) -> bool {
     match row.get_ref(index) {
         Ok(rusqlite::types::ValueRef::Blob(bytes)) => bytes.starts_with(&ZSTD_MAGIC),
@@ -372,7 +371,6 @@ fn row_events(
     events
 }
 
-/// Crush writes both flat parts and nested `{type, data}` records.
 fn part_data(part: &Value) -> Option<&Value> {
     match part.get("data") {
         Some(data @ Value::Object(_)) => Some(data),
@@ -672,7 +670,6 @@ mod tests {
             ]
         );
 
-        // The same rows are never reported twice.
         assert!(poll(&database, &mut seen).is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -981,7 +978,6 @@ mod tests {
             ]
         );
 
-        // A model id that is not a model id is dropped.
         assert_eq!(sanitize_id("gpt 5 codex"), None);
         assert_eq!(sanitize_id("claude-sonnet-4-5\nPRIVATE"), None);
         assert_eq!(sanitize_id(""), None);

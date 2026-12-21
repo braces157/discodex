@@ -199,8 +199,6 @@ fn tool_file(payload: &Value) -> Option<String> {
             .and_then(Value::as_str)
     })?;
 
-    // Only the path is handed to the helper, so the file body, the diff and
-    // the reason of the tool can never be read.
     let holder = serde_json::json!({ "path": path });
     extract_file_basename(&holder)
 }

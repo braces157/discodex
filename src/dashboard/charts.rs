@@ -372,7 +372,6 @@ fn prepare_chart(params: &ChartParams<'_>) -> (PlotCanvasSpec, ChartSummary) {
     let point_count = points.len();
     let values: Vec<Option<f64>> = points.iter().map(|p| p.value(params.metric)).collect();
     let area_layers = build_area_layers(points, params);
-    // Keep one aggregate scale across plot curves, readouts, Y-axis rail, and cursor spring
     let max_raw = values.iter().flatten().copied().fold(0.0_f64, f64::max);
     let max_scale = compute_nice_scale(max_raw);
     let total: f64 = values.iter().flatten().sum();

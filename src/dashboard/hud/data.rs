@@ -253,7 +253,6 @@ pub(super) fn merge_recent_history(
     recent.extend(usage_recent.iter().cloned());
 
     recent.sort_by_key(|b| std::cmp::Reverse(b.last_seen_ms));
-    // Keep distinct recent entries (avoid showing back-to-back duplicate runs for same project).
     let mut deduped: Vec<HudRecentItem> = Vec::new();
     for item in recent {
         let dup = deduped.iter().any(|existing| {

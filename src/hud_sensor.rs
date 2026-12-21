@@ -113,8 +113,6 @@ fn should_resume(message: bool, since_poll: Duration, since_resume: Duration) ->
 }
 
 fn stop_child(mut child: Child) {
-    // Only terminate the process we spawned, even if its window disappeared
-    // or the graphics thread stopped pumping WM_CLOSE.
     let start = Instant::now();
     loop {
         if !matches!(child.try_wait(), Ok(None)) {
@@ -318,14 +316,12 @@ mod tests {
 
     #[test]
     fn hot_zone_matches_top_center_bezel_only() {
-        // 1920x1080 primary monitor: center x = 960, hot zone x in [820, 1100], y in [0, 6]
         assert!(is_in_hot_zone(960, 0, 0, 0, 1920));
         assert!(is_in_hot_zone(820, 6, 0, 0, 1920));
         assert!(is_in_hot_zone(1100, 3, 0, 0, 1920));
         assert!(!is_in_hot_zone(819, 0, 0, 0, 1920));
         assert!(!is_in_hot_zone(1101, 0, 0, 0, 1920));
         assert!(!is_in_hot_zone(960, 7, 0, 0, 1920));
-        // Secondary monitor shifted right: [1920, 3840), top = 0 -> center = 2880
         assert!(is_in_hot_zone(2880, 2, 1920, 0, 3840));
         assert!(!is_in_hot_zone(2000, 2, 1920, 0, 3840));
     }
@@ -354,12 +350,10 @@ mod tests {
     fn suppression_and_open_hud_prevent_triggers() {
         let mut tracker = EdgeDwellTracker::new();
         assert!(!tracker.tick(true, false, false, 1_000, 480));
-        // Mouse drag / fullscreen resets dwell.
         assert!(!tracker.tick(true, true, false, 1_400, 480));
         assert!(!tracker.tick(true, false, false, 1_600, 480));
         assert!(tracker.tick(true, false, false, 2_080, 480));
 
-        // Open HUD disarms until user leaves edge.
         assert!(!tracker.tick(true, false, true, 5_000, 480));
         assert!(!tracker.tick(true, false, false, 6_000, 480));
         assert!(!tracker.tick(false, false, false, 6_100, 480));

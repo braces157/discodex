@@ -391,10 +391,6 @@ fn cline_label(name: &str, command: &str) -> &'static str {
     }
 }
 
-/// Reduce a tool name to its letters and digits.
-///
-/// `read_files`, `readFiles` and `readFile` all become `readfiles`, so the
-/// SDK and the legacy vocabulary share one table.
 fn normalize_tool_name(name: &str) -> String {
     name.chars()
         .filter(|character| character.is_ascii_alphanumeric())
@@ -535,7 +531,6 @@ fn message_timestamp_ms(message: &Value) -> Option<i64> {
     None
 }
 
-/// Keep raw paths and model IDs out of the seen keys.
 fn fingerprint(text: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.as_bytes() {
@@ -551,7 +546,6 @@ mod tests {
 
     const PROJECT_ROOT: &str = "C:\\Users\\me\\Documents\\Discodex";
 
-    /// A redacted transcript in the shape upstream Cline 4 writes.
     fn transcript() -> Value {
         serde_json::json!({
             "version": 1,
@@ -625,7 +619,6 @@ mod tests {
         })
     }
 
-    /// A redacted manifest in the shape upstream Cline 4 writes.
     fn manifest() -> Value {
         serde_json::json!({
             "version": 1,

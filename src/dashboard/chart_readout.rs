@@ -13,7 +13,6 @@ use super::{
     },
 };
 
-/// Formats Y-axis tick values so adjacent ticks stay distinct even on small scales.
 fn format_axis_tick(metric: Metric, v: f64) -> String {
     if metric != Metric::Cost && v > 0.0 && v < 10.0 && (v - v.round()).abs() > 1e-4 {
         format!("{v:.1}")
@@ -134,7 +133,6 @@ pub fn render_y_axis_rail(metric: Metric, spec: &PlotCanvasSpec) -> gpui::Div {
         )
     });
 
-    // Exact pixel alignment with the plot's horizontal gridlines (100%, 50%, 0%)
     let ticks: [(f64, String, u32); 3] = [
         (
             max_scale,

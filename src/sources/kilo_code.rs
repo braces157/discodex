@@ -47,10 +47,6 @@ const SESSION_LIMIT: i64 = 200;
 
 const MAX_BASENAME: usize = 128;
 
-/// The queries that read the durable event log.
-///
-/// The first one that the database accepts is used, so a renamed column or a
-/// different row order does not stop the adapter.
 const EVENT_QUERIES: &[&str] = &[
     "SELECT * FROM event ORDER BY rowid DESC LIMIT ?",
     "SELECT * FROM event ORDER BY seq DESC LIMIT ?",
@@ -199,9 +195,6 @@ pub(crate) fn poll_connection(
 ) -> Vec<StoreEvent> {
     let sessions = read_sessions(connection);
 
-    // The durable event log is the canonical source. The message stream is
-    // only read when the log is missing or empty, so that a single action is
-    // never reported twice.
     let records = read_event_records(connection)
         .filter(|records| !records.is_empty())
         .or_else(|| read_message_records(connection))
@@ -231,8 +224,6 @@ pub(crate) fn poll_connection(
         }
         rows.sort_by_key(|row| row.seq);
 
-        // The facts of the conversation come first, so the presence knows the
-        // workspace before the first action is reported.
         if let Some(info) = sessions.get(&session_id) {
             events.extend(session_events(&session_id, info, seen));
         }
@@ -291,7 +282,6 @@ fn session_events(
     events
 }
 
-/// Session titles and slugs contain prompts.
 fn read_sessions(connection: &Connection) -> HashMap<String, SessionInfo> {
     let mut sessions = HashMap::new();
     let Some(mut statement) = prepare_first(connection, SESSION_QUERIES) else {
@@ -781,8 +771,6 @@ fn file_basename(name: &str, input: Option<&Value>) -> Option<String> {
         let Some(path) = input.get(key).and_then(Value::as_str) else {
             continue;
         };
-        // Only the path is handed to the helper, so the body of the file, the
-        // diff and the reason of the tool can never be read.
         let holder = serde_json::json!({ "path": path });
         let Some(base) = extract_file_basename(&holder) else {
             continue;
@@ -795,7 +783,6 @@ fn file_basename(name: &str, input: Option<&Value>) -> Option<String> {
     None
 }
 
-/// Hash tool state without including message content in the key.
 fn message_signature(data: &Value) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(items) = data.get("content").and_then(Value::as_array) {
@@ -955,7 +942,6 @@ mod tests {
             .expect("insert message");
     }
 
-    /// A realistic slice of one turn of a Kilo session.
     fn write_turn(connection: &Connection, session: &str) {
         insert_event(
             connection,

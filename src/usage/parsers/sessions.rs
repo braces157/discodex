@@ -604,7 +604,6 @@ fn parse_aider_tokens_line(rest: &str) -> Option<TokenUsage> {
             cache_write = parse_aider_count(num);
             current.clear();
         } else {
-            // Only keep `current` across a comma if it is a pure numeric thousands prefix (e.g. "5" before "244 sent").
             let is_numeric_prefix = !p.is_empty()
                 && p.len() <= 24
                 && p.bytes().all(|b| b.is_ascii_digit() || b == b',');

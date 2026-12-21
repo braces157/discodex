@@ -63,7 +63,6 @@ impl Render for HudView {
                 .into_any_element();
         }
 
-        // Shrink transparent canvas back to compact strip once collapse morph settles.
         if self.mode == HudMode::Compact
             && !h_moving
             && self.last_window_h > HUD_COMPACT_WIN_H + 1.0
@@ -201,7 +200,6 @@ impl HudView {
             .map(|row| row.kind)
             .chain(self.rows.is_empty().then_some(HudKind::Idle));
         let segments = kinds.map(|kind| {
-            // Only a request for input pulses. Background work stays steady.
             let alpha = match kind {
                 HudKind::Input => 211.0 + 43.0 * (t_secs * 2.8).sin(),
                 HudKind::Waiting => 175.0,
@@ -216,7 +214,6 @@ impl HudView {
                 .bg(rgba(with_alpha(kind.accent(), alpha)))
         });
 
-        // A one-pixel dark rim keeps the colors legible over light title bars.
         div().w_full().flex().items_start().justify_center().child(
             div()
                 .mt(px(HUD_BAR_TOP))

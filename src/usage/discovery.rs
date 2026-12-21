@@ -385,7 +385,6 @@ impl Discovery<'_> {
             ));
             return ordered;
         };
-        // Keep one extra entry so traversal reports when it hits the cap.
         let limit = MAX_ENTRIES.saturating_sub(*self.entries) + 1;
         for entry in children {
             let Ok(entry) = entry else {
@@ -431,7 +430,6 @@ impl Discovery<'_> {
                     continue;
                 }
                 if kind.is_dir() && !should_skip_dir(provider, &path) {
-                    // Probe transcripts directly to skip large generated artifact trees.
                     if let Some(transcript) = transcript_path(provider, &path, depth) {
                         if let Ok(meta) = fs::metadata(&transcript)
                             && meta.is_file()

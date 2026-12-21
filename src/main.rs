@@ -90,7 +90,6 @@ fn log_line(msg: &str) {
             .append(true)
             .open(path)
         {
-            // One append per record so the tray and its HUD don't interleave timestamps.
             let line = format!("[{}] [pid={}] {msg}\n", now_ms(), std::process::id());
             let _ = f.write_all(line.as_bytes());
         }
@@ -242,8 +241,6 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let action = parse_cli_action(std::env::args().skip(1));
     match action {
         CliAction::Recover => {
-            // A clean exit removes the per-session PID file. Only recover a lost
-            // tray, never undo Exit, a disabled startup entry, or a new install.
             if instance::is_running()
                 || instance::read_tray_pid().is_none()
                 || !config::startup_matches_current_exe()
@@ -621,7 +618,6 @@ impl Worker {
         }
 
         watches.register_roots(&mut self.ingestion, true);
-        // A deleted session must not become a completion when its deadline is due.
         self.ingestion
             .prune_deleted_log_sessions(&mut self.activity);
         self.activity.expire_terminal_candidates(now);

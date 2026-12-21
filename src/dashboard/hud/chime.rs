@@ -95,7 +95,6 @@ mod tests {
         let data_len = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
         assert_eq!(wav.len(), 44 + data_len);
         assert!(data_len > 10_000);
-        // Ensure audible non-zero samples without clipping.
         let peak = wav[44..]
             .as_chunks::<2>()
             .0

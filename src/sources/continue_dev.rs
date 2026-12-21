@@ -265,7 +265,6 @@ fn report_tool(
     }
 
     if terminal {
-        // A call that was never seen running must not report a finish.
         if !seen.contains(&start_key) || seen.contains(&end_key) {
             return;
         }

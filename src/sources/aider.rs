@@ -220,7 +220,6 @@ fn is_token_report(text: &str) -> bool {
     is_count(sent) && is_count(received)
 }
 
-/// Aider groups thousands with commas.
 fn is_count(text: &str) -> bool {
     let text = text.trim().trim_matches(',').trim();
     !text.is_empty()

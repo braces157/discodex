@@ -161,8 +161,6 @@ mod tests {
             ]
         );
 
-        // The wire names of Amp are mapped by the shared classifier, the tool
-        // name is never used as a label of its own.
         for (tool, label) in [
             ("Read", "Reading project files"),
             ("edit_file", "Editing files"),

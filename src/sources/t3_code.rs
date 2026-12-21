@@ -20,17 +20,12 @@ use crate::events::{
     parse_steps_array, project_name, timestamp_ms,
 };
 
-/// Maximum orchestration events read per batch.
 const ROW_LIMIT: i64 = 200;
 
-/// Maximum incremental batches drained in a single poll.
 const MAX_BATCHES_PER_POLL: usize = 50;
 
-/// Orchestration event tables in priority order.
 const EVENT_TABLES: &[&str] = &["orchestration_events", "orchestration_v2_events"];
 
-/// Ignore historical events older than 15 minutes during cold startup so a
-/// crashed or force-closed run never surfaces as live presence.
 const STALE_BOOTSTRAP_MS: i64 = 900_000;
 
 /// Maximum age since the latest PR watch sync before treating a persisted
@@ -38,12 +33,8 @@ const STALE_BOOTSTRAP_MS: i64 = 900_000;
 /// T3 Code refreshes watched PR snapshots roughly every 1-15 minutes.
 const PR_WATCH_STALE_MS: i64 = 2_700_000;
 
-/// Maximum age since the latest child/subagent activity before treating a
-/// persisted subagent wait as stale.
 const SUBAGENT_WAIT_STALE_MS: i64 = 2_700_000;
 
-/// Re-emit a passive wait event once per minute so `ActivityState`'s 3-minute
-/// inactivity timeout does not expire an active subagent or PR wait.
 const PASSIVE_WAIT_HEARTBEAT_MS: i64 = 60_000;
 
 const ACTIVE_SUBAGENT_STATUSES: &[&str] =
@@ -62,7 +53,6 @@ const TERMINAL_RUN_STATUSES: &[&str] = &[
 
 const OUTSTANDING_DELIVERY_STATES: &[&str] = &["pending", "claimed"];
 
-/// Candidate SQLite database paths relative to the T3 Code userdata root.
 const DATABASE_PATHS: &[&str] = &[
     "statev2.sqlite",
     "userdata/statev2.sqlite",
@@ -576,7 +566,6 @@ impl<'a> PollContext<'a> {
         }
     }
 
-    // A wake or an active continuation makes the current completion intermediate.
     fn suppress_completion(
         &self,
         thread_id: &str,
@@ -903,10 +892,6 @@ impl<'a> PollContext<'a> {
             if runs.contains(thread_id) {
                 return true;
             }
-            // If this snapshot shows no active run and we suppressed a Completed
-            // event in this same poll (e.g., a short wake run started and ended
-            // inside one 2s poll), let `poll_passive_waits` immediately restore
-            // `Waiting` instead of lingering in `Thinking` for one poll tick.
             if self.suppressed_completed_threads.contains(thread_id) {
                 return false;
             }
@@ -1373,8 +1358,6 @@ fn load_active_subagent_waits(
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim().to_ascii_lowercase());
 
-        // Avoid parsing `payload_json` on every settled historical row unless a
-        // needed column is missing or the row is already an active candidate.
         let raw_payload = if col_status.is_empty()
             || col_delivery.is_none()
             || is_active_subagent_status(&col_status, col_completed.is_some())
@@ -2896,7 +2879,6 @@ mod tests {
         )
         .unwrap();
 
-        // Older abandoned run's active projection must NOT be picked up for run-2.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_plans (plan_id, thread_id, run_id, node_id, kind, status, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![
@@ -2947,7 +2929,6 @@ mod tests {
             ]
         )));
 
-        // Subsequent live plan.updated replaces with updated checklist.
         conn.execute(
             "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![
@@ -3024,7 +3005,6 @@ mod tests {
             ParsedEvent::WaitingForInput { activity } if activity == "Waiting for input"
         )));
 
-        // Pending approval runtime request transitions to Needs approval.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, kind, status, created_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![
@@ -3044,7 +3024,6 @@ mod tests {
             ParsedEvent::WaitingForInput { activity } if activity == "Needs approval"
         )));
 
-        // Resolving the request returns the thread to Thinking.
         conn.execute(
             "UPDATE orchestration_v2_projection_runtime_requests SET status = 'resolved' WHERE runtime_request_id = 'req-1'",
             [],
@@ -3140,12 +3119,9 @@ mod tests {
 
         let now = parse_timestamp_str("2026-11-25T10:00:00.000Z").unwrap();
         let mut seen = HashSet::new();
-        // Initial poll skips the 1-hour-old pending request.
         assert!(poll_at(&tmp.path, &mut seen, now).is_empty());
-        // Subsequent poll must keep the same unchanged historical row suppressed.
         assert!(poll_at(&tmp.path, &mut seen, now + 2_000).is_empty());
 
-        // A genuinely new pending request still emits WaitingForInput.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, kind, status, created_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![
@@ -3205,7 +3181,6 @@ mod tests {
         );
         assert_eq!(resumed, vec![ParsedEvent::Thinking { reasoning: None }]);
 
-        // Subsequent duplicate running updates stay silent.
         let duplicate = translate_event(
             "run.updated",
             &serde_json::json!({"id": "run-1", "status": "running"}),
@@ -3215,7 +3190,6 @@ mod tests {
         );
         assert!(duplicate.is_empty());
 
-        // Duplicate post-checkpoint completed updates for the same run emit Completed once.
         let done_first = translate_event(
             "run.updated",
             &serde_json::json!({"id": "run-1", "status": "completed"}),
@@ -3406,7 +3380,6 @@ mod tests {
         let watch_start = parse_timestamp_str("2026-12-06T14:01:06.000Z").unwrap();
         let mut seen = HashSet::new();
 
-        // While the run is active, PR watch does not override running state.
         let initial = poll_at(&tmp.path, &mut seen, t0);
         assert!(
             initial
@@ -3419,7 +3392,6 @@ mod tests {
                 .any(|e| matches!(e.event, ParsedEvent::Waiting { .. }))
         );
 
-        // Turn finishes while PR watch is active -> transitions to Waiting without Completed.
         conn.execute(
             "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run-1'",
             [],
@@ -3449,7 +3421,6 @@ mod tests {
                 if activity == "Watching PR #16" && *started_at_ms == Some(watch_start)
         )));
 
-        // Next 2s poll stays quiet; 60s later emits a keepalive heartbeat.
         assert!(poll_at(&tmp.path, &mut seen, t0 + 7_000).is_empty());
         let heartbeat = poll_at(&tmp.path, &mut seen, t0 + 66_000);
         assert!(heartbeat.iter().any(|e| matches!(
@@ -3457,7 +3428,6 @@ mod tests {
             ParsedEvent::Waiting { activity, .. } if activity == "Watching PR #16"
         )));
 
-        // PR watch wakes a new run -> transitions to TaskStarted without WaitEnded.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, status) VALUES (?1, ?2, ?3)",
             rusqlite::params!["run-2", "thread-1", "running"],
@@ -3486,7 +3456,6 @@ mod tests {
                 .any(|e| matches!(e.event, ParsedEvent::WaitEnded))
         );
 
-        // Wake run completes and watch is still active -> returns to Waiting.
         conn.execute(
             "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run-2'",
             [],
@@ -3515,7 +3484,6 @@ mod tests {
             ParsedEvent::Waiting { activity, .. } if activity == "Watching PR #16"
         )));
 
-        // Stopping the watch while idle emits WaitEnded (not Completed).
         conn.execute(
             "UPDATE orchestration_v2_projection_threads SET payload_json = ?1 WHERE thread_id = 'thread-1'",
             rusqlite::params![
@@ -3545,7 +3513,6 @@ mod tests {
             rusqlite::params!["proj-1", r"C:\Users\Alice\Documents\Discodex"],
         )
         .unwrap();
-        // Active watch started 25m ago but synced 4m ago -> picked up on cold start.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -3555,7 +3522,6 @@ mod tests {
             ],
         )
         .unwrap();
-        // Stale watch synced 2 hours ago -> ignored.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -3565,7 +3531,6 @@ mod tests {
             ],
         )
         .unwrap();
-        // Merged PR -> ignored even if watch object lingers.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -3647,7 +3612,6 @@ mod tests {
                 .iter()
                 .any(|e| matches!(&e.event, ParsedEvent::Waiting { .. }))
         );
-        // Subsequent poll past heartbeat interval must still suppress Waiting while run is waiting.
         let later = poll_at(&tmp.path, &mut seen, now + 90_000);
         assert!(
             !later
@@ -3682,7 +3646,6 @@ mod tests {
             ],
         )
         .unwrap();
-        // Run 15 finished and queued run 16 already started before the 2s poll ran.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, status) VALUES (?1, ?2, ?3)",
             rusqlite::params!["run-16", "thread-1", "running"],
@@ -3753,7 +3716,6 @@ mod tests {
             rusqlite::params!["proj-1", r"C:\Users\Alice\Documents\Discodex"],
         )
         .unwrap();
-        // Parent thread
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -3763,7 +3725,6 @@ mod tests {
             ],
         )
         .unwrap();
-        // User-forked thread (must NOT be suppressed)
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -3773,7 +3734,6 @@ mod tests {
             ],
         )
         .unwrap();
-        // Provider-native subagent thread
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -3783,7 +3743,6 @@ mod tests {
             ],
         )
         .unwrap();
-        // App-owned delegated subagent thread (UUID id, linked via subagents table + lineage)
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -3798,7 +3757,6 @@ mod tests {
             rusqlite::params!["sub-1", "parent-1", "child-uuid-999"],
         )
         .unwrap();
-        // Legacy child with neither a subagent id prefix nor lineage metadata.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params!["legacy-child-777", "proj-1", r#"{"id":"legacy-child-777"}"#],
@@ -3810,7 +3768,6 @@ mod tests {
         )
         .unwrap();
 
-        // Pending approval on subagent must not surface as WaitingForInput.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, kind, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![
@@ -4044,7 +4001,6 @@ mod tests {
         assert!(!p1.iter().any(|e| matches!(e.event, ParsedEvent::Completed)));
         all.extend(p1);
 
-        // run-1 finishes while both children are still running.
         conn.execute(
             "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run-1'",
             [],
@@ -4081,7 +4037,6 @@ mod tests {
         );
         all.extend(p2);
 
-        // Child 1 finishes and wakes run-2.
         conn.execute(
             "UPDATE orchestration_v2_projection_subagents SET status = 'completed', completed_at = ?1, completion_delivery_state = 'delivered', updated_at = ?1 WHERE subagent_id = 'sub-1'",
             rusqlite::params![iso_ms(t2)],
@@ -4112,7 +4067,6 @@ mod tests {
         );
         all.extend(p3);
 
-        // run-2 finishes while child 2 is still running.
         conn.execute(
             "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run-2'",
             [],
@@ -4149,7 +4103,6 @@ mod tests {
         );
         all.extend(p4);
 
-        // Child 2 finishes and wakes run-3.
         conn.execute(
             "UPDATE orchestration_v2_projection_subagents SET status = 'completed', completed_at = ?1, completion_delivery_state = 'delivered', updated_at = ?1 WHERE subagent_id = 'sub-2'",
             rusqlite::params![iso_ms(t4)],
@@ -4177,7 +4130,6 @@ mod tests {
         }));
         all.extend(p5);
 
-        // Final wake run finishes -> exactly one Completed.
         conn.execute(
             "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run-3'",
             [],
@@ -4622,7 +4574,6 @@ mod tests {
         let watch_start = parse_timestamp_str("2026-12-20T11:59:00.000Z").unwrap();
         let mut seen = HashSet::new();
 
-        // Subagent wait outranks the PR watch.
         let subagent = poll_at(&tmp.path, &mut seen, t0 + 2_000);
         assert!(subagent.iter().any(|e| {
             e.session == "parent-1"
@@ -4637,7 +4588,6 @@ mod tests {
             ParsedEvent::Waiting { activity, .. } if activity == "Watching PR #16"
         )));
 
-        // Subagents finish -> clean transition to PR watch without WaitEnded.
         conn.execute(
             "UPDATE orchestration_v2_projection_subagents SET status = 'completed', completed_at = '2026-12-20T12:00:05.000Z', completion_delivery_state = 'acknowledged' WHERE subagent_id = 'sub-1'",
             [],
@@ -4658,7 +4608,6 @@ mod tests {
                 .any(|e| matches!(e.event, ParsedEvent::WaitEnded))
         );
 
-        // A pending runtime request outranks both passive waits.
         conn.execute(
             "UPDATE orchestration_v2_projection_subagents SET status = 'running', completed_at = NULL, completion_delivery_state = NULL, started_at = '2026-12-20T12:00:12.000Z', updated_at = '2026-12-20T12:00:12.000Z' WHERE subagent_id = 'sub-1'",
             [],
@@ -4679,7 +4628,6 @@ mod tests {
             ParsedEvent::Waiting { .. } | ParsedEvent::WaitEnded
         )));
 
-        // Resolving the request with no parent run restores the subagent wait, not Thinking.
         conn.execute(
             "UPDATE orchestration_v2_projection_runtime_requests SET status = 'resolved' WHERE runtime_request_id = 'req-1'",
             [],
@@ -4751,7 +4699,6 @@ mod tests {
                 )
         }));
 
-        // (a) Intermediate run-1 completion + wake run-2 in the same batch.
         insert_event(
             &conn,
             "evt-a1",
@@ -4802,7 +4749,6 @@ mod tests {
                 && matches!(e.event, ParsedEvent::TaskStarted { started_at_ms } if started_at_ms == t0)
         }));
 
-        // (b) Last subagent ends without waking the parent -> WaitEnded.
         conn.execute(
             "UPDATE orchestration_v2_projection_subagents SET status = 'completed', completed_at = ?1, completion_delivery_state = 'delivered', updated_at = ?1 WHERE subagent_id = 'sub-b'",
             rusqlite::params![iso_ms(t0 + 25_000)],
@@ -5035,8 +4981,6 @@ mod tests {
         assert_eq!(history_claimed[0].started_at_ms, t0);
         assert_eq!(history_claimed[0].completed_at_ms, t3);
 
-        // Settle sub-1, then start Chain 2 (new user turn run-3 with startedAt = t4, no workStartedAt)
-        // which spawns sub-2 and completes run-3 while sub-2 is still running.
         conn.execute(
             "UPDATE orchestration_v2_projection_subagents SET completion_delivery_state = 'delivered' WHERE subagent_id = 'sub-1'",
             [],
@@ -5087,8 +5031,6 @@ mod tests {
             "new user turn wait must start at run-3 startedAt (t4), not Chain 1 workStartedAt (t0): {p2:?}"
         );
 
-        // History must collapse Chain 1 (run-1 + run-2) into 1 entry AND keep Chain 1 visible
-        // while Chain 2 (run-3) is hidden because sub-2 is still running!
         let history = recent_completed_runs(&tmp.dir, 10);
         assert_eq!(
             history.len(),

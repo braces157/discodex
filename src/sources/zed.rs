@@ -157,8 +157,6 @@ fn row_events(row: &ThreadRow, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
     }
 
     let Some(snapshot) = decode_snapshot(row.data_type.as_deref(), &row.data) else {
-        // A row that cannot be read is skipped and retried on the next poll.
-        // The cursor is never advanced for a broken row.
         return Vec::new();
     };
     if !known_version(&snapshot) {
@@ -422,8 +420,6 @@ fn decode_snapshot(data_type: Option<&str>, data: &[u8]) -> Option<Value> {
     match kind.as_str() {
         "zstd" => decode_zstd(data),
         "json" | "text" => serde_json::from_slice(data).ok(),
-        // A row without a tag is read as JSON first and as a compressed blob
-        // afterwards.
         "" => serde_json::from_slice(data)
             .ok()
             .or_else(|| decode_zstd(data)),

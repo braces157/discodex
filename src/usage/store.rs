@@ -104,7 +104,6 @@ impl UsageStore {
         match Self::open_existing(db_path) {
             Ok(store) => Ok(store),
             Err(OpenFailure::Corrupt(err)) if db_path.exists() => {
-                // Only quarantine genuine corruption/not-a-database errors, never busy/lock errors.
                 if quarantine_corrupt_db(db_path).is_err() {
                     return Err(err);
                 }
@@ -153,7 +152,6 @@ impl UsageStore {
 
         let migration = match existing_version.as_deref() {
             None => Some(CREATE_SCHEMA),
-            // Reindex pre-v5 live records for Codex fork identity changes. Preserve archives.
             Some("1" | "2" | "3" | "4") => Some(
                 "DELETE FROM source_files;
                  DELETE FROM session_summaries WHERE origin = 'live';",
@@ -356,7 +354,6 @@ impl UsageStore {
         sessions: &[ArchivedSession],
         now_ms: i64,
     ) -> io::Result<ArchiveStatus> {
-        // Reject oversized sessions before touching the previous archive.
         let mut encoded = Vec::with_capacity(sessions.len());
         for s in sessions {
             let blob = encode_zstd_json(&s.records)?;
@@ -615,8 +612,6 @@ fn quarantine_corrupt_db(db_path: &Path) -> io::Result<()> {
         .as_secs();
     let backup_main = db_path.with_file_name(format!("discodex.db.corrupt-{stamp}"));
 
-    // Move main DB and all recovery sidecars (-wal, -shm, -journal) together.
-    // If moving any existing file fails, roll back previous moves so originals stay intact.
     let mut pairs: Vec<(PathBuf, PathBuf)> = vec![(db_path.to_path_buf(), backup_main.clone())];
     for suffix in ["-wal", "-shm", "-journal"] {
         let src = PathBuf::from(format!("{}{suffix}", db_path.display()));

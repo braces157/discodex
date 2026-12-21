@@ -123,8 +123,6 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
                     return events;
                 }
                 let file = arguments.as_ref().and_then(extract_file_basename);
-                // Only fixed labels and basenames leave the parser. Never use the
-                // tool's description, prompt, response, reasoning, or result text.
                 events.push(ParsedEvent::TrackedToolStarted {
                     call_id: call_id.to_string(),
                     activity: ToolActivity::with_file(
@@ -223,7 +221,6 @@ fn safe_session_id(raw: &str) -> Option<String> {
 }
 
 pub(crate) fn deepseek_model_id(model: &str) -> Option<String> {
-    // Model IDs are metadata; reject prose and control characters from malformed logs.
     if model.is_empty()
         || model.len() > 128
         || !model

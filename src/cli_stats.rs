@@ -393,7 +393,6 @@ mod tests {
             now_ms
         ));
 
-        // Preserve mtime and let the database advance ahead of the published cache.
         std::fs::write(&log, format!("{line1}\n{line1}\n")).unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
         file.set_modified(fixed_mtime).unwrap();

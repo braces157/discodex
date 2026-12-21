@@ -28,7 +28,6 @@ macro_rules! providers {
     };
 }
 
-// Slugs are both config keys and asset names in tools/logos/build.py.
 providers! {
     Codex => ("OpenAI Codex", "codex"),
     ClaudeCode => ("Claude Code", "claude-code"),
@@ -215,7 +214,6 @@ impl Provider {
             return Some(Self::Codex);
         }
 
-        // Terminal coding agents that share a brand with a web app
         if title == "gemini" || title_ends_or_is(&title, " - gemini") {
             return Some(Self::GeminiCli);
         }
@@ -338,7 +336,6 @@ impl SessionSource {
             SessionStore::JsonFiles | SessionStore::JsonLineSnapshot => {
                 is_session_document(self.provider, path)
             }
-            // SQLite databases are polled, not matched against file events.
             SessionStore::Sqlite => false,
         }
     }

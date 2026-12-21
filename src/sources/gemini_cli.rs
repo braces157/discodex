@@ -209,9 +209,6 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
         return events;
     }
 
-    // {$set: ...} and {$rewindTo: ...} carry no activity. A $set record can
-    // hold a conversation summary, so it is never looked at.
-
     if record.get("id").and_then(Value::as_str).is_none() {
         return Vec::new();
     }
@@ -281,8 +278,6 @@ fn parse_model_turn(record: &Map<String, Value>, events: &mut Vec<ParsedEvent>) 
                         call_id: call_id.clone(),
                         activity,
                     });
-                    // Gemini only persists a tool call once it completed, so
-                    // the start and the finish are reported together.
                     events.push(ParsedEvent::TrackedToolFinished { call_id });
                 }
                 None => {
@@ -321,7 +316,6 @@ fn tool_activity(name: &str, args: Option<&Value>) -> ToolActivity {
     ToolActivity::with_file(tool_label(name, args), file)
 }
 
-/// Handle Gemini names before generic matching, which misclassifies replace and grep_search.
 fn tool_label(name: &str, args: Option<&Value>) -> String {
     let lower = name.trim().to_ascii_lowercase();
     match lower.as_str() {

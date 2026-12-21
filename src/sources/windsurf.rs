@@ -101,8 +101,6 @@ fn classify_step(step_type: &str) -> Option<Step> {
     match step_type {
         "user_input" => Some(Step::UserTurn),
         "planner_response" => Some(Step::Planner),
-        // The shared classifier would call a code action a command and a grep
-        // a web search, so the ambiguous names are mapped explicitly.
         "run_command" => Some(Step::Tool {
             label: classify_tool("run_command", ""),
             file: false,
@@ -187,7 +185,6 @@ fn publishable_basename(name: String) -> Option<String> {
     Some(name)
 }
 
-/// Missing status leaves a step open.
 fn step_is_finished(status: Option<&str>) -> bool {
     match status {
         None => false,

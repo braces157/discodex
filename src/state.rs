@@ -241,7 +241,6 @@ impl SessionState {
         {
             return Some(index);
         }
-        // Snapshot steps have positional IDs. Never reuse a deleted incremental ID.
         let index = task_id.parse::<usize>().ok()?.checked_sub(1)?;
         self.step_ids.get(index)?.is_none().then_some(index)
     }
@@ -1237,7 +1236,6 @@ mod tests {
             );
         }
 
-        // Concurrent standalone sessions must not be mistaken for children.
         assert_eq!(state.all_active_live_agents().len(), 2);
         state.mark_t3_delegated(child_path);
         let live = state.all_active_live_agents();
@@ -1654,7 +1652,6 @@ mod tests {
             },
             1_300,
         );
-        // Stale update for deleted task "1" must not mutate or delete task B at index 0.
         state.apply(
             path,
             Provider::ClaudeCode,
@@ -1687,7 +1684,6 @@ mod tests {
             StepStatus::Done
         );
 
-        // Next turn keeps next_task_id incrementing ("3"), so native ID "3" matches.
         state.apply(
             path,
             Provider::ClaudeCode,
@@ -1814,7 +1810,6 @@ mod tests {
         assert_eq!(presence.activity, "Waiting on background task");
         assert!(state.take_completed_live_agents().is_empty());
 
-        // Stays alive past the normal 3-minute timeout while waiting (up to 30m).
         state.discard_stale_active(3_000 + 300_000, 180_000);
         assert_eq!(state.selected_presence().unwrap().phase, Phase::Waiting);
 
@@ -1895,7 +1890,6 @@ mod tests {
             },
             1_000,
         );
-        // Daemon launch fails (GENERIC ERROR -> ToolFinished) before spawning a background task.
         state.apply(
             path,
             Provider::Antigravity,
@@ -1908,7 +1902,6 @@ mod tests {
             ParsedEvent::ToolFinished,
             1_600,
         );
-        // Later timer in the same turn must still be tracked and hold Waiting across turn end.
         state.apply(
             path,
             Provider::Antigravity,
@@ -1993,7 +1986,6 @@ mod tests {
             },
             242_000,
         );
-        // Must return cleanly to Thinking, never reviving the expired "long-cmd".
         let snap = state.selected_presence().unwrap();
         assert_eq!(snap.phase, Phase::Thinking);
         assert_eq!(snap.activity, "Reviewing tool results");
@@ -2037,7 +2029,6 @@ mod tests {
             },
             2_100,
         );
-        // WaitingForInput stays alive past 180s (e.g., user steps away for 5 minutes).
         state.discard_stale_active(302_100, 180_000);
         let snap = state.selected_presence().expect("approval wait preserved");
         assert_eq!(snap.phase, Phase::WaitingForInput);
@@ -2055,7 +2046,6 @@ mod tests {
         assert_eq!(snap.phase, Phase::RunningTools);
         assert_eq!(snap.activity, "Running command");
 
-        // Finish pwsh, start waiting job_output -> passive Waiting phase survives 4+ minutes.
         state.apply(
             path,
             Provider::DeepSeekHarness,

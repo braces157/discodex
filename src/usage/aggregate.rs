@@ -94,7 +94,6 @@ pub(crate) fn collect_sorted_sessions<'a>(
         live_keys.insert(("claude-code".to_owned(), sess_id.clone()));
     }
 
-    // Determine live keys before adding Claude records reconciled across both sources.
     for record in claude_records {
         records
             .entry(("claude-code".to_owned(), record.session.clone()))
@@ -249,7 +248,6 @@ struct Aggregate {
 }
 
 impl Aggregate {
-    // A row needs complete pricing, while chart and summary buckets keep known subtotals.
     fn add(&mut self, delta: UsageDelta) {
         let first = self.row.requests == 0;
         accumulate_tokens(&mut self.tokens, delta.tokens, first);

@@ -305,11 +305,6 @@ mod live_tests {
         dirs::home_dir().expect("home directory")
     }
 
-    /// Parse the real session files of the installed harnesses.
-    ///
-    /// The test is ignored by default because it depends on the machine. Run it
-    /// with `cargo test -- --ignored live_` to check the adapters against the
-    /// sessions that are really on disk.
     #[test]
     #[ignore = "depends on the harnesses installed on this machine"]
     fn live_sessions_produce_events() {
@@ -354,8 +349,6 @@ mod live_tests {
             let mut seen = HashSet::new();
             let events = opencode::poll(&path, &mut seen);
             println!("opencode: {} -> {} events", path.display(), events.len());
-            // An installation that never ran a session has no rows. That is
-            // not a failure of the adapter.
             checked += 1;
         }
 
