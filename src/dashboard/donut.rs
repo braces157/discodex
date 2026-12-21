@@ -7,7 +7,6 @@ use gpui::{
 
 use super::theme::{FONT_MONO, TEXT_MUTED, TRACK_BG};
 
-/// A single weighted slice in the GPU-rendered Token Mix donut ring.
 #[derive(Clone, Copy, Debug)]
 pub struct DonutSlice {
     pub value: f64,

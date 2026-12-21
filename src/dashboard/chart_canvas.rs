@@ -29,7 +29,6 @@ pub struct AreaLayerData {
     pub values: Vec<Option<f64>>,
 }
 
-/// Complete render specification passed into the DX11 GPUI chart canvas.
 #[derive(Clone)]
 pub struct PlotCanvasSpec {
     pub values: Vec<Option<f64>>,
@@ -404,7 +403,6 @@ fn paint_bar_series(plot: &Plot<'_>, window: &mut Window) {
                     for (pos, slice) in slices.iter().enumerate() {
                         let (_, seg_col) = col.segments[slice.index];
                         segment(slice.y, slice.height, seg_col, pos == 0, window);
-                        // Crisp 1px matte seam between adjacent slices (never shifts baseline)
                         if pos > 0 {
                             window.paint_quad(fill(
                                 Bounds::new(

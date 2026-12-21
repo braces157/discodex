@@ -19,6 +19,7 @@ mod series;
 mod sessions;
 mod sparkline;
 mod summary;
+mod table;
 mod theme;
 mod view;
 mod window;
@@ -534,9 +535,7 @@ impl Dashboard {
         let next_sig = self.active_chart_signature();
         if prev_sig != next_sig || prev_filter != self.provider_filter {
             self.hovered_chart_idx = None;
-            self.pinned_baseline_idx = None;
-            self.drag_anchor_idx = None;
-            self.selected_range = None;
+            self.clear_chart_selection();
             self.hovered_heatmap = None;
         }
         self.refreshing = false;
@@ -727,15 +726,80 @@ impl Dashboard {
         self.last_anim_tick = Instant::now();
     }
 
+    fn clear_chart_selection(&mut self) {
+        self.selected_range = None;
+        self.drag_anchor_idx = None;
+        self.pinned_baseline_idx = None;
+    }
+
+    fn scrub_chart(&mut self, delta: isize) {
+        let Some(max_idx) = self.last_chart_len.checked_sub(1) else {
+            return;
+        };
+        self.selected_range = None;
+        self.hovered_chart_idx = Some(match self.hovered_chart_idx {
+            Some(cur) => (cur as isize + delta).clamp(0, max_idx as isize) as usize,
+            None if delta < 0 => max_idx,
+            None => 0,
+        });
+        self.last_anim_tick = Instant::now();
+    }
+
+    fn select_tab(&mut self, tab: DashboardTab, cx: &mut Context<Self>) {
+        self.confirm_purge = false;
+        if matches!(
+            tab,
+            DashboardTab::Presence | DashboardTab::Live | DashboardTab::Budgets
+        ) {
+            self.presence.reload_from_disk();
+        }
+        if matches!(
+            tab,
+            DashboardTab::Projects
+                | DashboardTab::Sessions
+                | DashboardTab::Live
+                | DashboardTab::Budgets
+        ) {
+            self.ensure_wide_layout(cx);
+        }
+        self.tab = tab;
+    }
+
+    fn run_archive_action(&mut self, action: fn(&Worker)) {
+        self.confirm_purge = false;
+        if let Some(worker) = &self.worker {
+            self.refreshing = true;
+            self.rates_message = None;
+            action(worker);
+        } else {
+            self.error = Some("The local usage worker is unavailable.".into());
+        }
+    }
+
+    fn toggle_layout(&mut self, cx: &mut Context<Self>) {
+        self.layout = match self.layout {
+            LayoutMode::Compact => LayoutMode::Wide,
+            LayoutMode::Wide => LayoutMode::Compact,
+        };
+        let center = self.layout == LayoutMode::Wide;
+        if center {
+            self.maybe_auto_expand_wide();
+        }
+        let (w, h) = self.layout.dimensions();
+        cx.foreground_executor()
+            .spawn(async move {
+                Placement::resize_active_window(w, h, center);
+            })
+            .detach();
+    }
+
     pub fn act(&mut self, action: Action, cx: &mut Context<Self>) {
         match action {
             Action::Period(period) => {
                 if self.period != period {
                     self.period = period;
                     self.hovered_chart_idx = None;
-                    self.pinned_baseline_idx = None;
-                    self.drag_anchor_idx = None;
-                    self.selected_range = None;
+                    self.clear_chart_selection();
                     self.hovered_heatmap = None;
                     self.prune_provider_filter();
                     self.trigger_chart_reveal();
@@ -745,9 +809,7 @@ impl Dashboard {
                 if self.metric != metric {
                     self.metric = metric;
                     self.hovered_chart_idx = None;
-                    self.pinned_baseline_idx = None;
-                    self.drag_anchor_idx = None;
-                    self.selected_range = None;
+                    self.clear_chart_selection();
                     self.trigger_chart_reveal();
                 }
             }
@@ -770,32 +832,9 @@ impl Dashboard {
                     self.selected_range = None;
                 }
             }
-            Action::ClearChartSelection => {
-                self.selected_range = None;
-                self.drag_anchor_idx = None;
-                self.pinned_baseline_idx = None;
-            }
-            Action::ScrubChart(delta) => {
-                if self.last_chart_len > 0 {
-                    self.selected_range = None;
-                    let max_idx = self.last_chart_len - 1;
-                    let next = match self.hovered_chart_idx {
-                        Some(cur) => {
-                            let signed = cur as isize + delta;
-                            signed.clamp(0, max_idx as isize) as usize
-                        }
-                        None => {
-                            if delta < 0 {
-                                max_idx
-                            } else {
-                                0
-                            }
-                        }
-                    };
-                    self.hovered_chart_idx = Some(next);
-                    self.last_anim_tick = Instant::now();
-                }
-            }
+
+            Action::ClearChartSelection => self.clear_chart_selection(),
+            Action::ScrubChart(delta) => self.scrub_chart(delta),
             Action::HeatmapTab(tab) => {
                 self.heatmap_tab = tab;
                 self.hovered_heatmap = None;
@@ -806,9 +845,7 @@ impl Dashboard {
             Action::ProviderFilter(provider) => {
                 self.provider_filter = provider;
                 self.hovered_chart_idx = None;
-                self.pinned_baseline_idx = None;
-                self.drag_anchor_idx = None;
-                self.selected_range = None;
+                self.clear_chart_selection();
                 self.hovered_heatmap = None;
                 self.trigger_chart_reveal();
             }
@@ -841,64 +878,20 @@ impl Dashboard {
             Action::LoadMoreSessions => {
                 self.session_visible_limit = self.session_visible_limit.saturating_add(80);
             }
-            Action::SelectTab(tab) => {
-                self.confirm_purge = false;
-                if matches!(
-                    tab,
-                    DashboardTab::Presence | DashboardTab::Live | DashboardTab::Budgets
-                ) {
-                    self.presence.reload_from_disk();
-                }
-                if matches!(
-                    tab,
-                    DashboardTab::Projects
-                        | DashboardTab::Sessions
-                        | DashboardTab::Live
-                        | DashboardTab::Budgets
-                ) {
-                    self.ensure_wide_layout(cx);
-                }
-                self.tab = tab;
+
+            Action::SelectTab(tab) => self.select_tab(tab, cx),
+            Action::SaveSnapshot => self.run_archive_action(Worker::save_snapshot),
+            Action::PurgeArchive if self.confirm_purge => {
+                self.run_archive_action(Worker::purge_archive)
             }
-            Action::SaveSnapshot => {
-                self.confirm_purge = false;
-                if let Some(worker) = &self.worker {
-                    self.refreshing = true;
-                    self.rates_message = None;
-                    worker.save_snapshot();
-                } else {
-                    self.error = Some("The local usage worker is unavailable.".into());
-                }
-            }
-            Action::PurgeArchive => {
-                if !self.confirm_purge {
-                    self.confirm_purge = true;
-                } else {
-                    self.confirm_purge = false;
-                    if let Some(worker) = &self.worker {
-                        self.refreshing = true;
-                        self.rates_message = None;
-                        worker.purge_archive();
-                    } else {
-                        self.error = Some("The local usage worker is unavailable.".into());
-                    }
-                }
-            }
-            Action::SetDualPresence(enabled) => {
-                self.presence.set_dual_presence(enabled);
-            }
-            Action::AddPriorityProvider(provider) => {
-                self.presence.add_priority(provider);
-            }
-            Action::RemovePriorityProvider(provider) => {
-                self.presence.remove_priority(provider);
-            }
+            Action::PurgeArchive => self.confirm_purge = true,
+            Action::SetDualPresence(enabled) => self.presence.set_dual_presence(enabled),
+            Action::AddPriorityProvider(provider) => self.presence.add_priority(provider),
+            Action::RemovePriorityProvider(provider) => self.presence.remove_priority(provider),
             Action::MovePriorityProvider(provider, delta) => {
-                self.presence.move_priority(provider, delta);
+                self.presence.move_priority(provider, delta)
             }
-            Action::ClearPriorityProviders => {
-                self.presence.clear_priority();
-            }
+            Action::ClearPriorityProviders => self.presence.clear_priority(),
             Action::OpenPresenceConfig => {
                 self.pinned = true;
                 self.presence.open_config();
@@ -909,42 +902,18 @@ impl Dashboard {
                     self.presence.notice = Some("Reloaded config.toml.".into());
                 }
             }
-            Action::ToggleNotifyOnComplete => {
-                self.presence.toggle_notify_on_complete();
-            }
-            Action::SetBudget(slot, usd) => {
-                self.presence.set_budget(slot, usd);
-            }
-            Action::AddSubscription(plan) => {
-                self.presence.add_subscription(plan);
-            }
-            Action::RemoveSubscription(plan) => {
-                self.presence.remove_subscription(&plan);
-            }
+            Action::ToggleNotifyOnComplete => self.presence.toggle_notify_on_complete(),
+            Action::SetBudget(slot, usd) => self.presence.set_budget(slot, usd),
+            Action::AddSubscription(plan) => self.presence.add_subscription(plan),
+            Action::RemoveSubscription(plan) => self.presence.remove_subscription(&plan),
             Action::OpenWorkbench => {
                 if let Err(err) = show_workbench() {
                     self.error = Some(format!("Could not open Workbench: {err}"));
                 }
             }
-            Action::ToggleLayout => {
-                if self.workbench {
-                    return;
-                }
-                self.layout = match self.layout {
-                    LayoutMode::Compact => LayoutMode::Wide,
-                    LayoutMode::Wide => LayoutMode::Compact,
-                };
-                let center = self.layout == LayoutMode::Wide;
-                if center {
-                    self.maybe_auto_expand_wide();
-                }
-                let (w, h) = self.layout.dimensions();
-                cx.foreground_executor()
-                    .spawn(async move {
-                        Placement::resize_active_window(w, h, center);
-                    })
-                    .detach();
-            }
+
+            Action::ToggleLayout if self.workbench => return,
+            Action::ToggleLayout => self.toggle_layout(cx),
             Action::Refresh => self.request_refresh(true),
             Action::Close => cx.quit(),
             Action::Info => self.info_open = !self.info_open,

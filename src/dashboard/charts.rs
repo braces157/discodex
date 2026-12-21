@@ -208,7 +208,6 @@ pub fn render_chart_card(
     cx: &mut Context<Dashboard>,
 ) -> impl IntoElement + use<> {
     let points = params.points;
-    let point_count = points.len();
     let (canvas_spec, summary) = prepare_chart(&params);
     let has_unknown = summary.has_unknown;
     let hovered_idx = canvas_spec.hovered_idx;
@@ -220,16 +219,6 @@ pub fn render_chart_card(
         && params.provider_filter.is_none()
         && params.provider_count > 1;
     let controls_row = render_chart_controls(&params, show_provider_stack, cx);
-
-    let x_labels = build_x_axis_labels(points, params.is_hourly);
-    let legend_items = build_legend_items(
-        points,
-        params.metric,
-        params.chart_style,
-        params.stack_by,
-        params.provider_filter,
-        params.provider_count,
-    );
 
     div()
         .bg(rgb(BG_SURFACE))
@@ -259,97 +248,8 @@ pub fn render_chart_card(
         } else {
             render_plot(&params, canvas_spec, cx)
         })
-        .when(!x_labels.is_empty(), |this| {
-            let edge_flush = point_count > 7;
-            let slot_labels: Vec<Option<String>> = (0..point_count)
-                .map(|i| {
-                    x_labels
-                        .iter()
-                        .find(|(idx, _)| *idx == i)
-                        .map(|(_, lbl)| lbl.clone())
-                })
-                .collect();
-            this.child(
-                div()
-                    .pl(px(1.))
-                    .pr(px(Y_AXIS_WIDTH + 7.0))
-                    .h(px(15.))
-                    .flex()
-                    .items_center()
-                    .children(slot_labels.into_iter().enumerate().map(|(i, maybe_lbl)| {
-                        let is_active = hovered_idx == Some(i);
-                        let align_start = edge_flush && i == 0;
-                        let align_end = edge_flush && i + 1 == point_count;
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .when(align_start, |d| d.justify_start())
-                            .when(align_end, |d| d.justify_end())
-                            .when(!align_start && !align_end, |d| d.justify_center())
-                            .when_some(maybe_lbl, |slot, lbl| {
-                                slot.child(
-                                    div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(10.))
-                                        .when(is_active, |t| {
-                                            t.font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(TEXT_PRIMARY))
-                                        })
-                                        .when(!is_active, |t| t.text_color(rgb(TEXT_SECONDARY)))
-                                        .whitespace_nowrap()
-                                        .child(lbl),
-                                )
-                            })
-                    })),
-            )
-        })
-        .when(
-            !legend_items.is_empty() || params.is_hourly || params.truncated,
-            |this| {
-                let suffix = if params.is_hourly {
-                    Some("24h local · live buffer hatched")
-                } else if params.truncated {
-                    Some("Latest 30 days · Full range in totals")
-                } else {
-                    None
-                };
-                this.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(10.))
-                                .children(legend_items.into_iter().map(|(label, color)| {
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .text_size(px(10.))
-                                        .text_color(rgb(TEXT_SECONDARY))
-                                        .child(div().size(px(7.)).rounded(px(2.)).bg(rgb(color)))
-                                        .child(label)
-                                })),
-                        )
-                        .when_some(suffix, |row, note| {
-                            row.child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(note),
-                            )
-                        }),
-                )
-            },
-        )
+        .children(render_x_axis(&params, hovered_idx))
+        .children(render_legend(&params))
         .when(has_unknown, |this| {
             this.child(
                 div()
@@ -358,6 +258,113 @@ pub fn render_chart_card(
                     .child("Hatched amber markers indicate incomplete daily records."),
             )
         })
+}
+
+fn render_x_axis(params: &ChartParams<'_>, hovered_idx: Option<usize>) -> Option<gpui::Div> {
+    let point_count = params.points.len();
+    let x_labels = build_x_axis_labels(params.points, params.is_hourly);
+    if x_labels.is_empty() {
+        return None;
+    }
+    let edge_flush = point_count > 7;
+    let slot_labels: Vec<Option<String>> = (0..point_count)
+        .map(|i| {
+            x_labels
+                .iter()
+                .find(|(idx, _)| *idx == i)
+                .map(|(_, lbl)| lbl.clone())
+        })
+        .collect();
+    Some(
+        div()
+            .pl(px(1.))
+            .pr(px(Y_AXIS_WIDTH + 7.0))
+            .h(px(15.))
+            .flex()
+            .items_center()
+            .children(slot_labels.into_iter().enumerate().map(|(i, maybe_lbl)| {
+                let is_active = hovered_idx == Some(i);
+                let align_start = edge_flush && i == 0;
+                let align_end = edge_flush && i + 1 == point_count;
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .when(align_start, |d| d.justify_start())
+                    .when(align_end, |d| d.justify_end())
+                    .when(!align_start && !align_end, |d| d.justify_center())
+                    .when_some(maybe_lbl, |slot, lbl| {
+                        slot.child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.))
+                                .when(is_active, |t| {
+                                    t.font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                })
+                                .when(!is_active, |t| t.text_color(rgb(TEXT_SECONDARY)))
+                                .whitespace_nowrap()
+                                .child(lbl),
+                        )
+                    })
+            })),
+    )
+}
+
+fn render_legend(params: &ChartParams<'_>) -> Option<gpui::Div> {
+    let legend_items = build_legend_items(
+        params.points,
+        params.metric,
+        params.chart_style,
+        params.stack_by,
+        params.provider_filter,
+        params.provider_count,
+    );
+    let suffix = if params.is_hourly {
+        Some("24h local · live buffer hatched")
+    } else if params.truncated {
+        Some("Latest 30 days · Full range in totals")
+    } else {
+        None
+    };
+
+    if legend_items.is_empty() && suffix.is_none() {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .children(legend_items.into_iter().map(|(label, color)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(px(10.))
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child(div().size(px(7.)).rounded(px(2.)).bg(rgb(color)))
+                            .child(label)
+                    })),
+            )
+            .when_some(suffix, |row, note| {
+                row.child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(note),
+                )
+            }),
+    )
 }
 
 fn prepare_chart(params: &ChartParams<'_>) -> (PlotCanvasSpec, ChartSummary) {

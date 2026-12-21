@@ -1,10 +1,5 @@
-//! Lifecycle manager and dwell geometry for the Top-Edge Dynamic Island HUD.
-//!
-//! When `hud.enabled` is true, keeps a single warm, click-through `--hud`
-//! process alive so the top-center status bar is immediately responsive
-//! with zero cold-start latency. Signals `Local\Discodex.Hud.Peek` for brief
-//! auto-peeks when an agent finishes or waits on user input, and closes the HUD
-//! cleanly when disabled or when the tray exits.
+//! The tray keeps one click-through HUD process warm and signals
+//! `Local\Discodex.Hud.Peek` when an agent finishes or needs input.
 
 use std::{
     process::Child,
@@ -84,7 +79,6 @@ impl HudSensor {
         self.wake();
     }
 
-    /// Triggers a non-activating brief HUD peek when an agent finishes or needs user input.
     pub fn trigger_auto_peek(&self) {
         if !self.shared.enabled.load(Ordering::Relaxed)
             || !self.shared.auto_peek.load(Ordering::Relaxed)
@@ -339,22 +333,18 @@ mod tests {
     #[test]
     fn dwell_ignores_flybys_and_requires_exit_before_rearm() {
         let mut tracker = EdgeDwellTracker::new();
-        // Quick fly-by (300ms < 480ms): never fires.
         assert!(!tracker.tick(true, false, false, 1_000, 480));
         assert!(!tracker.tick(true, false, false, 1_300, 480));
         assert!(tracker.progress(1_300, 480) > 0.5);
         assert!(!tracker.tick(false, false, false, 1_350, 480));
         assert_eq!(tracker.progress(1_350, 480), 0.0);
 
-        // Sustained dwell (480ms): fires once.
         assert!(!tracker.tick(true, false, false, 2_000, 480));
         assert!(!tracker.tick(true, false, false, 2_479, 480));
         assert!(tracker.tick(true, false, false, 2_480, 480));
 
-        // Staying in zone does not re-trigger while disarmed.
         assert!(!tracker.tick(true, false, false, 4_000, 480));
 
-        // Leaving the zone rearms, and once past cooldown a fresh dwell triggers again.
         assert!(!tracker.tick(false, false, false, 4_100, 480));
         assert!(!tracker.tick(true, false, false, 4_200, 480));
         assert!(tracker.tick(true, false, false, 4_680, 480));

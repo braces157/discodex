@@ -556,8 +556,6 @@ pub fn render_editorial_header(
         )
 }
 
-/// Minimal Liveline-style inline crosshair tag pinned quietly near the top of the plot.
-/// Never covers the curve or collides with the AVG marker.
 pub fn render_crosshair_pill(
     pt: &ChartPoint,
     value: Option<f64>,

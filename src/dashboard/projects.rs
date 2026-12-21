@@ -1,16 +1,17 @@
 use std::cmp::Ordering;
 
-use gpui::{
-    Context, FontWeight, IntoElement, ObjectFit, div, img, prelude::*, px, relative, rgb, rgba,
-};
+use gpui::{Context, FontWeight, IntoElement, div, prelude::*, px, relative, rgb, rgba};
 
 use super::{
     Action, Dashboard,
-    format::{compact, duration, format_relative_time, money, share_ratio, unknown},
+    format::{compact, money, share_ratio, unknown},
+    table::{
+        ProviderBadge, recency_label, row_cost, sort_pill, table_card, table_header, usage_notes,
+    },
     theme::{
-        ACCENT_AMBER, ACCENT_COST, ACCENT_LIME, ACCENT_POS, Assets, BG_ELEVATED, BG_HOVER,
-        BG_RECESSED, BG_ROW_HOVER, BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, FONT_ICON, FONT_MONO,
-        TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_BG, provider_display,
+        ACCENT_AMBER, ACCENT_COST, ACCENT_LIME, ACCENT_POS, Assets, BG_ELEVATED, BG_ROW_HOVER,
+        BG_SURFACE, BORDER_SUBTLE, FONT_ICON, FONT_MONO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+        TRACK_BG,
     },
 };
 use crate::usage::ProjectSummary;
@@ -71,25 +72,56 @@ pub fn sort_projects(projects: &[ProjectSummary], sort: ProjectSort) -> Vec<&Pro
     list
 }
 
-fn format_project_cost(p: &ProjectSummary) -> (String, u32) {
-    match p.estimated_cost_usd {
-        Some(cost) => {
-            let mut label = money(cost);
-            if p.cost_partial {
-                label.push('*');
-            }
-            (label, TEXT_PRIMARY)
-        }
-        None => ("Unpriced".to_owned(), TEXT_MUTED),
-    }
-}
-
 pub fn render_projects_view(
     params: ProjectsViewParams<'_>,
     cx: &mut Context<Dashboard>,
 ) -> impl IntoElement + use<> {
     let sorted = sort_projects(params.projects, params.sort);
     let total_tokens: u64 = sorted.iter().map(|p| project_tokens(p)).sum();
+    let summary_strip = project_summary(&sorted, total_tokens);
+    let rows = sorted
+        .iter()
+        .enumerate()
+        .map(|(idx, project)| render_project_row(idx, project, total_tokens, &params, cx))
+        .collect::<Vec<_>>();
+    let sort = |id, label, target| {
+        sort_pill(
+            id,
+            label,
+            params.sort == target,
+            Action::ProjectSort(target),
+            cx,
+        )
+    };
+    let sorts = div()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .child(sort("proj-sort-cost", "Cost", ProjectSort::Cost))
+        .child(sort("proj-sort-tokens", "Tokens", ProjectSort::Tokens))
+        .child(sort(
+            "proj-sort-sessions",
+            "Sessions",
+            ProjectSort::Sessions,
+        ))
+        .child(sort("proj-sort-recent", "Recent", ProjectSort::Recent));
+    let table_card = table_card()
+        .child(table_header(
+            "Projects",
+            format!("{} · worktrees rolled up", sorted.len()),
+            sorts,
+        ))
+        .children(rows);
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(summary_strip)
+        .child(table_card)
+}
+
+fn project_summary(sorted: &[&ProjectSummary], total_tokens: u64) -> gpui::Div {
     let total_cost: Option<f64> = sorted
         .iter()
         .filter_map(|p| p.estimated_cost_usd)
@@ -105,7 +137,7 @@ pub fn render_projects_view(
 
     let top_project = sorted.first().copied();
 
-    let summary_strip = div()
+    div()
         .flex()
         .gap(px(10.))
         .child(
@@ -146,7 +178,10 @@ pub fn render_projects_view(
                         .truncate()
                         .child(match top_project {
                             Some(p) => {
-                                let (c, _) = format_project_cost(p);
+                                let c = super::format::format_cost((
+                                    p.estimated_cost_usd,
+                                    p.cost_partial,
+                                ));
                                 let share = (share_ratio(project_tokens(p), total_tokens) * 100.0)
                                     .round() as u32;
                                 format!("{c} · {} · {share}% share", compact(project_tokens(p)))
@@ -208,324 +243,190 @@ pub fn render_projects_view(
                                 .unwrap_or_default()
                         )),
                 ),
-        );
+        )
+}
 
-    let sort_pill = |id: &'static str, label: &'static str, target: ProjectSort| {
-        let selected = params.sort == target;
-        div()
-            .id(id)
-            .px(px(6.5))
-            .py(px(2.5))
-            .rounded(px(5.))
-            .cursor_pointer()
-            .text_size(px(10.5))
-            .border_1()
-            .border_color(rgba(if selected { BORDER_STRONG } else { 0x00000000 }))
-            .bg(if selected {
-                rgba((BG_ELEVATED << 8) | 0xFF)
-            } else {
-                rgba(0x00000000)
-            })
-            .text_color(rgb(if selected {
-                ACCENT_LIME
-            } else {
-                TEXT_SECONDARY
-            }))
-            .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
-            .hover(move |style| {
-                let style = if selected {
-                    style
-                } else {
-                    style.bg(rgba(BG_HOVER))
-                };
-                style.text_color(rgb(if selected { ACCENT_LIME } else { TEXT_PRIMARY }))
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.act(Action::ProjectSort(target), cx);
-            }))
-            .child(label)
+fn render_project_row(
+    idx: usize,
+    project: &ProjectSummary,
+    total_tokens: u64,
+    params: &ProjectsViewParams<'_>,
+    cx: &mut Context<Dashboard>,
+) -> gpui::Stateful<gpui::Div> {
+    let tok = project_tokens(project);
+    let share = share_ratio(tok, total_tokens);
+    let share_pct = (share * 100.0).round() as u32;
+
+    let (cost_str, cost_color) = row_cost(project.estimated_cost_usd, project.cost_partial);
+    let notes = usage_notes(cache_pct(project), project.task_time_ms);
+    let recency = recency_label(project.last_seen_ms, params.now_ms);
+    let sess_word = if project.sessions == 1 {
+        "session"
+    } else {
+        "sessions"
     };
+    let meta = format!(
+        "{} {sess_word} · {} calls · {}{notes}",
+        project.sessions,
+        compact(project.requests),
+        compact(tok),
+    );
 
-    let mut rows = Vec::with_capacity(sorted.len());
-    for (idx, project) in sorted.iter().enumerate() {
-        let tok = project_tokens(project);
-        let share = share_ratio(tok, total_tokens);
-        let share_pct = (share * 100.0).round() as u32;
-        let (cost_str, cost_color) = format_project_cost(project);
-        let cache_note = cache_pct(project)
-            .filter(|v| *v > 0.5)
-            .map(|v| format!(" · {:.0}% cache", v))
-            .unwrap_or_default();
-        let time_note = project
-            .task_time_ms
-            .filter(|ms| *ms > 0)
-            .map(|ms| format!(" · {}", duration(ms)))
-            .unwrap_or_default();
-        let recency = if project.last_seen_ms > 0 {
-            format_relative_time(project.last_seen_ms, params.now_ms)
-        } else {
-            "Undated".to_owned()
-        };
-        let sess_word = if project.sessions == 1 {
-            "session"
-        } else {
-            "sessions"
-        };
-        let meta = format!(
-            "{} {sess_word} · {} calls · {}{cache_note}{time_note}",
-            project.sessions,
-            compact(project.requests),
-            compact(tok),
-        );
+    let provider_icons = project
+        .providers
+        .iter()
+        .take(4)
+        .map(|slug| ProviderBadge::Project.render(params.assets, slug));
+    let extra_providers = project.providers.len().saturating_sub(4);
+    let project_name = project.project.clone();
+    let is_unassigned = project_name == "Unassigned";
+    let top_model = unknown(&project.top_model);
 
-        let mut provider_icons = Vec::new();
-        for slug in project.providers.iter().take(4) {
-            if let Some(icon) = params.assets.provider_icon(slug) {
-                provider_icons.push(
-                    img(icon)
-                        .size(px(14.))
-                        .rounded(px(3.))
-                        .object_fit(ObjectFit::Contain)
-                        .into_any_element(),
-                );
-            } else {
-                let letter = provider_display(slug)
-                    .chars()
-                    .next()
-                    .unwrap_or('?')
-                    .to_uppercase()
-                    .to_string();
-                provider_icons.push(
-                    div()
-                        .size(px(14.))
-                        .rounded(px(3.))
-                        .bg(rgb(BG_ELEVATED))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(9.))
-                        .text_color(rgb(TEXT_SECONDARY))
-                        .child(letter)
-                        .into_any_element(),
-                );
-            }
-        }
-        let extra_providers = project.providers.len().saturating_sub(4);
-        let project_name = project.project.clone();
-        let is_unassigned = project_name == "Unassigned";
-        let top_model = unknown(&project.top_model);
-
-        rows.push(
-            div()
-                .id(("project-row", idx))
-                .relative()
-                .overflow_hidden()
-                .border_t_1()
-                .border_color(rgba(BORDER_SUBTLE))
-                .px(px(12.))
-                .py(px(10.))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(BG_ROW_HOVER)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.act(Action::DrillProject(project_name.clone()), cx);
-                }))
-                .child(
-                    // Subtle proportional share backdrop bar
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left_0()
-                        .w(relative(share.clamp(0.0, 1.0)))
-                        .bg(rgba((TRACK_BG & 0xFFFF_FF00) | 0x55)),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(7.))
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .font_family(FONT_ICON)
-                                                .text_size(px(12.))
-                                                .text_color(rgb(if is_unassigned {
-                                                    ACCENT_AMBER
-                                                } else {
-                                                    ACCENT_LIME
-                                                }))
-                                                .child("\u{E8B7}"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(if is_unassigned {
-                                                    TEXT_SECONDARY
-                                                } else {
-                                                    TEXT_PRIMARY
-                                                }))
-                                                .truncate()
-                                                .child(project.project.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(5.5))
-                                                .py(px(1.5))
-                                                .rounded(px(4.))
-                                                .bg(rgb(BG_ELEVATED))
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(9.5))
-                                                .text_color(rgb(TEXT_SECONDARY))
-                                                .child(top_model),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(3.))
-                                                .children(provider_icons)
-                                                .when(extra_providers > 0, |d| {
-                                                    d.child(
-                                                        div()
-                                                            .font_family(FONT_MONO)
-                                                            .text_size(px(9.5))
-                                                            .text_color(rgb(TEXT_MUTED))
-                                                            .child(format!("+{extra_providers}")),
-                                                    )
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(TEXT_MUTED))
-                                        .truncate()
-                                        .child(meta),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .items_end()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(cost_color))
-                                                .child(cost_str),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(10.))
-                                                .text_color(rgb(
-                                                    if project
-                                                        .cache_savings_usd
-                                                        .is_some_and(|v| v > 0.01)
-                                                    {
-                                                        ACCENT_POS
-                                                    } else {
-                                                        TEXT_MUTED
-                                                    },
-                                                ))
-                                                .child(format!("{share_pct}% · {recency}")),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(FONT_ICON)
-                                        .text_size(px(10.))
-                                        .text_color(rgb(TEXT_MUTED))
-                                        .child("\u{E76C}"),
-                                ),
-                        ),
-                ),
-        );
-    }
-
-    let table_card = div()
-        .bg(rgb(BG_SURFACE))
-        .border_1()
-        .border_color(rgba(BORDER_SUBTLE))
-        .rounded(px(10.))
+    div()
+        .id(("project-row", idx))
+        .relative()
         .overflow_hidden()
+        .border_t_1()
+        .border_color(rgba(BORDER_SUBTLE))
+        .px(px(12.))
+        .py(px(10.))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(BG_ROW_HOVER)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.act(Action::DrillProject(project_name.clone()), cx);
+        }))
         .child(
             div()
-                .bg(rgb(BG_RECESSED))
-                .px(px(12.))
-                .py(px(8.))
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(relative(share.clamp(0.0, 1.0)))
+                .bg(rgba((TRACK_BG & 0xFFFF_FF00) | 0x55)),
+        )
+        .child(
+            div()
+                .relative()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.))
+                .gap(px(10.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .items_center()
-                        .gap(px(6.))
+                        .flex_col()
+                        .gap(px(4.))
                         .child(
                             div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .child("Projects"),
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font_family(FONT_ICON)
+                                        .text_size(px(12.))
+                                        .text_color(rgb(if is_unassigned {
+                                            ACCENT_AMBER
+                                        } else {
+                                            ACCENT_LIME
+                                        }))
+                                        .child("\u{E8B7}"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(if is_unassigned {
+                                            TEXT_SECONDARY
+                                        } else {
+                                            TEXT_PRIMARY
+                                        }))
+                                        .truncate()
+                                        .child(project.project.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.5))
+                                        .py(px(1.5))
+                                        .rounded(px(4.))
+                                        .bg(rgb(BG_ELEVATED))
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .child(top_model),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .children(provider_icons)
+                                        .when(extra_providers > 0, |d| {
+                                            d.child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .child(format!("+{extra_providers}")),
+                                            )
+                                        }),
+                                ),
                         )
                         .child(
                             div()
                                 .font_family(FONT_MONO)
                                 .text_size(px(10.5))
                                 .text_color(rgb(TEXT_MUTED))
-                                .child(format!("{} · worktrees rolled up", sorted.len())),
+                                .truncate()
+                                .child(meta),
                         ),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(2.))
-                        .child(sort_pill("proj-sort-cost", "Cost", ProjectSort::Cost))
-                        .child(sort_pill("proj-sort-tokens", "Tokens", ProjectSort::Tokens))
-                        .child(sort_pill(
-                            "proj-sort-sessions",
-                            "Sessions",
-                            ProjectSort::Sessions,
-                        ))
-                        .child(sort_pill("proj-sort-recent", "Recent", ProjectSort::Recent)),
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(cost_color))
+                                        .child(cost_str),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.))
+                                        .text_color(rgb(
+                                            if project.cache_savings_usd.is_some_and(|v| v > 0.01) {
+                                                ACCENT_POS
+                                            } else {
+                                                TEXT_MUTED
+                                            },
+                                        ))
+                                        .child(format!("{share_pct}% · {recency}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_ICON)
+                                .text_size(px(10.))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child("\u{E76C}"),
+                        ),
                 ),
         )
-        .children(rows);
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(summary_strip)
-        .child(table_card)
 }

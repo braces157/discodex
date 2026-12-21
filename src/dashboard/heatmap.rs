@@ -10,7 +10,6 @@ use super::{
     },
 };
 
-/// Structured hover payload for the Activity card's live telemetry readout bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeatmapHover {
     pub title: String,

@@ -21,7 +21,6 @@ pub struct CurveStyle {
     pub dim_factor: f32,
 }
 
-/// Paints a crisp 4× MSAA monotone cubic curve with flat translucent fill and clean solid stroke.
 /// Each overlapping path is isolated in its own `paint_layer` for artifact-free DX11 compositing.
 pub fn paint_monotone_area_and_stroke(
     clip_bounds: Bounds<Pixels>,
