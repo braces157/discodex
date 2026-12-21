@@ -22,16 +22,14 @@ use super::{
 use crate::provider::SessionStore;
 
 pub(crate) use self::sessions::droid_log_path;
+pub(super) use self::{jsonl::parse_qwen_file, sessions::parse_copilot_file};
 
 use self::{
     jsonl::{
         parse_antigravity_file, parse_claude_file, parse_codex_file, parse_deepseek_file,
-        parse_gemini_file, parse_qwen_file,
+        parse_gemini_file,
     },
-    sessions::{
-        parse_aider_file, parse_cline_like_file, parse_copilot_file, parse_droid_file,
-        parse_junie_file,
-    },
+    sessions::{parse_aider_file, parse_cline_like_file, parse_droid_file, parse_junie_file},
     sqlite::{parse_crush_db, parse_opencode_db, parse_zcode_db, parse_zed_db},
 };
 
@@ -57,9 +55,9 @@ pub(crate) fn parse_source(
         "antigravity" | "t3-code" => parse_antigravity_file(path, root, provider),
         "deepseek-harness" => parse_deepseek_file(path),
         "gemini-cli" => parse_gemini_file(path),
-        "qwen-code" => parse_qwen_file(path),
+        "qwen-code" => parse_qwen_file::<MAX_RECORDS>(path),
         "factory-droid" => parse_droid_file(path),
-        "copilot-cli" => parse_copilot_file(path),
+        "copilot-cli" => parse_copilot_file::<MAX_RECORDS>(path),
         "junie" => parse_junie_file(path),
         "cline" | "roo-code" => parse_cline_like_file(path, provider),
         "aider" => parse_aider_file(path),
@@ -241,13 +239,56 @@ pub(crate) fn for_each_jsonl_value_filtered(
     Ok(())
 }
 
+#[derive(Default)]
+struct BoundedRecords<const LIMIT: usize> {
+    records: Vec<Record>,
+    overflowed: bool,
+}
+
+impl<const LIMIT: usize> BoundedRecords<LIMIT> {
+    fn push(&mut self, record: Record) -> bool {
+        if self.records.len() == LIMIT {
+            self.overflowed = true;
+            return false;
+        }
+        self.records.push(record);
+        true
+    }
+
+    fn or_fallback(self, fallback: Self) -> Self {
+        if self.records.is_empty() {
+            fallback
+        } else {
+            self
+        }
+    }
+
+    fn append(&mut self, other: Self) {
+        let remaining = LIMIT - self.records.len();
+        self.overflowed |= other.overflowed || other.records.len() > remaining;
+        self.records
+            .extend(other.records.into_iter().take(remaining));
+    }
+
+    fn finish(self, provider: &str, warnings: &mut BTreeSet<String>) -> Vec<Record> {
+        if self.overflowed {
+            warn_record_limit(provider, LIMIT, warnings);
+        }
+        self.records
+    }
+}
+
+fn warn_record_limit(provider: &str, limit: usize, warnings: &mut BTreeSet<String>) {
+    warnings.insert(format!(
+        "{provider} metadata records capped at {limit} per file; coverage is incomplete."
+    ));
+}
+
 fn record_limit_reached(count: usize, provider: &str, warnings: &mut BTreeSet<String>) -> bool {
     if count < MAX_RECORDS {
         return false;
     }
-    warnings.insert(format!(
-        "{provider} metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."
-    ));
+    warn_record_limit(provider, MAX_RECORDS, warnings);
     true
 }
 

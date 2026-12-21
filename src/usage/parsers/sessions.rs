@@ -7,14 +7,14 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    extract_project_from_fields, for_each_jsonl_value, identity, jsonl_reader, label, number,
-    push_record, read_capped_bytes, read_source_bytes, record_limit_reached,
-    resolve_project_from_path, system_time_ms, timestamp_ms, usage_with_cache,
+    BoundedRecords, extract_project_from_fields, for_each_jsonl_value, identity, jsonl_reader,
+    label, number, push_record, read_capped_bytes, read_source_bytes, resolve_project_from_path,
+    system_time_ms, timestamp_ms, usage_with_cache,
 };
 use crate::usage::{
     discovery::fnv1a_64,
     project::ProjectResolver,
-    types::{Context, MAX_RECORDS, ParsedFile, Record, RecordKind, TokenUsage},
+    types::{Context, ParsedFile, Record, RecordKind, TokenUsage},
 };
 
 fn droid_session_name(path: &Path) -> Option<&str> {
@@ -156,7 +156,9 @@ fn copilot_usage_from_obj(u: &Value) -> TokenUsage {
     }
 }
 
-pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
+pub(in crate::usage) fn parse_copilot_file<const LIMIT: usize>(
+    path: &Path,
+) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
     let reader = jsonl_reader(path)?;
     let fallback_session = path
@@ -168,15 +170,15 @@ pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
     let mut session = fallback_session;
     let mut resolver = ProjectResolver::default();
     let mut context = Context::default();
-    let mut task_records = Vec::new();
-    let mut usage_records = Vec::new();
-    let mut shutdown_fallback = Vec::new();
+    let mut task_records = BoundedRecords::<LIMIT>::default();
+    let mut usage_records = BoundedRecords::<LIMIT>::default();
+    let mut shutdown_fallback = BoundedRecords::<LIMIT>::default();
     let mut warnings = std::mem::take(&mut parsed.warnings);
     for_each_jsonl_value(
         reader,
         "copilot-cli",
         &mut warnings,
-        |sequence, value, warnings| {
+        |sequence, value, _| {
             let kind_str = value["type"].as_str().unwrap_or("");
             let data = &value["data"];
             let time = value.get("timestamp").and_then(timestamp_ms).unwrap_or(0);
@@ -206,82 +208,55 @@ pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
                         context.model = m;
                     }
                 }
-                "assistant.turn_start" if !ephemeral => {
-                    let m = label(&data["model"], 128);
-                    if !m.is_empty() {
-                        context.model = m;
+                "assistant.turn_start" | "assistant.turn_end" if !ephemeral => {
+                    let start = kind_str == "assistant.turn_start";
+                    if start {
+                        let model = label(&data["model"], 128);
+                        if !model.is_empty() {
+                            context.model = model;
+                        }
                     }
-                    if let Some(sess) = &session
-                        && task_records.len() < MAX_RECORDS
-                    {
+                    if let Some(sess) = &session {
                         let id = identity(&data["turnId"]).unwrap_or_else(|| "turn".to_owned());
+                        let kind = if start {
+                            RecordKind::Start { id }
+                        } else {
+                            RecordKind::Complete { id }
+                        };
                         task_records.push(Record {
                             session: sess.clone(),
                             context: context.clone(),
                             time,
                             sequence,
                             forked: false,
-                            kind: RecordKind::Start { id },
+                            kind,
                         });
                     }
                 }
-                "assistant.turn_end" if !ephemeral => {
-                    if let Some(sess) = &session
-                        && task_records.len() < MAX_RECORDS
+                "assistant.usage" | "session.usage_checkpoint" | "session.shutdown" => {
+                    let Some(sess) = &session else {
+                        return true;
+                    };
+                    let message_usage = |model, id, usage| Record {
+                        session: sess.clone(),
+                        context: Context {
+                            model,
+                            effort: String::new(),
+                        },
+                        time,
+                        sequence,
+                        forked: false,
+                        kind: RecordKind::MessageUsage {
+                            id,
+                            usage,
+                            write_1h: None,
+                        },
+                    };
+                    let assistant = kind_str == "assistant.usage";
+                    if !assistant
+                        && let Some(metrics) = data.get("modelMetrics").and_then(Value::as_object)
                     {
-                        let id = identity(&data["turnId"]).unwrap_or_else(|| "turn".to_owned());
-                        task_records.push(Record {
-                            session: sess.clone(),
-                            context: context.clone(),
-                            time,
-                            sequence,
-                            forked: false,
-                            kind: RecordKind::Complete { id },
-                        });
-                    }
-                }
-                "assistant.usage" => {
-                    let Some(sess) = &session else {
-                        return true;
-                    };
-                    if record_limit_reached(usage_records.len(), "copilot-cli", warnings) {
-                        return false;
-                    }
-                    let u = data.get("usage").filter(|v| v.is_object()).unwrap_or(data);
-                    let mut model = label(&u["model"], 128);
-                    if model.is_empty() {
-                        model = label(&data["model"], 128);
-                    }
-                    if model.is_empty() {
-                        model = context.model.clone();
-                    }
-                    let usage = copilot_usage_from_obj(u);
-                    if usage.any() {
-                        let id =
-                            identity(&value["id"]).unwrap_or_else(|| format!("line:{sequence}"));
-                        usage_records.push(Record {
-                            session: sess.clone(),
-                            context: Context {
-                                model,
-                                effort: String::new(),
-                            },
-                            time,
-                            sequence,
-                            forked: false,
-                            kind: RecordKind::MessageUsage {
-                                id,
-                                usage,
-                                write_1h: None,
-                            },
-                        });
-                    }
-                }
-                "session.usage_checkpoint" | "session.shutdown" => {
-                    let Some(sess) = &session else {
-                        return true;
-                    };
-                    if let Some(metrics) = data.get("modelMetrics").and_then(Value::as_object) {
-                        let mut batch = Vec::new();
+                        let mut batch = BoundedRecords::<LIMIT>::default();
                         for (idx, (model_key, entry)) in metrics.iter().enumerate() {
                             let u = entry
                                 .get("usage")
@@ -290,69 +265,48 @@ pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
                             let usage = copilot_usage_from_obj(u);
                             if usage.any() {
                                 let model = label(&Value::String(model_key.clone()), 128);
-                                batch.push(Record {
-                                    session: sess.clone(),
-                                    context: Context {
-                                        model,
-                                        effort: String::new(),
-                                    },
-                                    time,
-                                    sequence,
-                                    forked: false,
-                                    kind: RecordKind::MessageUsage {
-                                        id: format!("shutdown:{idx}"),
-                                        usage,
-                                        write_1h: None,
-                                    },
-                                });
+                                if !batch.push(message_usage(
+                                    model,
+                                    format!("shutdown:{idx}"),
+                                    usage,
+                                )) {
+                                    break;
+                                }
                             }
                         }
-                        if !batch.is_empty() {
+                        if !batch.records.is_empty() {
                             shutdown_fallback = batch;
                         }
-                    } else {
-                        let u = data.get("usage").filter(|v| v.is_object()).unwrap_or(data);
-                        let usage = copilot_usage_from_obj(u);
-                        if usage.any() {
-                            let mut model = label(&u["model"], 128);
-                            if model.is_empty() {
-                                model = context.model.clone();
-                            }
-                            shutdown_fallback = vec![Record {
-                                session: sess.clone(),
-                                context: Context {
-                                    model,
-                                    effort: String::new(),
-                                },
-                                time,
-                                sequence,
-                                forked: false,
-                                kind: RecordKind::MessageUsage {
-                                    id: "shutdown:0".to_owned(),
-                                    usage,
-                                    write_1h: None,
-                                },
-                            }];
-                        }
+                        return true;
                     }
+
+                    let u = data.get("usage").filter(|v| v.is_object()).unwrap_or(data);
+                    let usage = copilot_usage_from_obj(u);
+                    if !usage.any() {
+                        return true;
+                    }
+                    let mut model = label(&u["model"], 128);
+                    if assistant && model.is_empty() {
+                        model = label(&data["model"], 128);
+                    }
+                    if model.is_empty() {
+                        model = context.model.clone();
+                    }
+                    if assistant {
+                        let id =
+                            identity(&value["id"]).unwrap_or_else(|| format!("line:{sequence}"));
+                        return usage_records.push(message_usage(model, id, usage));
+                    }
+                    shutdown_fallback = BoundedRecords::default();
+                    shutdown_fallback.push(message_usage(model, "shutdown:0".to_owned(), usage));
                 }
                 _ => {}
             }
             true
         },
     )?;
-    parsed.records.extend(task_records);
-    if usage_records.is_empty() {
-        parsed.records.extend(shutdown_fallback);
-    } else {
-        parsed.records.extend(usage_records);
-    }
-    if parsed.records.len() > MAX_RECORDS {
-        parsed.records.truncate(MAX_RECORDS);
-        warnings.insert(format!(
-            "copilot-cli metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."
-        ));
-    }
+    task_records.append(usage_records.or_fallback(shutdown_fallback));
+    parsed.records = task_records.finish("copilot-cli", &mut warnings);
     parsed.warnings = warnings;
     Ok(parsed)
 }

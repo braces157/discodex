@@ -73,9 +73,7 @@ fn load_projects(conn: &Connection, parsed: &mut ParsedFile, queries: &[&str]) {
         };
         while let Ok(Some(row)) = rows.next() {
             if let Some(sid) = column_text(row, "id")
-                && let Some(dir) = column_text(row, "directory")
-                    .or_else(|| column_text(row, "cwd"))
-                    .or_else(|| column_text(row, "workspace_path"))
+                && let Some(dir) = column_text(row, "project_dir")
             {
                 parsed.record_project_label(sid.trim(), resolver.resolve(&dir));
             }
@@ -91,9 +89,9 @@ pub(super) fn parse_opencode_db(path: &Path, provider: &str) -> io::Result<Parse
         &conn,
         &mut parsed,
         &[
-            "SELECT id, directory FROM session_v2",
-            "SELECT id, directory FROM session",
-            "SELECT id, cwd FROM session",
+            "SELECT id, directory AS project_dir FROM session_v2",
+            "SELECT id, directory AS project_dir FROM session",
+            "SELECT id, cwd AS project_dir FROM session",
         ],
     );
 
@@ -497,11 +495,11 @@ pub(super) fn parse_zcode_db(path: &Path) -> io::Result<ParsedFile> {
         &conn,
         &mut parsed,
         &[
-            "SELECT id, directory FROM session",
-            "SELECT id, cwd FROM session",
-            "SELECT id, cwd FROM sessions",
-            "SELECT id, workspace_path FROM sessions",
-            "SELECT id, directory FROM sessions",
+            "SELECT id, directory AS project_dir FROM session",
+            "SELECT id, cwd AS project_dir FROM session",
+            "SELECT id, cwd AS project_dir FROM sessions",
+            "SELECT id, workspace_path AS project_dir FROM sessions",
+            "SELECT id, directory AS project_dir FROM sessions",
         ],
     );
 

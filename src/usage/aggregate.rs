@@ -251,8 +251,10 @@ impl Aggregate {
     fn add(&mut self, delta: UsageDelta) {
         let first = self.row.requests == 0;
         accumulate_tokens(&mut self.tokens, delta.tokens, first);
-        self.row.estimated_cost_usd = sum_cost(self.row.estimated_cost_usd, delta.cost, first);
-        self.row.cache_savings_usd = sum_cost(self.row.cache_savings_usd, delta.savings, first);
+        self.row.estimated_cost_usd =
+            sum_complete_cost(self.row.estimated_cost_usd, delta.cost, first);
+        self.row.cache_savings_usd =
+            sum_complete_cost(self.row.cache_savings_usd, delta.savings, first);
         self.row.requests = self.row.requests.saturating_add(1);
     }
 
@@ -867,7 +869,7 @@ impl Totals<'_> {
     }
 }
 
-fn sum_cost(previous: Option<f64>, cost: Option<f64>, first: bool) -> Option<f64> {
+fn sum_complete_cost(previous: Option<f64>, cost: Option<f64>, first: bool) -> Option<f64> {
     let sum = if first { cost? } else { previous? + cost? };
     sum.is_finite().then_some(sum)
 }

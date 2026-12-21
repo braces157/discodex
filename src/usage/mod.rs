@@ -262,17 +262,17 @@ impl UsageScanner {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn scan(&mut self) -> UsageSnapshot {
         self.scan_period(UsagePeriod::All)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn scan_period(&mut self, period: UsagePeriod) -> UsageSnapshot {
         self.scan_at(period, now_ms())
     }
@@ -284,7 +284,7 @@ impl UsageScanner {
     }
 
     /// Scans all four usage periods in a single pass, aborting early if `cancel` is set.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn scan_all_periods_cancellable(&mut self, cancel: &AtomicBool) -> Option<UsageBundle> {
         self.scan_all_periods_at(now_ms(), Some(cancel))
     }
@@ -369,7 +369,7 @@ impl UsageScanner {
         Ok(self.store.as_mut().expect("store initialized"))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn scan_at(&mut self, period: UsagePeriod, refreshed_at_ms: i64) -> UsageSnapshot {
         let prepared = self
             .prepare_scan(None)

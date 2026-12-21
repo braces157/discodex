@@ -955,6 +955,126 @@ fn gemini_cli_json_and_jsonl_snapshots_normalize_thoughts_and_official_rates() {
 }
 
 #[test]
+fn qwen_warns_only_when_the_selected_stream_drops_records() {
+    let f = Fixture::new();
+    let parse = |values: &[Value]| {
+        f.write("qwen.jsonl", values);
+        parsers::parse_qwen_file::<2>(&f.0.join("qwen.jsonl")).unwrap()
+    };
+    let fallback =
+        json!({"type":"assistant","sessionId":"s","usageMetadata":{"promptTokenCount":1}});
+    let telemetry = json!({"type":"system","subtype":"ui_telemetry","sessionId":"s",
+        "systemPayload":{"uiEvent":{"event.name":"qwen-code.api_response","input_token_count":2}}});
+    let mut values = vec![fallback.clone(), fallback.clone()];
+    let full = parse(&values);
+    assert_eq!(full.records.len(), 2);
+    assert!(full.warnings.is_empty());
+    values.push(fallback);
+    let capped = parse(&values);
+    assert_eq!(capped.records.len(), 2);
+    assert_eq!(capped.warnings.len(), 1);
+    assert!(
+        capped
+            .warnings
+            .contains("qwen-code metadata records capped at 2 per file; coverage is incomplete.")
+    );
+
+    values.push(telemetry.clone());
+    let preferred = parse(&values);
+    assert!(preferred.warnings.is_empty());
+    assert_eq!(preferred.records.len(), 1);
+    assert_eq!(preferred.records[0].sequence, 4);
+    values.extend([telemetry.clone(), telemetry]);
+    assert_eq!(parse(&values).warnings, capped.warnings);
+}
+
+#[test]
+fn copilot_caps_turns_and_combined_usage_in_task_first_order() {
+    let f = Fixture::new();
+    let parse = |values: &[Value]| {
+        f.write("events.jsonl", values);
+        parsers::parse_copilot_file::<2>(&f.0.join("events.jsonl")).unwrap()
+    };
+    let start = json!({"type":"assistant.turn_start","data":{"turnId":"t","model":"first"}});
+    let end = json!({"type":"assistant.turn_end","data":{"turnId":"t","model":"ignored"}});
+    let mut values = vec![
+        start.clone(),
+        json!({"type":"assistant.turn_end","ephemeral":true}),
+        end,
+    ];
+    let full = parse(&values);
+    assert!(full.warnings.is_empty());
+    assert_eq!(full.records.len(), 2);
+    assert_eq!(full.records[1].context.model, "first");
+    assert_eq!(full.records[1].sequence, 3);
+
+    values.push(start);
+    let overflow = parse(&values);
+    assert_eq!(overflow.records.len(), 2);
+    assert_eq!(overflow.warnings.len(), 1);
+    assert!(
+        overflow
+            .warnings
+            .contains("copilot-cli metadata records capped at 2 per file; coverage is incomplete.")
+    );
+    values.pop();
+    values.insert(
+        0,
+        json!({"type":"assistant.usage","data":{"inputTokens":1}}),
+    );
+    let combined = parse(&values);
+    assert_eq!(combined.warnings, overflow.warnings);
+    assert_eq!(combined.records.len(), 2);
+    assert_eq!(combined.records[0].sequence, 2);
+    assert_eq!(combined.records[1].sequence, 4);
+}
+
+#[test]
+fn copilot_prefers_assistant_usage_over_the_last_nonempty_checkpoint() {
+    let f = Fixture::new();
+    let parse = |values: &[Value]| {
+        f.write("events.jsonl", values);
+        parsers::parse_copilot_file::<1>(&f.0.join("events.jsonl")).unwrap()
+    };
+    let mut values = vec![
+        json!({"type":"session.usage_checkpoint","data":{"inputTokens":1}}),
+        json!({"type":"session.shutdown","data":{"modelMetrics":{"a":{"inputTokens":1},"b":{"inputTokens":2}}}}),
+        json!({"type":"session.shutdown","data":{"modelMetrics":{}}}),
+    ];
+    let fallback = parse(&values);
+    assert_eq!(fallback.warnings.len(), 1);
+    assert_eq!(fallback.records[0].sequence, 2);
+    assert!(
+        matches!(&fallback.records[0].kind, types::RecordKind::MessageUsage { id, .. } if id == "shutdown:0")
+    );
+    values.push(json!({"type":"assistant.usage","data":{"inputTokens":3}}));
+    values.push(json!({"type":"assistant.usage","data":{}}));
+    let preferred = parse(&values);
+    assert!(preferred.warnings.is_empty());
+    assert_eq!(preferred.records.len(), 1);
+    assert_eq!(preferred.records[0].sequence, 4);
+}
+
+#[test]
+fn zcode_projects_fall_back_to_workspace_path_when_cwd_is_null() {
+    let f = Fixture::new();
+    let db = f.0.join("db.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE sessions (id TEXT, cwd TEXT, workspace_path TEXT);")
+        .unwrap();
+    let project = f.0.join("Workspace");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    conn.execute(
+        "INSERT INTO sessions VALUES ('s', NULL, ?1)",
+        [project.to_str().unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+    let parsed = parse_source(&db, &f.0, "zcode", SessionStore::Sqlite).unwrap();
+    assert_eq!(parsed.session_projects["s"], "Workspace");
+}
+
+#[test]
 fn qwen_code_prefers_ui_telemetry_and_falls_back_to_assistant_usage() {
     let f = Fixture::new();
     f.write(

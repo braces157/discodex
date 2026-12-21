@@ -385,7 +385,8 @@ impl Discovery<'_> {
             ));
             return ordered;
         };
-        let limit = MAX_ENTRIES.saturating_sub(*self.entries) + 1;
+        let remaining = MAX_ENTRIES.saturating_sub(*self.entries);
+        let limit_with_truncation_sentinel = remaining + 1;
         for entry in children {
             let Ok(entry) = entry else {
                 self.warnings.insert(format!(
@@ -395,7 +396,7 @@ impl Discovery<'_> {
                 continue;
             };
             ordered.insert(entry.path(), entry);
-            if ordered.len() > limit {
+            if ordered.len() > limit_with_truncation_sentinel {
                 ordered.pop_last();
             }
         }

@@ -8,13 +8,14 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    extract_project_from_fields, for_each_jsonl_value, for_each_jsonl_value_filtered, identity,
-    is_zstd_path, jsonl_reader, label, number, push_record, read_source_bytes, read_zstd_bytes,
-    record_limit_reached, task_id, timestamp_ms, usage_with_cache,
+    BoundedRecords, extract_project_from_fields, for_each_jsonl_value,
+    for_each_jsonl_value_filtered, identity, is_zstd_path, jsonl_reader, label, number,
+    push_record, read_source_bytes, read_zstd_bytes, record_limit_reached, task_id, timestamp_ms,
+    usage_with_cache,
 };
 use crate::usage::{
     project::{ProjectResolver, resolve_project_name},
-    types::{Context, MAX_RECORDS, ParsedFile, Record, RecordKind, TokenUsage},
+    types::{Context, ParsedFile, Record, RecordKind, TokenUsage},
 };
 
 fn parse_rollout(
@@ -726,13 +727,13 @@ pub(super) fn parse_gemini_file(path: &Path) -> io::Result<ParsedFile> {
     Ok(parsed)
 }
 
-pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
+pub(in crate::usage) fn parse_qwen_file<const LIMIT: usize>(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
     let reader = jsonl_reader(path)?;
     let mut session = None;
     let mut resolver = ProjectResolver::default();
-    let mut telemetry = Vec::new();
-    let mut fallback = Vec::new();
+    let mut telemetry = BoundedRecords::<LIMIT>::default();
+    let mut fallback = BoundedRecords::<LIMIT>::default();
     let mut warnings = std::mem::take(&mut parsed.warnings);
     for_each_jsonl_value(
         reader,
@@ -762,9 +763,6 @@ pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
                     warnings.insert("qwen-code records without a session ID were excluded because sessions and duplicated usage cannot be identified safely.".to_owned());
                     return true;
                 };
-                if record_limit_reached(telemetry.len(), "qwen-code", warnings) {
-                    return false;
-                }
                 let time = ui
                     .get("event.timestamp")
                     .and_then(timestamp_ms)
@@ -778,7 +776,7 @@ pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
                     number(ui, "output_token_count"),
                     number(ui, "thoughts_token_count"),
                 );
-                telemetry.push(Record {
+                return telemetry.push(Record {
                     session: sess.clone(),
                     context: Context {
                         model: label(&ui["model"], 128),
@@ -798,7 +796,7 @@ pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
                     warnings.insert("qwen-code records without a session ID were excluded because sessions and duplicated usage cannot be identified safely.".to_owned());
                     return true;
                 };
-                if fallback.len() < MAX_RECORDS {
+                if !fallback.overflowed {
                     let um = &value["usageMetadata"];
                     let id = identity(&value["uuid"])
                         .or_else(|| identity(&value["messageId"]))
@@ -838,11 +836,9 @@ pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
             true
         },
     )?;
-    parsed.records = if telemetry.is_empty() {
-        fallback
-    } else {
-        telemetry
-    };
+    parsed.records = telemetry
+        .or_fallback(fallback)
+        .finish("qwen-code", &mut warnings);
     parsed.warnings = warnings;
     Ok(parsed)
 }
