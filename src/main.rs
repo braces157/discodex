@@ -27,7 +27,8 @@ mod watcher;
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    ops::ControlFlow,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{SystemTime, UNIX_EPOCH},
@@ -226,6 +227,17 @@ fn acquire_single_instance(
     Ok(None)
 }
 
+fn attach_parent_console() {
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    unsafe {
+        if GetStdHandle(STD_OUTPUT_HANDLE).is_err() {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let action = parse_cli_action(std::env::args().skip(1));
     match action {
@@ -253,14 +265,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return Ok(std::process::ExitCode::SUCCESS);
         }
         CliAction::Stats(opts) => {
-            use windows::Win32::System::Console::{
-                ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
-            };
-            unsafe {
-                if GetStdHandle(STD_OUTPUT_HANDLE).is_err() {
-                    let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-                }
-            }
+            attach_parent_console();
             let output = cli_stats::run_stats_cli(opts)?;
             print!("{output}");
             if !output.ends_with('\n') {
@@ -269,14 +274,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return Ok(std::process::ExitCode::SUCCESS);
         }
         CliAction::Diagnostics => {
-            use windows::Win32::System::Console::{
-                ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
-            };
-            unsafe {
-                if GetStdHandle(STD_OUTPUT_HANDLE).is_err() {
-                    let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-                }
-            }
+            attach_parent_console();
             let path = AppConfig::path()?;
             let config = if path.exists() {
                 AppConfig::load(&path)?
@@ -365,19 +363,16 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let (tx, rx) = mpsc::channel::<WorkerEvent>();
     let worker_status = Arc::clone(&status);
     let worker_tx = tx.clone();
-    let worker_config_path = config_path.clone();
     let worker = thread::spawn(move || {
         log_line("worker_loop started");
-        worker_loop(
-            rx,
-            worker_tx,
-            worker_status,
+        let worker = Worker::new(
             config,
-            worker_config_path,
+            config_path,
             rates_path,
             session_sources,
             preloader_handle,
         );
+        worker.run(rx, worker_tx, worker_status);
         log_line("worker_loop exited");
     });
 
@@ -411,201 +406,271 @@ fn sync_start_with_windows(enabled: bool) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn worker_loop(
-    rx: mpsc::Receiver<WorkerEvent>,
-    tx: mpsc::Sender<WorkerEvent>,
-    status: Arc<Mutex<TrayStatus>>,
-    mut config: AppConfig,
-    config_path: PathBuf,
-    rates_path: PathBuf,
-    session_sources: Vec<SessionSource>,
-    usage_preloader: Option<usage_cache::UsagePreloaderHandle>,
-) {
-    let mut activity = ActivityState::default();
-    let live_path = live_agents::live_snapshot_path(&config_path);
-    let mut live_tracker = live_agents::LiveAgentTracker::from_existing(&live_path);
-    let mut schedule = Schedule::new(&session_sources);
-    let mut ingestion = Ingestion::new(session_sources);
-    let mut effective_application_ids = config.effective_discord_application_ids();
-    let mut publisher = DiscordPublisher::new(effective_application_ids.clone());
-    ingestion.bootstrap(&mut activity);
-    let startup_now = now_ms();
-    activity.expire_terminal_candidates(startup_now);
-    activity.discard_stale_active(startup_now, SESSION_ACTIVE_TIMEOUT_MS);
-    let mut historical_completed: Vec<_> = activity
-        .take_completed_live_agents()
-        .into_iter()
-        .filter(|entry| entry.provider_slug != "t3-code" && entry.duration_ms > 0)
-        .collect();
-    for source in ingestion.sources() {
-        if source.provider == Provider::T3Code {
-            historical_completed.extend(sources::t3_code::recent_completed_runs(&source.root, 12));
-        }
-    }
-    live_tracker.seed_history(historical_completed, &config.privacy);
-    activity.clear_bootstrap_completion_state();
-    log_line(&format!(
-        "read historical logs. Initial presence: {:?}",
-        activity
-            .selected_presences(
-                publisher.slot_count().max(1),
-                &config.priority_providers(),
-                None,
-            )
-            .into_iter()
-            .map(|snapshot| snapshot.redacted(&config.privacy))
-            .collect::<Vec<_>>()
-    ));
+struct Watches {
+    watcher: Option<RecommendedWatcher>,
+    status: HashMap<PathBuf, Result<(), String>>,
+    pending_usage: Vec<PathBuf>,
+}
 
-    let watch_tx = tx.clone();
-    let mut fs_watcher = RecommendedWatcher::new(
-        move |result: notify::Result<notify::Event>| {
-            if let Ok(event) = result
-                && !event.paths.is_empty()
-            {
-                let _ = watch_tx.send(WorkerEvent::Paths(event.paths));
+impl Watches {
+    fn start(tx: mpsc::Sender<WorkerEvent>, config_path: &Path, ingestion: &mut Ingestion) -> Self {
+        let watcher = RecommendedWatcher::new(
+            move |result: notify::Result<notify::Event>| {
+                if let Ok(event) = result
+                    && !event.paths.is_empty()
+                {
+                    let _ = tx.send(WorkerEvent::Paths(event.paths));
+                }
+            },
+            notify::Config::default(),
+        )
+        .ok();
+
+        let mut watches = Self {
+            watcher,
+            status: HashMap::new(),
+            pending_usage: usage::extra_usage_watch_roots(ingestion.sources()),
+        };
+        if watches.watcher.is_none() {
+            for source in ingestion.sources() {
+                watches.status.insert(
+                    source.root.clone(),
+                    Err("Filesystem watcher unavailable".to_string()),
+                );
             }
-        },
-        notify::Config::default(),
-    )
-    .ok();
+            return watches;
+        }
+        watches.register_roots(ingestion, false);
+        if let (Some(watcher), Some(parent)) = (&mut watches.watcher, config_path.parent()) {
+            let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
+        }
+        watches
+    }
 
-    let mut watch_status = HashMap::new();
-    let extra_usage_roots = usage::extra_usage_watch_roots(ingestion.sources());
-    let mut extra_usage_watched: HashMap<PathBuf, bool> = HashMap::new();
-    if let Some(watcher) = fs_watcher.as_mut() {
+    fn register_roots(&mut self, ingestion: &mut Ingestion, retry: bool) {
+        let Some(watcher) = &mut self.watcher else {
+            return;
+        };
         let mut newly_watched = Vec::new();
         for source in ingestion.sources() {
-            if source.provider == Provider::Aider || source.provider == Provider::T3Code {
-                // Aider writes into the working tree of a repository, and T3 Code's
-                // userdata folder holds noisy trace logs and browser caches alongside
-                // `statev2.sqlite`; both are polled instead of watched recursively.
+            // Recursive watches would include Aider working trees and T3's browser caches.
+            if matches!(source.provider, Provider::Aider | Provider::T3Code)
+                || !source.root.exists()
+                || (retry && matches!(self.status.get(&source.root), Some(Ok(()))))
+            {
                 continue;
             }
-            if source.root.exists() {
-                let res = watcher
-                    .watch(&source.root, RecursiveMode::Recursive)
-                    .map_err(|_| "Could not subscribe to filesystem changes".to_string());
-                if res.is_ok() {
-                    newly_watched.push(source.root.clone());
-                }
-                watch_status.insert(source.root.clone(), res);
+            let result = watcher
+                .watch(&source.root, RecursiveMode::Recursive)
+                .map_err(|_| "Could not subscribe to filesystem changes".to_string());
+            if result.is_ok() {
+                newly_watched.push(source.root.clone());
             }
+            self.status.insert(source.root.clone(), result);
         }
         for root in newly_watched {
             ingestion.mark_watched_root(&root);
         }
-        for root in &extra_usage_roots {
-            if root.exists() {
-                extra_usage_watched.insert(
-                    root.clone(),
-                    watcher.watch(root, RecursiveMode::Recursive).is_ok(),
-                );
+        self.pending_usage.retain(|root| {
+            !root.exists() || watcher.watch(root, RecursiveMode::Recursive).is_err()
+        });
+    }
+}
+
+struct Worker {
+    config: AppConfig,
+    config_path: PathBuf,
+    rates_path: PathBuf,
+    usage_preloader: Option<usage_cache::UsagePreloaderHandle>,
+    activity: ActivityState,
+    ingestion: Ingestion,
+    schedule: Schedule,
+    live_path: PathBuf,
+    live_tracker: live_agents::LiveAgentTracker,
+    effective_application_ids: Vec<String>,
+    publisher: DiscordPublisher,
+}
+
+impl Worker {
+    fn new(
+        config: AppConfig,
+        config_path: PathBuf,
+        rates_path: PathBuf,
+        session_sources: Vec<SessionSource>,
+        usage_preloader: Option<usage_cache::UsagePreloaderHandle>,
+    ) -> Self {
+        let live_path = live_agents::live_snapshot_path(&config_path);
+        let effective_application_ids = config.effective_discord_application_ids();
+        Self {
+            config,
+            config_path,
+            rates_path,
+            usage_preloader,
+            activity: ActivityState::default(),
+            live_tracker: live_agents::LiveAgentTracker::from_existing(&live_path),
+            live_path,
+            schedule: Schedule::new(&session_sources),
+            ingestion: Ingestion::new(session_sources),
+            publisher: DiscordPublisher::new(effective_application_ids.clone()),
+            effective_application_ids,
+        }
+    }
+
+    fn bootstrap(&mut self) {
+        self.ingestion.bootstrap(&mut self.activity);
+        let startup_now = now_ms();
+        self.activity.expire_terminal_candidates(startup_now);
+        self.activity
+            .discard_stale_active(startup_now, SESSION_ACTIVE_TIMEOUT_MS);
+        let mut historical_completed: Vec<_> = self
+            .activity
+            .take_completed_live_agents()
+            .into_iter()
+            .filter(|entry| {
+                entry.provider_slug != Provider::T3Code.logo_slug() && entry.duration_ms > 0
+            })
+            .collect();
+        for source in self.ingestion.sources() {
+            if source.provider == Provider::T3Code {
+                historical_completed
+                    .extend(sources::t3_code::recent_completed_runs(&source.root, 12));
             }
         }
-        if let Some(parent) = config_path.parent() {
-            let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
-        }
+        self.live_tracker
+            .seed_history(historical_completed, &self.config.privacy);
+        self.activity.clear_bootstrap_completion_state();
+        log_line(&format!(
+            "read historical logs. Initial presence: {:?}",
+            self.activity
+                .selected_presences(
+                    self.publisher.slot_count().max(1),
+                    &self.config.priority_providers(),
+                    None,
+                )
+                .into_iter()
+                .map(|snapshot| snapshot.redacted(&self.config.privacy))
+                .collect::<Vec<_>>()
+        ));
     }
 
-    if fs_watcher.is_none() {
-        for source in ingestion.sources() {
-            watch_status.insert(
-                source.root.clone(),
-                Err("Filesystem watcher unavailable".to_string()),
+    fn run(
+        mut self,
+        rx: mpsc::Receiver<WorkerEvent>,
+        tx: mpsc::Sender<WorkerEvent>,
+        status: Arc<Mutex<TrayStatus>>,
+    ) {
+        self.bootstrap();
+        let mut watches = Watches::start(tx.clone(), &self.config_path, &mut self.ingestion);
+        let mut last_desired = Vec::new();
+        let hud_sensor = hud_sensor::HudSensor::start(&self.config.hud);
+
+        loop {
+            let now = now_ms();
+            self.poll_activity(now, &mut watches);
+            let desired = self.desired_presences();
+            let changed = desired != last_desired;
+            if changed {
+                log_line(&format!("desired presence changed: {:?}", desired));
+                last_desired = desired;
+            }
+            self.sync_live_agents(now, &hud_sensor);
+            self.publish(now, &last_desired, changed);
+            update_status(
+                &status,
+                &self.config,
+                &self.effective_application_ids,
+                &self.publisher,
+                &last_desired,
             );
-        }
-    }
-    let mut last_desired: Vec<PresenceSnapshot> = Vec::new();
-    let hud_sensor = hud_sensor::HudSensor::start(&config.hud);
 
-    loop {
-        let now = now_ms();
-        let due = schedule.due(now, config.foreground_detection);
+            let timeout = self.schedule.timeout(
+                now,
+                &self.activity,
+                !last_desired.is_empty(),
+                self.publisher.all_needed_connected(last_desired.len()),
+                self.publisher.next_flush_deadline_ms(),
+            );
+            let received = match timeout {
+                Some(duration) => rx.recv_timeout(duration),
+                None => rx.recv().map_err(mpsc::RecvTimeoutError::from),
+            };
+            let event = match received {
+                Ok(event) => event,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if self.handle_event(event, &hud_sensor, &watches).is_break() {
+                break;
+            }
+        }
+
+        let _ = live_agents::save_live_snapshot(
+            &self.live_path,
+            &self.live_tracker.cleared_snapshot(now_ms()),
+        );
+        self.publisher.clear_all(&self.config.privacy);
+    }
+
+    fn poll_activity(&mut self, now: i64, watches: &mut Watches) {
+        let due = self.schedule.due(now, self.config.foreground_detection);
         if due.stores {
-            ingestion.poll_stores(&mut activity);
+            self.ingestion.poll_stores(&mut self.activity);
         }
         if due.aider {
-            ingestion.poll_aider(&mut activity);
+            self.ingestion.poll_aider(&mut self.activity);
         }
 
-        if let Some(watcher) = fs_watcher.as_mut() {
-            let mut newly_watched = Vec::new();
-            for source in ingestion.sources() {
-                if source.provider == Provider::Aider || source.provider == Provider::T3Code {
-                    continue;
-                }
-                if source.root.exists() && !matches!(watch_status.get(&source.root), Some(Ok(()))) {
-                    let res = watcher
-                        .watch(&source.root, RecursiveMode::Recursive)
-                        .map_err(|_| "Could not subscribe to filesystem changes".to_string());
-                    if res.is_ok() {
-                        newly_watched.push(source.root.clone());
-                    }
-                    watch_status.insert(source.root.clone(), res);
-                }
-            }
-            for root in newly_watched {
-                ingestion.mark_watched_root(&root);
-            }
-            for root in &extra_usage_roots {
-                if root.exists() && !extra_usage_watched.get(root).copied().unwrap_or(false) {
-                    extra_usage_watched.insert(
-                        root.clone(),
-                        watcher.watch(root, RecursiveMode::Recursive).is_ok(),
-                    );
-                }
-            }
-        }
-
+        watches.register_roots(&mut self.ingestion, true);
         // A deleted session must not become a completion when its deadline is due.
-        ingestion.prune_deleted_log_sessions(&mut activity);
-        activity.expire_terminal_candidates(now);
-        activity.discard_stale_active(now, SESSION_ACTIVE_TIMEOUT_MS);
+        self.ingestion
+            .prune_deleted_log_sessions(&mut self.activity);
+        self.activity.expire_terminal_candidates(now);
+        self.activity
+            .discard_stale_active(now, SESSION_ACTIVE_TIMEOUT_MS);
+    }
 
-        let max_slots = publisher.slot_count().max(1);
-        let priority = config.priority_providers();
-        let desired: Vec<PresenceSnapshot> = if !config.enabled {
-            Vec::new()
-        } else if let Some(started_at_ms) = schedule.test_started_at_ms() {
+    fn desired_presences(&self) -> Vec<PresenceSnapshot> {
+        if !self.config.enabled {
+            return Vec::new();
+        }
+        let max_slots = self.publisher.slot_count().max(1);
+        let priority = self.config.priority_providers();
+        if let Some(started_at_ms) = self.schedule.test_started_at_ms() {
             build_test_presences(started_at_ms, max_slots, &priority)
         } else {
-            activity.selected_presences(max_slots, &priority, schedule.foreground_presence())
+            self.activity.selected_presences(
+                max_slots,
+                &priority,
+                self.schedule.foreground_presence(),
+            )
         }
         .into_iter()
-        .map(|snapshot| snapshot.redacted(&config.privacy))
-        .collect();
+        .map(|snapshot| snapshot.redacted(&self.config.privacy))
+        .collect()
+    }
 
-        let desired_changed = desired != last_desired;
-        if desired_changed {
-            log_line(&format!("desired presence changed: {:?}", desired));
-            last_desired = desired.clone();
-        }
-
-        let live_entries = activity.all_active_live_agents();
-        let completed_entries = activity.take_completed_live_agents();
-        let (live_snapshot, newly_completed) = live_tracker.sync(
+    fn sync_live_agents(&mut self, now: i64, hud_sensor: &hud_sensor::HudSensor) {
+        let live_entries = self.activity.all_active_live_agents();
+        let completed_entries = self.activity.take_completed_live_agents();
+        let (live_snapshot, newly_completed) = self.live_tracker.sync(
             live_entries,
             completed_entries,
             now,
-            config.notifications.min_duration_secs,
-            &config.privacy,
+            self.config.notifications.min_duration_secs,
+            &self.config.privacy,
         );
         if let Some(snapshot) = live_snapshot {
-            match live_agents::save_live_snapshot(&live_path, &snapshot) {
-                Ok(()) => live_tracker.mark_published(&snapshot),
+            match live_agents::save_live_snapshot(&self.live_path, &snapshot) {
+                Ok(()) => self.live_tracker.mark_published(&snapshot),
                 Err(error) => log_line(&format!("Could not save live-agents.json: {error}")),
             }
         }
-        let newly_waiting = live_tracker.take_newly_waiting();
-        let completed_peek = live_tracker.take_completed_for_peek();
-        let hud_handles_alerts = config.hud.enabled && config.hud.auto_peek;
-        let should_auto_peek = (config.notifications.notify_on_complete && completed_peek)
+        let newly_waiting = self.live_tracker.take_newly_waiting();
+        let completed_peek = self.live_tracker.take_completed_for_peek();
+        let hud_handles_alerts = self.config.hud.enabled && self.config.hud.auto_peek;
+        let should_auto_peek = (self.config.notifications.notify_on_complete && completed_peek)
             || !newly_waiting.is_empty();
-        // When the top-edge Dynamic Island HUD auto-peek is active, notify exclusively
-        // from the top island instead of also showing Windows bottom-right tray balloons.
-        if config.notifications.notify_on_complete && !hud_handles_alerts {
+        if self.config.notifications.notify_on_complete && !hud_handles_alerts {
             for done in newly_completed {
                 let dur = live_agents::format_duration_short(done.duration_ms);
                 let step_suffix = events::StepSummary::from_steps(&done.steps)
@@ -624,192 +689,149 @@ fn worker_loop(
         if should_auto_peek {
             hud_sensor.trigger_auto_peek();
         }
+    }
 
+    fn publish(&mut self, now: i64, desired: &[PresenceSnapshot], desired_changed: bool) {
         let has_presence = !desired.is_empty();
-        let needed_connected = publisher.all_needed_connected(desired.len());
-        let allow_reconnect = schedule.can_publish(now, has_presence, needed_connected);
-        let force_refresh = schedule.force_refresh(now, has_presence, needed_connected);
-        let flush_due = publisher.has_due_flush(now);
+        let needed_connected = self.publisher.all_needed_connected(desired.len());
+        let allow_reconnect = self
+            .schedule
+            .can_publish(now, has_presence, needed_connected);
+        let force_refresh = self
+            .schedule
+            .force_refresh(now, has_presence, needed_connected);
+        let flush_due = self.publisher.has_due_flush(now);
         if allow_reconnect
             || force_refresh
             || flush_due
-            || (desired_changed && publisher.is_connected())
+            || (desired_changed && self.publisher.is_connected())
         {
-            let sync_res = publisher.sync_many(
-                &desired,
+            let sync_res = self.publisher.sync_many(
+                desired,
                 now,
                 force_refresh,
                 allow_reconnect,
-                &config.privacy,
+                &self.config.privacy,
             );
             if let Err(error) = sync_res {
                 log_line(&format!("publisher.sync error: {error}"));
-                schedule.publish_failed(now);
+                self.schedule.publish_failed(now);
             } else {
-                schedule.published(
+                self.schedule.published(
                     now,
-                    publisher.all_needed_connected(desired.len()),
+                    self.publisher.all_needed_connected(desired.len()),
                     force_refresh,
                 );
             }
         }
+    }
 
-        update_status(
-            &status,
-            &config,
-            &effective_application_ids,
-            &publisher,
-            &desired,
-        );
+    fn set_presence_config(&mut self, config: AppConfig) {
+        self.config = config;
+        let ids = self.config.effective_discord_application_ids();
+        if ids != self.effective_application_ids {
+            self.publisher.clear_all(&self.config.privacy);
+            self.publisher = DiscordPublisher::new(ids.clone());
+            self.effective_application_ids = ids;
+        }
+    }
 
-        let timeout = schedule.timeout(
-            now,
-            &activity,
-            has_presence,
-            publisher.all_needed_connected(desired.len()),
-            publisher.next_flush_deadline_ms(),
-        );
+    fn handle_paths(&mut self, paths: Vec<PathBuf>, hud_sensor: &hud_sensor::HudSensor) {
+        if let Some(preloader) = &self.usage_preloader {
+            match usage_cache::classify_changed_paths(&paths, &self.config_path, &self.rates_path) {
+                usage_cache::PathChange::RatesChanged => preloader.request_refresh(),
+                usage_cache::PathChange::SessionDirty => preloader.mark_dirty(),
+                usage_cache::PathChange::None => {}
+            }
+        }
+        let mut reload_config = false;
+        for path in paths {
+            if path == self.config_path {
+                reload_config = true;
+                continue;
+            }
+            self.ingestion.handle_path(&mut self.activity, &path);
+        }
 
-        let event = match timeout {
-            Some(duration) => match rx.recv_timeout(duration) {
-                Ok(event) => Some(event),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            },
-            None => match rx.recv() {
-                Ok(event) => Some(event),
-                Err(_) => break,
-            },
-        };
+        if reload_config && let Ok(reloaded) = self.config.reload(&self.config_path) {
+            self.set_presence_config(reloaded);
+            sync_start_with_windows(self.config.start_with_windows);
+            hud_sensor.update(&self.config.hud);
+        }
+    }
 
-        let Some(event) = event else {
-            continue;
-        };
-
+    fn handle_event(
+        &mut self,
+        event: WorkerEvent,
+        hud_sensor: &hud_sensor::HudSensor,
+        watches: &Watches,
+    ) -> ControlFlow<()> {
         match event {
             WorkerEvent::Resume => {
                 hud_sensor.resume();
-                if let Some(preloader) = &usage_preloader {
+                if let Some(preloader) = &self.usage_preloader {
                     preloader.request_refresh();
                 }
             }
-            WorkerEvent::Paths(paths) => {
-                if let Some(preloader) = &usage_preloader {
-                    match usage_cache::classify_changed_paths(&paths, &config_path, &rates_path) {
-                        usage_cache::PathChange::RatesChanged => preloader.request_refresh(),
-                        usage_cache::PathChange::SessionDirty => preloader.mark_dirty(),
-                        usage_cache::PathChange::None => {}
-                    }
-                }
-                let mut reload_config = false;
-                for path in paths {
-                    if path == config_path {
-                        reload_config = true;
-                        continue;
-                    }
-                    ingestion.handle_path(&mut activity, &path);
-                }
-                if reload_config && let Ok(reloaded) = config.reload(&config_path) {
-                    let reloaded_application_ids = reloaded.effective_discord_application_ids();
-                    let app_ids_changed = reloaded_application_ids != effective_application_ids;
-                    config = reloaded;
-                    if app_ids_changed {
-                        publisher.clear_all(&config.privacy);
-                        effective_application_ids = reloaded_application_ids;
-                        publisher = DiscordPublisher::new(effective_application_ids.clone());
-                    }
-                    sync_start_with_windows(config.start_with_windows);
-                    hud_sensor.update(&config.hud);
-                }
-            }
+            WorkerEvent::Paths(paths) => self.handle_paths(paths, hud_sensor),
             WorkerEvent::ToggleEnabled => {
-                config.enabled = !config.enabled;
-                let _ = config.save(&config_path);
+                self.config.enabled = !self.config.enabled;
+                let _ = self.config.save(&self.config_path);
             }
             WorkerEvent::ToggleDualPresence => {
-                if let Ok(updated) = config.toggle_dual_presence_file(&config_path) {
-                    config = updated;
-                    let updated_ids = config.effective_discord_application_ids();
-                    if updated_ids != effective_application_ids {
-                        publisher.clear_all(&config.privacy);
-                        effective_application_ids = updated_ids;
-                        publisher = DiscordPublisher::new(effective_application_ids.clone());
-                    }
+                if let Ok(updated) = self.config.toggle_dual_presence_file(&self.config_path) {
+                    self.set_presence_config(updated);
                 }
             }
-            WorkerEvent::ToggleTopHud => match config.toggle_hud_enabled_file(&config_path) {
-                Ok(updated) => {
-                    config = updated;
-                    hud_sensor.update(&config.hud);
-                }
-                Err(error) => {
-                    log_line(&format!("Could not save HUD setting: {error}"));
-                }
-            },
-            WorkerEvent::SetHudPet(pet) => match config.set_hud_pet_file(&config_path, pet) {
-                Ok(updated) => {
-                    config = updated;
-                    hud_sensor.update(&config.hud);
-                }
-                Err(error) => log_line(&format!("Could not save HUD pet: {error}")),
-            },
-            WorkerEvent::SetTheme(theme) => match config.set_theme_file(&config_path, theme) {
-                Ok(updated) => {
-                    config = updated;
-                    hud_sensor.update(&config.hud);
-                }
-                Err(error) => log_line(&format!("Could not save theme: {error}")),
-            },
+            WorkerEvent::ToggleTopHud => self.apply_hud_update(
+                hud_sensor,
+                "HUD setting",
+                self.config.toggle_hud_enabled_file(&self.config_path),
+            ),
+            WorkerEvent::SetHudPet(pet) => self.apply_hud_update(
+                hud_sensor,
+                "HUD pet",
+                self.config.set_hud_pet_file(&self.config_path, pet),
+            ),
+            WorkerEvent::SetTheme(theme) => self.apply_hud_update(
+                hud_sensor,
+                "theme",
+                self.config.set_theme_file(&self.config_path, theme),
+            ),
             WorkerEvent::ToggleForegroundDetection => {
-                config.foreground_detection = !config.foreground_detection;
-                let _ = config.save(&config_path);
+                self.config.foreground_detection = !self.config.foreground_detection;
+                let _ = self.config.save(&self.config_path);
             }
             WorkerEvent::ToggleStartup => {
-                config.start_with_windows = !config.start_with_windows;
-                match config::set_start_with_windows(config.start_with_windows) {
+                self.config.start_with_windows = !self.config.start_with_windows;
+                match config::set_start_with_windows(self.config.start_with_windows) {
                     Ok(()) => {
-                        let _ = config.save(&config_path);
+                        let _ = self.config.save(&self.config_path);
                     }
                     Err(error) => {
                         log_line(&format!("Could not toggle Start with Windows: {error}"));
-                        config.start_with_windows = !config.start_with_windows;
+                        self.config.start_with_windows = !self.config.start_with_windows;
                     }
                 }
             }
             WorkerEvent::TestPresence => {
-                schedule.start_test(now_ms());
+                self.schedule.start_test(now_ms());
             }
-            WorkerEvent::ToggleReasoning
-            | WorkerEvent::ToggleProjectNames
-            | WorkerEvent::ToggleFileNames => {
-                match event {
-                    WorkerEvent::ToggleReasoning => {
-                        config.privacy.share_reasoning = !config.privacy.share_reasoning
-                    }
-                    WorkerEvent::ToggleProjectNames => {
-                        config.privacy.show_project_names = !config.privacy.show_project_names
-                    }
-                    WorkerEvent::ToggleFileNames => {
-                        config.privacy.show_file_names = !config.privacy.show_file_names
-                    }
-                    _ => unreachable!(),
-                }
-                if let Err(error) = config.save(&config_path) {
-                    log_line(&format!("Could not save privacy settings: {error}"));
-                }
-            }
+            WorkerEvent::ToggleReasoning => self.toggle_privacy(|p| &mut p.share_reasoning),
+            WorkerEvent::ToggleProjectNames => self.toggle_privacy(|p| &mut p.show_project_names),
+            WorkerEvent::ToggleFileNames => self.toggle_privacy(|p| &mut p.show_file_names),
             WorkerEvent::OpenDiagnostics => {
-                let discord = publisher.diagnostic_status(config.dual_presence);
+                let discord = self.publisher.diagnostic_status(self.config.dual_presence);
                 let report = diagnostics::DiagnosticSnapshot {
-                    ingestion: &ingestion,
-                    activity: &activity,
-                    config: &config,
-                    focused: schedule.detected_provider(),
+                    ingestion: &self.ingestion,
+                    activity: &self.activity,
+                    config: &self.config,
+                    focused: self.schedule.detected_provider(),
                     discord: &discord,
-                    watches: &watch_status,
+                    watches: &watches.status,
                 }
                 .render();
-                let path = config_path.with_file_name("diagnostics.txt");
+                let path = self.config_path.with_file_name("diagnostics.txt");
                 match std::fs::write(&path, report) {
                     Ok(()) => {
                         let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
@@ -819,15 +841,36 @@ fn worker_loop(
             }
             WorkerEvent::OpenConfig => {
                 let _ = std::process::Command::new("notepad.exe")
-                    .arg(&config_path)
+                    .arg(&self.config_path)
                     .spawn();
             }
-            WorkerEvent::Exit => break,
+            WorkerEvent::Exit => return ControlFlow::Break(()),
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn toggle_privacy(&mut self, field: fn(&mut config::PrivacySettings) -> &mut bool) {
+        let flag = field(&mut self.config.privacy);
+        *flag = !*flag;
+        if let Err(error) = self.config.save(&self.config_path) {
+            log_line(&format!("Could not save privacy settings: {error}"));
         }
     }
 
-    let _ = live_agents::save_live_snapshot(&live_path, &live_tracker.cleared_snapshot(now_ms()));
-    publisher.clear_all(&config.privacy);
+    fn apply_hud_update(
+        &mut self,
+        hud_sensor: &hud_sensor::HudSensor,
+        setting: &str,
+        result: Result<AppConfig, String>,
+    ) {
+        match result {
+            Ok(updated) => {
+                self.config = updated;
+                hud_sensor.update(&self.config.hud);
+            }
+            Err(error) => log_line(&format!("Could not save {setting}: {error}")),
+        }
+    }
 }
 
 fn build_test_presences(
@@ -981,9 +1024,6 @@ mod tests {
         let provider = Provider::DeepSeekHarness;
         let started = 1_792_540_721_885_i64;
         let mut activity = ActivityState::default();
-        // The project is the name of the folder the session runs in. The
-        // checkout folder of a build agent is not spelled the same way as the
-        // repository, so the expectation follows the path of the build.
         let expected_project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .file_name()
             .and_then(|name| name.to_str())
