@@ -677,10 +677,19 @@ impl ActivityState {
     /// Returns all currently active rich sessions across every harness as privacy-safe
     /// live agent entries (using opaque session handles, never raw file paths or reasoning).
     pub fn all_active_live_agents(&self) -> Vec<crate::live_agents::LiveAgentEntry> {
+        // T3 Code owns the activity of an ACP provider it is currently running.
+        // Keep DeepSeek ACP child activity out of the HUD's multi-agent list
+        // while T3 Code is active.
+        let t3_active = self
+            .sessions
+            .values()
+            .any(|session| session.active && session.provider == Provider::T3Code);
         let mut entries: Vec<crate::live_agents::LiveAgentEntry> = self
             .sessions
             .iter()
-            .filter(|(_, session)| session.active)
+            .filter(|(_, session)| {
+                session.active && !(t3_active && session.provider == Provider::DeepSeekHarness)
+            })
             .map(|(path, session)| {
                 let slug = session.provider.logo_slug();
                 let id = crate::live_agents::opaque_live_id(slug, &path.to_string_lossy());
@@ -1255,6 +1264,45 @@ mod tests {
         state.apply(t3_path, Provider::T3Code, ParsedEvent::Completed, 2_500);
         let after_done = state.selected_presence().unwrap();
         assert_eq!(after_done.provider, Provider::Codex);
+    }
+
+    #[test]
+    fn t3_code_acp_child_is_hidden_from_live_agents_while_t3_is_active() {
+        let mut state = ActivityState::default();
+        let t3_path = Path::new("t3#thread-acp");
+        let child_path = Path::new("dsh/child-acp/session.v4.jsonl");
+
+        for (path, provider, project) in [
+            (t3_path, Provider::T3Code, "Discodex"),
+            (child_path, Provider::DeepSeekHarness, "Discodex"),
+        ] {
+            state.apply(
+                path,
+                provider,
+                ParsedEvent::SessionMetadata {
+                    project: project.to_string(),
+                    cwd: format!(r"C:\work\{project}"),
+                },
+                1_000,
+            );
+            state.apply(
+                path,
+                provider,
+                ParsedEvent::TaskStarted {
+                    started_at_ms: 1_000,
+                },
+                1_000,
+            );
+        }
+
+        let live = state.all_active_live_agents();
+        assert_eq!(live.len(), 1);
+        assert!(live.iter().any(|entry| entry.provider_slug == "t3-code"));
+        assert!(
+            !live
+                .iter()
+                .any(|entry| { entry.provider_slug == "deepseek-harness" })
+        );
     }
 
     #[test]
