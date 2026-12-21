@@ -17,12 +17,12 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::Value;
 
+use super::common::{sanitize_call_id, sanitize_id};
 #[cfg(test)]
 use super::open_database;
 use super::{StoreEvent, column_json, column_text_opt};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
 
 const ROW_LIMIT: i64 = 200;
@@ -331,15 +331,7 @@ fn tool_activity(name: &str, arguments: Option<&Value>) -> ToolActivity {
     let file = arguments
         .and_then(extract_file_basename)
         .filter(|name| name != "." && name != "..");
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label: label.to_string(),
-        file,
-        language,
-    }
+    ToolActivity::with_file(label, file)
 }
 
 /// The tool name without the extension namespace (`developer__shell`).
@@ -357,35 +349,7 @@ fn model_id(session: &SessionInfo) -> Option<String> {
         .get("model_name")
         .and_then(Value::as_str)
         .or_else(|| value.get("model").and_then(Value::as_str))?;
-    sanitize_model_id(raw)
-}
-
-fn sanitize_model_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_call_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-' | b'/'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
+    sanitize_id(raw)
 }
 
 #[cfg(test)]
@@ -770,11 +734,11 @@ mod tests {
             ]
         );
 
-        assert_eq!(sanitize_model_id("gpt 5 codex"), None);
-        assert_eq!(sanitize_model_id(""), None);
-        assert_eq!(sanitize_model_id(&"a".repeat(129)), None);
+        assert_eq!(sanitize_id("gpt 5 codex"), None);
+        assert_eq!(sanitize_id(""), None);
+        assert_eq!(sanitize_id(&"a".repeat(129)), None);
         assert_eq!(
-            sanitize_model_id("openai/gpt-5-codex:v2"),
+            sanitize_id("openai/gpt-5-codex:v2"),
             Some("openai/gpt-5-codex:v2".to_string())
         );
 

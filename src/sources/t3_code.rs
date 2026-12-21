@@ -17,7 +17,7 @@ use serde_json::Value;
 use super::{StoreEvent, column_text_opt, open_database};
 use crate::events::{
     ParsedEvent, StepItem, ToolActivity, basename, classify_tool, extract_file_basename,
-    language_from_file, parse_steps_array, project_name, timestamp_ms,
+    parse_steps_array, project_name, timestamp_ms,
 };
 
 /// Maximum orchestration events read per batch.
@@ -1042,10 +1042,7 @@ fn collect_wake_index(batches: &[Vec<EventRow>]) -> WakeIndex {
             let Some(payload) = row.payload.as_ref() else {
                 continue;
             };
-            if !payload
-                .get("workStartedAt")
-                .is_some_and(|value| !value.is_null())
-            {
+            if payload.get("workStartedAt").is_none_or(Value::is_null) {
                 continue;
             }
             let Some(thread_id) = resolve_thread_id(row, payload) else {
@@ -2267,15 +2264,7 @@ fn translate_turn_item(payload: &Value) -> Vec<ParsedEvent> {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let file = extract_file_basename(input);
-                let language = file
-                    .as_deref()
-                    .and_then(language_from_file)
-                    .map(str::to_string);
-                let activity = ToolActivity {
-                    label: classify_tool(&name, command).to_string(),
-                    file,
-                    language,
-                };
+                let activity = ToolActivity::with_file(classify_tool(&name, command), file);
                 match call_id {
                     Some(id) => vec![ParsedEvent::TrackedToolStarted {
                         call_id: id.to_string(),
@@ -2331,15 +2320,7 @@ fn translate_turn_item(payload: &Value) -> Vec<ParsedEvent> {
                     .and_then(Value::as_str)
                     .and_then(basename)
                     .or_else(|| payload.get("input").and_then(extract_file_basename));
-                let language = file
-                    .as_deref()
-                    .and_then(language_from_file)
-                    .map(str::to_string);
-                let activity = ToolActivity {
-                    label: "Editing files".to_string(),
-                    file,
-                    language,
-                };
+                let activity = ToolActivity::with_file("Editing files", file);
                 match call_id {
                     Some(id) => vec![ParsedEvent::TrackedToolStarted {
                         call_id: id.to_string(),

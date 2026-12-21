@@ -121,7 +121,7 @@ fn message_added_events(value: &Value) -> Vec<ParsedEvent> {
         return Vec::new();
     }
     vec![ParsedEvent::TaskStarted {
-        started_at_ms: record_timestamp_ms(value).unwrap_or_else(current_time_ms),
+        started_at_ms: record_timestamp_ms(value).unwrap_or_else(crate::now_ms),
     }]
 }
 
@@ -157,14 +157,6 @@ fn is_safe_tool_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 #[cfg(test)]

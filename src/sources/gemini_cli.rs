@@ -26,9 +26,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use super::common::{identifier, sanitize_id};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
 
 /// Parse a whole session file that holds JSON lines, with the path of the file.
@@ -237,7 +237,7 @@ fn parse_message_record(record: &Map<String, Value>) -> Vec<ParsedEvent> {
             let started_at_ms = record
                 .get("timestamp")
                 .and_then(timestamp_ms)
-                .unwrap_or_else(now_ms);
+                .unwrap_or_else(crate::now_ms);
             events.push(ParsedEvent::TaskStarted { started_at_ms });
         }
         "gemini" => parse_model_turn(record, &mut events),
@@ -260,7 +260,7 @@ fn parse_session_metadata(record: &Map<String, Value>) -> Vec<ParsedEvent> {
 
 fn parse_model_turn(record: &Map<String, Value>, events: &mut Vec<ParsedEvent>) {
     if let Some(model) = record.get("model").and_then(Value::as_str)
-        && let Some(agent) = sanitize_model(model)
+        && let Some(agent) = sanitize_id(model)
     {
         events.push(ParsedEvent::AgentDetected { agent });
     }
@@ -284,7 +284,11 @@ fn parse_model_turn(record: &Map<String, Value>, events: &mut Vec<ParsedEvent>) 
             let args = call.get("args").filter(|args| args.is_object());
             let activity = tool_activity(name, args);
 
-            match call.get("id").and_then(Value::as_str).and_then(sanitize_id) {
+            match call
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(sanitize_call_id)
+            {
                 Some(call_id) => {
                     events.push(ParsedEvent::TrackedToolStarted {
                         call_id: call_id.clone(),
@@ -315,7 +319,11 @@ fn push_tool_finishes(patch: &Value, events: &mut Vec<ParsedEvent>) {
         return;
     };
     for call in calls {
-        if let Some(call_id) = call.get("id").and_then(Value::as_str).and_then(sanitize_id) {
+        if let Some(call_id) = call
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(sanitize_call_id)
+        {
             events.push(ParsedEvent::TrackedToolFinished { call_id });
         }
     }
@@ -323,15 +331,7 @@ fn push_tool_finishes(patch: &Value, events: &mut Vec<ParsedEvent>) {
 
 fn tool_activity(name: &str, args: Option<&Value>) -> ToolActivity {
     let file = args.and_then(extract_file_basename);
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label: tool_label(name, args),
-        file,
-        language,
-    }
+    ToolActivity::with_file(tool_label(name, args), file)
 }
 
 /// Map a Gemini tool name to a normalized activity label.
@@ -378,40 +378,8 @@ fn has_text(content: Option<&Value>) -> bool {
     }
 }
 
-fn sanitize_model(model: &str) -> Option<String> {
-    let trimmed = model.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"._:/@-".contains(&byte))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_id(id: &str) -> Option<String> {
-    let trimmed = id.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
+fn sanitize_call_id(raw: &str) -> Option<String> {
+    identifier(raw, 128, b"-_.")
 }
 
 #[cfg(test)]

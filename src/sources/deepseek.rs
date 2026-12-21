@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use crate::events::{
     ParsedEvent, ToolActivity, arg_is_true, classify_tool, extract_file_basename,
-    extract_reasoning_summary, language_from_file, parse_steps_array, project_name, tool_arguments,
+    extract_reasoning_summary, parse_steps_array, project_name, tool_arguments,
 };
 
 // v4 schema: https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/core/session/src/types.ts
@@ -123,19 +123,14 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
                     return events;
                 }
                 let file = arguments.as_ref().and_then(extract_file_basename);
-                let language = file
-                    .as_deref()
-                    .and_then(language_from_file)
-                    .map(str::to_string);
                 // Only fixed labels and basenames leave the parser. Never use the
                 // tool's description, prompt, response, reasoning, or result text.
                 events.push(ParsedEvent::TrackedToolStarted {
                     call_id: call_id.to_string(),
-                    activity: ToolActivity {
-                        label: classify_deepseek_tool(&lower, arguments.as_ref()).to_string(),
+                    activity: ToolActivity::with_file(
+                        classify_deepseek_tool(&lower, arguments.as_ref()),
                         file,
-                        language,
-                    },
+                    ),
                 });
             }
         }

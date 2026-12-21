@@ -22,9 +22,9 @@
 
 use serde_json::{Map, Value};
 
+use super::common::{safe_basename, sanitize_id};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, timestamp_ms,
 };
 
 enum Step {
@@ -73,7 +73,7 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
 
     match step {
         Step::UserTurn => {
-            let started_at_ms = record_timestamp_ms(record).unwrap_or_else(now_ms);
+            let started_at_ms = record_timestamp_ms(record).unwrap_or_else(crate::now_ms);
             events.push(ParsedEvent::TaskStarted { started_at_ms });
         }
         Step::Planner => events.push(ParsedEvent::Thinking { reasoning: None }),
@@ -83,16 +83,8 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
             } else {
                 None
             };
-            let language = file
-                .as_deref()
-                .and_then(language_from_file)
-                .map(str::to_string);
             events.push(ParsedEvent::ToolStarted {
-                activity: ToolActivity {
-                    label: label.to_string(),
-                    file,
-                    language,
-                },
+                activity: ToolActivity::with_file(label, file),
             });
             // The transcript persists a step once it is over, so the start and
             // the finish of the tool are reported together.
@@ -159,7 +151,7 @@ fn step_file_basename(record: &Map<String, Value>) -> Option<String> {
         if !value.is_object() {
             continue;
         }
-        if let Some(name) = extract_file_basename(value).and_then(safe_basename) {
+        if let Some(name) = extract_file_basename(value).and_then(publishable_basename) {
             return Some(name);
         }
         if let Some(name) = extra_path_basename(value) {
@@ -180,7 +172,7 @@ fn extra_path_basename(value: &Value) -> Option<String> {
         "targetFile",
     ] {
         if let Some(path) = value.get(key).and_then(Value::as_str)
-            && let Some(name) = basename_of(path)
+            && let Some(name) = safe_basename(path).and_then(publishable_basename)
         {
             return Some(name);
         }
@@ -188,20 +180,7 @@ fn extra_path_basename(value: &Value) -> Option<String> {
     None
 }
 
-fn basename_of(path: &str) -> Option<String> {
-    let trimmed = path.trim().trim_matches('"');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let normalized = trimmed.replace('\\', "/");
-    let name = normalized.rsplit('/').find(|part| !part.is_empty())?;
-    if name == "." || name == ".." {
-        return None;
-    }
-    safe_basename(name.to_string())
-}
-
-fn safe_basename(name: String) -> Option<String> {
+fn publishable_basename(name: String) -> Option<String> {
     if name.is_empty() || name.len() > 128 {
         return None;
     }
@@ -248,20 +227,7 @@ fn record_timestamp_ms(record: &Map<String, Value>) -> Option<i64> {
 }
 
 fn sanitize_model(model: &str) -> Option<String> {
-    let trimmed = model.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"._:/@-".contains(&byte))
-    {
-        return None;
-    }
-    if is_placeholder_model(trimmed) {
-        return None;
-    }
-    Some(trimmed.to_string())
+    sanitize_id(model).filter(|id| !is_placeholder_model(id))
 }
 
 fn is_placeholder_model(model: &str) -> bool {
@@ -269,14 +235,6 @@ fn is_placeholder_model(model: &str) -> bool {
         model.to_ascii_lowercase().as_str(),
         "auto" | "default" | "none" | "unknown" | "agent"
     )
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 #[cfg(test)]
@@ -550,7 +508,7 @@ mod tests {
         let ParsedEvent::TaskStarted { started_at_ms } = &events[0] else {
             panic!("unexpected events {events:?}");
         };
-        let now = now_ms();
+        let now = crate::now_ms();
         assert!(
             (*started_at_ms - now).abs() < 5_000,
             "the task start {started_at_ms} is not close to {now}"

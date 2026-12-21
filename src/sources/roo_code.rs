@@ -25,8 +25,7 @@ use std::collections::HashSet;
 use serde_json::{Map, Value};
 
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
 
 /// Parse the harness' session document and report only records that were not
@@ -127,7 +126,7 @@ fn parse_message(
             started_at_ms: record
                 .get("ts")
                 .and_then(timestamp_ms)
-                .unwrap_or_else(current_time_ms),
+                .unwrap_or_else(crate::now_ms),
         });
     }
 
@@ -188,17 +187,8 @@ fn push_tool(record: &Map<String, Value>, events: &mut Vec<ParsedEvent>) {
     }
 
     let file = tool_file(&payload);
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-
     events.push(ParsedEvent::ToolStarted {
-        activity: ToolActivity {
-            label: tool_label(token).to_string(),
-            file,
-            language,
-        },
+        activity: ToolActivity::with_file(tool_label(token), file),
     });
 }
 
@@ -296,28 +286,7 @@ fn mode_label(mode: &str) -> Option<String> {
         "orchestrator" => "Orchestrator",
         _ => return None,
     };
-    sanitize_agent(label)
-}
-
-fn sanitize_agent(value: &str) -> Option<String> {
-    if value.is_empty() || value.len() > 128 {
-        return None;
-    }
-    if !value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"._:/@-".contains(&byte))
-    {
-        return None;
-    }
-    Some(value.to_string())
-}
-
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
+    Some(label.to_string())
 }
 
 #[cfg(test)]

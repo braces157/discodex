@@ -25,12 +25,11 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
+use super::common::sanitize_id;
 use crate::events::{
-    ParsedEvent, ToolActivity, basename, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, basename, classify_tool, extract_file_basename, project_name,
+    timestamp_ms,
 };
-
-const MAX_ID_LEN: usize = 128;
 
 /// Parse the harness' session document and report only records that were not
 /// seen before.
@@ -231,8 +230,7 @@ fn parse_transcript_message(
                 let seen_key = format!("turn:{key}");
                 if seen.insert(seen_key) {
                     events.push(ParsedEvent::TaskStarted {
-                        started_at_ms: message_timestamp_ms(message)
-                            .unwrap_or_else(current_time_ms),
+                        started_at_ms: message_timestamp_ms(message).unwrap_or_else(crate::now_ms),
                     });
                 }
             }
@@ -330,15 +328,7 @@ fn tool_input(block: &Value) -> Option<Value> {
 fn tool_activity(name: &str, input: &Value) -> ToolActivity {
     let command = tool_command(input).unwrap_or_default();
     let file = cline_file_basename(input);
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label: cline_label(name, &command).to_string(),
-        file,
-        language,
-    }
+    ToolActivity::with_file(cline_label(name, &command), file)
 }
 
 fn tool_command(input: &Value) -> Option<String> {
@@ -477,7 +467,7 @@ fn parse_legacy_message(
             started_at_ms: item
                 .get("ts")
                 .and_then(timestamp_ms)
-                .unwrap_or_else(current_time_ms),
+                .unwrap_or_else(crate::now_ms),
         }),
         ("say", "reasoning") | ("say", "text") => Some(ParsedEvent::Thinking { reasoning: None }),
         ("ask", "followup") => Some(ParsedEvent::WaitingForInput {
@@ -570,24 +560,6 @@ fn message_timestamp_ms(message: &Value) -> Option<i64> {
     None
 }
 
-/// Accept only a strict identifier: `[A-Za-z0-9._:/@-]` and at most 128 chars.
-///
-/// Model ids and call ids are metadata. Anything else, prose or a control
-/// character, is dropped instead of being published.
-fn sanitize_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_ID_LEN {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/@".contains(&byte))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
 /// A short, non reversible fingerprint of a value.
 ///
 /// It keeps a path or a model id out of the bookkeeping of the adapter.
@@ -598,14 +570,6 @@ fn fingerprint(text: &str) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}")
-}
-
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 #[cfg(test)]

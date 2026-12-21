@@ -68,6 +68,20 @@ pub struct ToolActivity {
     pub language: Option<String>,
 }
 
+impl ToolActivity {
+    pub(crate) fn with_file(label: impl Into<String>, file: Option<String>) -> Self {
+        let language = file
+            .as_deref()
+            .and_then(language_from_file)
+            .map(str::to_string);
+        Self {
+            label: label.into(),
+            file,
+            language,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedEvent {
     SessionMetadata {
@@ -176,7 +190,7 @@ pub fn parse_line(line: &str) -> Option<ParsedEvent> {
                 .get("started_at")
                 .and_then(timestamp_ms)
                 .or_else(|| value.get("timestamp").and_then(timestamp_ms))
-                .unwrap_or_else(current_time_ms);
+                .unwrap_or_else(crate::now_ms);
             Some(ParsedEvent::TaskStarted { started_at_ms })
         }
         ("event_msg", "task_complete" | "task_completed" | "task_cancelled" | "task_failed") => {
@@ -269,7 +283,7 @@ fn parse_claude_line(line: &str) -> Vec<ParsedEvent> {
                 let started_at_ms = value
                     .get("timestamp")
                     .and_then(timestamp_ms)
-                    .unwrap_or_else(current_time_ms);
+                    .unwrap_or_else(crate::now_ms);
                 events.push(ParsedEvent::TaskStarted { started_at_ms });
             }
         }
@@ -404,7 +418,7 @@ fn parse_antigravity_line(line: &str) -> Vec<ParsedEvent> {
             let started_at_ms = value
                 .get("created_at")
                 .and_then(timestamp_ms)
-                .unwrap_or_else(current_time_ms);
+                .unwrap_or_else(crate::now_ms);
             events.push(ParsedEvent::TaskStarted { started_at_ms });
 
             let content = value.get("content").and_then(Value::as_str).unwrap_or("");
@@ -815,16 +829,7 @@ pub(crate) fn tool_activity_from_parts(name: &str, arguments: Option<Value>) -> 
     };
 
     let file = arguments.as_ref().and_then(extract_file_basename);
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-
-    ToolActivity {
-        label,
-        file,
-        language,
-    }
+    ToolActivity::with_file(label, file)
 }
 
 pub(crate) fn tool_arguments(payload: &Value) -> Option<Value> {
@@ -1794,14 +1799,6 @@ pub(crate) fn timestamp_ms(value: &Value) -> Option<i64> {
     DateTime::parse_from_rfc3339(text)
         .ok()
         .map(|time| time.timestamp_millis())
-}
-
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 #[cfg(test)]

@@ -21,9 +21,10 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
+use super::common::{identifier, sanitize_id};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, basename, classify_tool, extract_file_basename, project_name,
+    timestamp_ms,
 };
 
 const ACTIVE_TOOL_STATES: [&str; 2] = ["calling", "generated"];
@@ -301,19 +302,11 @@ fn tool_activity(name: &str, arguments: Option<&Value>) -> ToolActivity {
         .and_then(|arguments| arguments.get("command"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let label = classify_tool(&lower_name, command).to_string();
+    let label = classify_tool(&lower_name, command);
     let file = arguments
         .and_then(extract_file_basename)
         .or_else(|| arguments.and_then(directory_basename));
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label,
-        file,
-        language,
-    }
+    ToolActivity::with_file(label, file)
 }
 
 /// Read the folder name of a directory argument.
@@ -331,19 +324,12 @@ fn directory_basename(arguments: &Value) -> Option<String> {
     None
 }
 
-fn basename(path: &str) -> Option<String> {
-    path.replace('\\', "/")
-        .rsplit('/')
-        .find(|part| !part.is_empty())
-        .map(str::to_string)
-}
-
 fn report_model(
     title: Option<&str>,
     seen: &mut HashSet<String>,
     events: &mut Vec<ParsedEvent>,
 ) -> bool {
-    let Some(agent) = title.and_then(sanitize_model) else {
+    let Some(agent) = title.and_then(sanitize_id) else {
         return false;
     };
     let key = format!("{KEY_MODEL}{agent}");
@@ -364,36 +350,8 @@ fn prompt_log_model(item: &Value) -> Option<&str> {
     })
 }
 
-/// Sanitize a model title.
-///
-/// Only a short identifier survives. A title with prose in it is dropped
-/// instead of being published, because the title is free text.
-fn sanitize_model(title: &str) -> Option<String> {
-    let trimmed = title.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/@".contains(&byte))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_call_id(id: &str) -> Option<String> {
-    let trimmed = id.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
+fn sanitize_call_id(raw: &str) -> Option<String> {
+    identifier(raw, 64, b"-_.:")
 }
 
 /// Whether an assistant message carries a final answer.
@@ -428,15 +386,7 @@ fn started_at_ms(item: &Value, message: Option<&Value>) -> i64 {
             }
         }
     }
-    current_time_ms()
-}
-
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
+    crate::now_ms()
 }
 
 #[cfg(test)]

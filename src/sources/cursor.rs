@@ -25,12 +25,11 @@
 
 use serde_json::Value;
 
+use super::common::{decode_input, sanitize_id};
 use crate::events::{
     ParsedEvent, ToolActivity, classify_tool, detect_project_root, extract_file_basename,
-    language_from_file, project_name, timestamp_ms,
+    project_name, timestamp_ms,
 };
-
-const MAX_AGENT_ID_LEN: usize = 128;
 
 const MAX_TIMESTAMP_BLOCK_LEN: usize = 96;
 
@@ -120,7 +119,7 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
                     _ => None,
                 })
             })
-            .unwrap_or_else(current_time_ms);
+            .unwrap_or_else(crate::now_ms);
         events.push(ParsedEvent::TaskStarted { started_at_ms });
     } else {
         if let Some(agent) = model_label(&value) {
@@ -263,11 +262,7 @@ fn tool_input(item: &Value) -> Value {
         .get("input")
         .or_else(|| item.get("arguments"))
         .or_else(|| item.get("params"));
-    match raw {
-        Some(Value::String(text)) => serde_json::from_str(text).unwrap_or(Value::Null),
-        Some(value) => value.clone(),
-        None => Value::Null,
-    }
+    decode_input(raw)
 }
 
 fn tool_activity(name: &str, input: &Value) -> ToolActivity {
@@ -275,17 +270,9 @@ fn tool_activity(name: &str, input: &Value) -> ToolActivity {
         .iter()
         .find_map(|key| string_field(input, key))
         .unwrap_or_default();
-    let label = cursor_label(name, &command).to_string();
+    let label = cursor_label(name, &command);
     let file = extract_file_basename(input);
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label,
-        file,
-        language,
-    }
+    ToolActivity::with_file(label, file)
 }
 
 /// Map a Cursor tool name onto a label of the shared closed table.
@@ -348,22 +335,7 @@ fn model_label(value: &Value) -> Option<String> {
         .get("model")
         .or_else(|| value.pointer("/message/model"))
         .and_then(Value::as_str)
-        .and_then(sanitize_agent_id)
-}
-
-/// Accept only a strict model id: `[A-Za-z0-9._:/@-]` and at most 128 chars.
-fn sanitize_agent_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_AGENT_ID_LEN {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/@".contains(&byte))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
+        .and_then(sanitize_id)
 }
 
 /// The parent conversation of a subagent run, if the record names one.
@@ -565,15 +537,6 @@ fn is_absolute_path(path: &str) -> bool {
         return true;
     }
     path.starts_with('/')
-}
-
-/// Milliseconds since the epoch, used when a record has no usable timestamp.
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 #[cfg(test)]

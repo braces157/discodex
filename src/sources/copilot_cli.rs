@@ -13,9 +13,9 @@
 
 use serde_json::Value;
 
+use super::common::{identifier, sanitize_id};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
 
 /// Parse one line of the harness' append-only activity log.
@@ -54,7 +54,7 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
                 .get("startTime")
                 .and_then(timestamp_ms)
                 .or_else(|| value.get("timestamp").and_then(timestamp_ms))
-                .unwrap_or_else(now_ms);
+                .unwrap_or_else(crate::now_ms);
             events.push(ParsedEvent::TaskStarted { started_at_ms });
             if let Some(agent) = data.get("selectedModel").and_then(model_label) {
                 events.push(ParsedEvent::AgentDetected { agent });
@@ -64,7 +64,7 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
             let started_at_ms = value
                 .get("timestamp")
                 .and_then(timestamp_ms)
-                .unwrap_or_else(now_ms);
+                .unwrap_or_else(crate::now_ms);
             events.push(ParsedEvent::TaskStarted { started_at_ms });
             if let Some(agent) = data.get("model").and_then(model_label) {
                 events.push(ParsedEvent::AgentDetected { agent });
@@ -85,19 +85,13 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let file = arguments.as_ref().and_then(extract_file_basename);
-            let language = file
-                .as_deref()
-                .and_then(language_from_file)
-                .map(str::to_string);
-            let activity = ToolActivity {
-                label: classify_tool(
+            let activity = ToolActivity::with_file(
+                classify_tool(
                     canonical_tool_name(&tool_name.to_ascii_lowercase()),
                     command,
-                )
-                .to_string(),
+                ),
                 file,
-                language,
-            };
+            );
             match data
                 .get("toolCallId")
                 .and_then(Value::as_str)
@@ -173,34 +167,12 @@ fn tool_arguments(data: &Value) -> Option<Value> {
     }
 }
 
-fn safe_call_id(value: &str) -> Option<String> {
-    let id = value.trim();
-    if id.is_empty() || id.len() > 64 {
-        return None;
-    }
-    if !id
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
-    {
-        return None;
-    }
-    Some(id.to_string())
+fn safe_call_id(raw: &str) -> Option<String> {
+    identifier(raw, 64, b"-_.:")
 }
 
-/// A model (or agent) id may only be a short machine-like token. Anything that
-/// looks like prose is dropped instead of being published.
 fn model_label(value: &Value) -> Option<String> {
-    let model = value.as_str()?.trim();
-    if model.is_empty() || model.len() > 128 {
-        return None;
-    }
-    if !model
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/@".contains(&byte))
-    {
-        return None;
-    }
-    Some(model.to_string())
+    sanitize_id(value.as_str()?)
 }
 
 /// Copilot's built-in file tools use names the shared label table does not
@@ -213,14 +185,6 @@ fn canonical_tool_name(name: &str) -> &str {
         "rg" | "lexical_code_search" | "semantic_code_search" => "grep",
         _ => name,
     }
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 #[cfg(test)]

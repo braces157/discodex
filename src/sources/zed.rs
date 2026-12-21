@@ -23,12 +23,12 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::{Map, Value};
 
+use super::common::sanitize_id;
 #[cfg(test)]
 use super::open_database;
 use super::{StoreEvent, column_text_opt};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
 
 const ROW_LIMIT: i64 = 200;
@@ -149,7 +149,7 @@ fn row_events(row: &ThreadRow, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
     if row.parent_id.is_some() {
         return Vec::new();
     }
-    let Some(session) = sanitize_session_id(&row.id) else {
+    let Some(session) = sanitize_id(&row.id) else {
         return Vec::new();
     };
 
@@ -298,7 +298,7 @@ fn tool_started_events(
     let call_id = tool_use
         .get("id")
         .and_then(Value::as_str)
-        .and_then(sanitize_call_id);
+        .and_then(sanitize_id);
 
     match call_id {
         Some(call_id) => {
@@ -333,7 +333,7 @@ fn tool_finished_events(
         .get("tool_use_id")
         .and_then(Value::as_str)
         .or(key)
-        .and_then(sanitize_call_id);
+        .and_then(sanitize_id);
 
     match call_id {
         Some(call_id) => {
@@ -394,15 +394,7 @@ fn tool_activity(name: &str, arguments: &[Value]) -> ToolActivity {
         .iter()
         .find_map(extract_file_basename)
         .filter(|name| name != "." && name != "..");
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label: classify_tool(&name.to_ascii_lowercase(), command).to_string(),
-        file,
-        language,
-    }
+    ToolActivity::with_file(classify_tool(&name.to_ascii_lowercase(), command), file)
 }
 
 /// The worktree path of a conversation.
@@ -429,7 +421,7 @@ fn turn_started_ms(row: &ThreadRow) -> i64 {
                 .as_deref()
                 .and_then(|text| timestamp_ms(&Value::from(text)))
         })
-        .unwrap_or_else(now_ms)
+        .unwrap_or_else(crate::now_ms)
 }
 
 fn model_id(snapshot: &Value) -> Option<String> {
@@ -442,46 +434,7 @@ fn model_id(snapshot: &Value) -> Option<String> {
             .or_else(|| model.get("provider").and_then(Value::as_str))?,
         _ => return None,
     };
-    sanitize_model_id(raw)
-}
-
-fn sanitize_model_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
-    }) {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_session_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
-    }) {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_call_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
-    }) {
-        return None;
-    }
-    Some(trimmed.to_string())
+    sanitize_id(raw)
 }
 
 /// Decode the thread blob of a row.
@@ -544,14 +497,6 @@ fn fingerprint(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 struct CappedBuffer {
@@ -934,15 +879,15 @@ mod tests {
             ]
         );
 
-        assert_eq!(sanitize_model_id("gpt 5 codex"), None);
-        assert_eq!(sanitize_model_id(""), None);
-        assert_eq!(sanitize_model_id(&"a".repeat(129)), None);
+        assert_eq!(sanitize_id("gpt 5 codex"), None);
+        assert_eq!(sanitize_id(""), None);
+        assert_eq!(sanitize_id(&"a".repeat(129)), None);
         assert_eq!(
-            sanitize_model_id("openai/gpt-5-codex:v2"),
+            sanitize_id("openai/gpt-5-codex:v2"),
             Some("openai/gpt-5-codex:v2".to_string())
         );
         assert_eq!(
-            sanitize_session_id("01JQZ8H4W9B7VCXK3M2N6P5R8T"),
+            sanitize_id("01JQZ8H4W9B7VCXK3M2N6P5R8T"),
             Some(THREAD_ID.to_string())
         );
 

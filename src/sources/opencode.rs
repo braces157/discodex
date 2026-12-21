@@ -37,12 +37,13 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::Value;
 
+use super::common::{sanitize_call_id, sanitize_id};
 #[cfg(test)]
 use super::open_database;
-use super::{StoreEvent, column_json, column_text_opt};
+use super::{StoreEvent, column_text_opt, json_column};
 use crate::events::{
     ParsedEvent, ToolActivity, basename, classify_tool, detect_project_root, extract_file_basename,
-    language_from_file, project_name, timestamp_ms,
+    project_name, timestamp_ms,
 };
 
 const ROW_LIMIT: i64 = 200;
@@ -367,11 +368,6 @@ fn row_time_ms(row: &rusqlite::Row<'_>) -> Option<i64> {
     None
 }
 
-fn json_column(row: &rusqlite::Row<'_>, name: &str) -> Option<Value> {
-    let index = row.as_ref().column_index(name).ok()?;
-    column_json(row, index)
-}
-
 fn query_session_info(connection: &Connection, session: &str) -> Option<SessionInfo> {
     query_session_info_by_id(connection, session)
         .or_else(|| query_session_info_by_scan(connection, session))
@@ -461,7 +457,7 @@ fn record_events(
 
     match record.kind.as_str() {
         "session.execution.started" => events.push(ParsedEvent::TaskStarted {
-            started_at_ms: record.created_ms.unwrap_or_else(now_ms),
+            started_at_ms: record.created_ms.unwrap_or_else(crate::now_ms),
         }),
         "session.step.started" => events.push(ParsedEvent::Thinking { reasoning: None }),
         "session.execution.succeeded"
@@ -598,7 +594,7 @@ fn model_labels(data: &Value, info: Option<&SessionInfo>) -> Vec<String> {
     if let Some(label) = data
         .get("agent")
         .and_then(Value::as_str)
-        .and_then(sanitize_model_id)
+        .and_then(sanitize_id)
         && !labels.contains(&label)
     {
         labels.push(label);
@@ -612,19 +608,19 @@ fn model_labels(data: &Value, info: Option<&SessionInfo>) -> Vec<String> {
 /// A model reference is an object (`{id, providerID}`) or a plain id.
 fn model_label(model: &Value) -> Option<String> {
     match model {
-        Value::String(text) => sanitize_model_id(text),
+        Value::String(text) => sanitize_id(text),
         Value::Object(_) => {
             let id = model
                 .get("id")
                 .and_then(Value::as_str)
                 .or_else(|| model.get("modelID").and_then(Value::as_str))?;
-            let id = sanitize_model_id(id)?;
+            let id = sanitize_id(id)?;
             let provider = model
                 .get("providerID")
                 .or_else(|| model.get("provider_id"))
                 .or_else(|| model.get("provider"))
                 .and_then(Value::as_str)
-                .and_then(sanitize_model_id);
+                .and_then(sanitize_id);
             match provider {
                 Some(provider) => {
                     let combined = format!("{provider}/{id}");
@@ -639,34 +635,6 @@ fn model_label(model: &Value) -> Option<String> {
         }
         _ => None,
     }
-}
-
-fn sanitize_model_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_call_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-' | b'/'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
 }
 
 fn call_id(data: &Value) -> Option<String> {
@@ -700,15 +668,7 @@ fn tool_activity(name: &str, input: &Value) -> ToolActivity {
     let file = extract_file_basename(input)
         .or_else(|| legacy_file_basename(input))
         .filter(|name| name != "." && name != "..");
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label: label.to_string(),
-        file,
-        language,
-    }
+    ToolActivity::with_file(label, file)
 }
 
 /// The basename of a file argument of an older build.
@@ -798,7 +758,7 @@ fn message_events(
 
     match record.kind.to_ascii_lowercase().as_str() {
         "user" => events.push(ParsedEvent::TaskStarted {
-            started_at_ms: record.created_ms.unwrap_or_else(now_ms),
+            started_at_ms: record.created_ms.unwrap_or_else(crate::now_ms),
         }),
         "assistant" => {
             let Some(Value::Array(content)) = data.get("content") else {
@@ -844,14 +804,6 @@ fn message_events(
     }
 
     events
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 #[cfg(test)]
@@ -1276,11 +1228,11 @@ mod tests {
 
         let debug = format!("{events:?}");
         assert!(!debug.contains("PRIVATE"));
-        assert_eq!(sanitize_model_id("PRIVATE prose text"), None);
-        assert_eq!(sanitize_model_id(""), None);
-        assert_eq!(sanitize_model_id(&"a".repeat(129)), None);
+        assert_eq!(sanitize_id("PRIVATE prose text"), None);
+        assert_eq!(sanitize_id(""), None);
+        assert_eq!(sanitize_id(&"a".repeat(129)), None);
         assert_eq!(
-            sanitize_model_id("openai/gpt-5-codex:v2"),
+            sanitize_id("openai/gpt-5-codex:v2"),
             Some("openai/gpt-5-codex:v2".to_string())
         );
 

@@ -33,8 +33,8 @@
 //!   session (`aider/coders/base_coder.py:207-248`).
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::common::sanitize_id;
 use crate::events::{
     ParsedEvent, ToolActivity, basename, classify_tool, language_from_file, project_name,
 };
@@ -44,8 +44,6 @@ const SESSION_HEADER: &str = "# aider chat started at ";
 const USER_TURN: &str = "####";
 
 const TOOL_LINE: &str = "> ";
-
-const MAX_MODEL_ID_LEN: usize = 128;
 
 const MAX_BASENAME_LEN: usize = 128;
 
@@ -63,7 +61,7 @@ pub fn parse_line_at(path: &Path, line: &str) -> Vec<ParsedEvent> {
     // content: it is not read at all.
     if line.starts_with(USER_TURN) {
         return vec![ParsedEvent::TaskStarted {
-            started_at_ms: now_ms(),
+            started_at_ms: crate::now_ms(),
         }];
     }
 
@@ -189,28 +187,10 @@ fn file_activity(path: &str, label: &str, with_language: bool) -> Vec<ParsedEven
 /// it looks like a model id, so a line of prose is dropped.
 fn model_event(rest: &str) -> Vec<ParsedEvent> {
     let model = rest.split(" with ").next().unwrap_or_default().trim();
-    match sanitize_model_id(model) {
+    match sanitize_id(model) {
         Some(agent) => vec![ParsedEvent::AgentDetected { agent }],
         None => Vec::new(),
     }
-}
-
-/// Keep only a model id that looks like a model id.
-///
-/// Model ids are metadata. Prose, control characters and long strings are
-/// dropped instead of being forwarded.
-fn sanitize_model_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_MODEL_ID_LEN {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
 }
 
 /// Keep only a file name that looks like a file name.
@@ -279,17 +259,6 @@ fn is_count(text: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || byte == b',' || byte == b'.')
 }
 
-/// The current time in milliseconds.
-///
-/// The transcript has no timestamp for a turn, so the time of the observation
-/// is used for the elapsed timer.
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -333,7 +302,7 @@ mod tests {
         match turns[0] {
             ParsedEvent::TaskStarted { started_at_ms } => {
                 assert!(*started_at_ms > 0);
-                assert!((now_ms() - *started_at_ms).abs() < 60_000);
+                assert!((crate::now_ms() - *started_at_ms).abs() < 60_000);
             }
             _ => unreachable!(),
         }

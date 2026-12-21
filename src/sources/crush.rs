@@ -21,17 +21,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use serde_json::Value;
 
+use super::common::sanitize_id;
 #[cfg(test)]
 use super::open_database;
 use super::{StoreEvent, column_json, column_text_opt};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
 
 const ROW_LIMIT: i64 = 200;
@@ -307,7 +306,7 @@ fn row_events(
     }
 
     if row.role == "assistant"
-        && let Some(model) = row.model.as_deref().and_then(sanitize_model_id)
+        && let Some(model) = row.model.as_deref().and_then(sanitize_id)
         && seen.insert(format!("model:{}:{}", row.session_id, model))
     {
         events.push(ParsedEvent::AgentDetected { agent: model });
@@ -315,7 +314,7 @@ fn row_events(
 
     if row.role == "user" && seen.insert(format!("task:{}:{}", row.session_id, row.id)) {
         events.push(ParsedEvent::TaskStarted {
-            started_at_ms: row.created_at_ms.unwrap_or_else(now_ms),
+            started_at_ms: row.created_at_ms.unwrap_or_else(crate::now_ms),
         });
     }
 
@@ -410,15 +409,7 @@ fn tool_activity(name: &str, input: Option<&Value>) -> ToolActivity {
         .as_ref()
         .and_then(extract_file_basename)
         .filter(|name| name != "." && name != "..");
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label: crush_label(&base, command.unwrap_or("")).to_string(),
-        file,
-        language,
-    }
+    ToolActivity::with_file(crush_label(&base, command.unwrap_or("")), file)
 }
 
 /// The label of a Crush tool.
@@ -446,38 +437,6 @@ fn parse_arguments(input: &Value) -> Option<Value> {
     }
 }
 
-/// Keep only a model id that looks like a model id.
-///
-/// Model ids are metadata. Prose, control characters and long strings are
-/// dropped instead of being forwarded.
-fn sanitize_model_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
 /// Convert a stored timestamp into milliseconds.
 ///
 /// Crush stores Unix seconds. A value that is already in milliseconds is kept
@@ -494,13 +453,6 @@ fn epoch_ms(text: Option<String>) -> Option<i64> {
         return timestamp_ms(&Value::from(seconds));
     }
     timestamp_ms(&Value::from(text))
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or_default()
 }
 
 fn registry_path(root: &Path) -> Option<PathBuf> {
@@ -1049,12 +1001,12 @@ mod tests {
         );
 
         // A model id that is not a model id is dropped.
-        assert_eq!(sanitize_model_id("gpt 5 codex"), None);
-        assert_eq!(sanitize_model_id("claude-sonnet-4-5\nPRIVATE"), None);
-        assert_eq!(sanitize_model_id(""), None);
-        assert_eq!(sanitize_model_id(&"a".repeat(129)), None);
+        assert_eq!(sanitize_id("gpt 5 codex"), None);
+        assert_eq!(sanitize_id("claude-sonnet-4-5\nPRIVATE"), None);
+        assert_eq!(sanitize_id(""), None);
+        assert_eq!(sanitize_id(&"a".repeat(129)), None);
         assert_eq!(
-            sanitize_model_id("openai/gpt-5-codex:v2"),
+            sanitize_id("openai/gpt-5-codex:v2"),
             Some("openai/gpt-5-codex:v2".to_string())
         );
 

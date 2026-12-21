@@ -18,6 +18,7 @@
 pub mod aider;
 pub mod amp;
 pub mod cline;
+mod common;
 pub mod continue_dev;
 pub mod copilot_cli;
 pub mod crush;
@@ -258,6 +259,11 @@ pub(crate) fn column_text_opt(row: &rusqlite::Row<'_>, name: &str) -> Option<Str
 pub(crate) fn column_json(row: &rusqlite::Row<'_>, index: usize) -> Option<Value> {
     let text = column_text(row, index)?;
     serde_json::from_str(&text).ok()
+}
+
+fn json_column(row: &rusqlite::Row<'_>, name: &str) -> Option<Value> {
+    let index = row.as_ref().column_index(name).ok()?;
+    column_json(row, index)
 }
 
 #[cfg(test)]

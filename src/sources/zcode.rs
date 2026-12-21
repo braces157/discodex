@@ -17,8 +17,7 @@ use serde_json::Value;
 use super::open_database;
 use super::{StoreEvent, column_json, column_text_opt};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
 
 const ROW_LIMIT: i64 = 200;
@@ -521,20 +520,12 @@ fn poll_tool_parts(
                         emit_session_metadata(&session_id, sessions, seen, out);
                         let input = state.and_then(|s| s.get("input"));
                         let file = input.and_then(extract_file_basename);
-                        let language = file
-                            .as_deref()
-                            .and_then(language_from_file)
-                            .map(str::to_string);
-                        let label = classify_tool(tool_name, "").to_string();
+                        let label = classify_tool(tool_name, "");
                         out.push(StoreEvent {
                             session: session_id,
                             event: ParsedEvent::TrackedToolStarted {
                                 call_id,
-                                activity: ToolActivity {
-                                    label,
-                                    file,
-                                    language,
-                                },
+                                activity: ToolActivity::with_file(label, file),
                             },
                         });
                     }

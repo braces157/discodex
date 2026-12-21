@@ -33,12 +33,12 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::Value;
 
+use super::common::{identifier, sanitize_call_id, sanitize_id};
 #[cfg(test)]
 use super::open_database;
-use super::{StoreEvent, column_json, column_text_opt};
+use super::{StoreEvent, column_text_opt, json_column};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
 
 const ROW_LIMIT: i64 = 200;
@@ -46,10 +46,6 @@ const ROW_LIMIT: i64 = 200;
 const SESSION_LIMIT: i64 = 200;
 
 const MAX_BASENAME: usize = 128;
-
-const MAX_AGENT: usize = 128;
-
-const MAX_CALL_ID: usize = 64;
 
 /// The queries that read the durable event log.
 ///
@@ -346,7 +342,7 @@ fn session_model(row: &rusqlite::Row<'_>) -> Option<String> {
         if trimmed.starts_with('{') || trimmed.starts_with('[') {
             return None;
         }
-        sanitize_agent(trimmed)
+        sanitize_id(trimmed)
     })
 }
 
@@ -468,7 +464,7 @@ fn event_events(record: &Record) -> Vec<ParsedEvent> {
                 .get("timestamp")
                 .and_then(timestamp_ms)
                 .or(record.timestamp_ms)
-                .unwrap_or_else(current_time_ms);
+                .unwrap_or_else(crate::now_ms);
             vec![ParsedEvent::TaskStarted { started_at_ms }]
         }
         EventKind::ToolCalled => {
@@ -514,7 +510,7 @@ fn event_events(record: &Record) -> Vec<ParsedEvent> {
             match data
                 .get("agent")
                 .and_then(Value::as_str)
-                .and_then(sanitize_agent)
+                .and_then(sanitize_id)
             {
                 Some(agent) => vec![ParsedEvent::AgentDetected { agent }],
                 None => Vec::new(),
@@ -547,7 +543,7 @@ fn message_events(
                 .and_then(timestamp_ms)
                 .or_else(|| data.get("timestamp").and_then(timestamp_ms))
                 .or(record.timestamp_ms)
-                .unwrap_or_else(current_time_ms);
+                .unwrap_or_else(crate::now_ms);
             vec![ParsedEvent::TaskStarted { started_at_ms }]
         }
         "assistant" => {
@@ -569,7 +565,7 @@ fn message_events(
             match data
                 .get("agent")
                 .and_then(Value::as_str)
-                .and_then(sanitize_agent)
+                .and_then(sanitize_id)
             {
                 Some(agent) => vec![ParsedEvent::AgentDetected { agent }],
                 None => Vec::new(),
@@ -725,7 +721,7 @@ fn model_id(value: &Value) -> Option<String> {
         Value::String(text) => text.as_str(),
         _ => return None,
     };
-    sanitize_agent(raw)
+    sanitize_id(raw)
 }
 
 fn tool_activity(name: &str, input: Option<&Value>) -> ToolActivity {
@@ -744,15 +740,7 @@ fn tool_activity(name: &str, input: Option<&Value>) -> ToolActivity {
 fn activity_from_parts(name: &str, command: &str, input: Option<&Value>) -> ToolActivity {
     let label = classify_tool(name, command);
     let file = file_basename(name, input);
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label: label.to_string(),
-        file,
-        language,
-    }
+    ToolActivity::with_file(label, file)
 }
 
 fn is_shell_tool(name: &str) -> bool {
@@ -863,11 +851,6 @@ fn row_seq(row: &rusqlite::Row<'_>) -> i64 {
         .unwrap_or(0)
 }
 
-fn json_column(row: &rusqlite::Row<'_>, name: &str) -> Option<Value> {
-    let index = row.as_ref().column_index(name).ok()?;
-    column_json(row, index)
-}
-
 fn prepare_first<'a>(
     connection: &'a Connection,
     queries: &[&str],
@@ -880,52 +863,8 @@ fn prepare_first<'a>(
     None
 }
 
-fn sanitize_session_id(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_agent(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_AGENT {
-        return None;
-    }
-    if !trimmed.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
-    }) {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_call_id(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_CALL_ID {
-        return None;
-    }
-    if !trimmed.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-' | b'/')
-    }) {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
+fn sanitize_session_id(raw: &str) -> Option<String> {
+    identifier(raw, 128, b"-_.:")
 }
 
 #[cfg(test)]

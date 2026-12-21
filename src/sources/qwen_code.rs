@@ -14,12 +14,10 @@
 
 use serde_json::Value;
 
+use super::common::sanitize_id;
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
-
-const MAX_AGENT_ID_LEN: usize = 128;
 
 /// Parse one line of the harness' append-only activity log.
 ///
@@ -78,7 +76,7 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
                 let started_at_ms = value
                     .get("timestamp")
                     .and_then(timestamp_ms)
-                    .unwrap_or_else(current_time_ms);
+                    .unwrap_or_else(crate::now_ms);
                 events.push(ParsedEvent::TaskStarted { started_at_ms });
             }
         }
@@ -176,7 +174,7 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
                 if let Some(agent) = value
                     .pointer("/systemPayload/modelId")
                     .and_then(Value::as_str)
-                    .and_then(sanitize_agent_id)
+                    .and_then(sanitize_id)
                 {
                     events.push(ParsedEvent::AgentDetected { agent });
                 }
@@ -227,35 +225,20 @@ fn agent_label(value: &Value) -> Option<String> {
         && let Some(agent) = value
             .get("agentName")
             .and_then(Value::as_str)
-            .and_then(sanitize_agent_id)
+            .and_then(sanitize_id)
     {
         return Some(agent);
     }
     value
         .get("model")
         .and_then(Value::as_str)
-        .and_then(sanitize_agent_id)
+        .and_then(sanitize_id)
         .or_else(|| {
             value
                 .pointer("/executionContext/modelId")
                 .and_then(Value::as_str)
-                .and_then(sanitize_agent_id)
+                .and_then(sanitize_id)
         })
-}
-
-/// Accept only a strict model id: `[A-Za-z0-9._:/@-]` and at most 128 chars.
-fn sanitize_agent_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_AGENT_ID_LEN {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/@".contains(&byte))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
 }
 
 fn tool_activity(name: &str, args: Option<&Value>) -> ToolActivity {
@@ -270,17 +253,9 @@ fn tool_activity(name: &str, args: Option<&Value>) -> ToolActivity {
         .unwrap_or_default();
     // The label always comes from the shared closed table, never from the
     // tool description or the raw command text.
-    let label = classify_tool(label_name(canonical), command).to_string();
+    let label = classify_tool(label_name(canonical), command);
     let file = args.and_then(extract_file_basename);
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label,
-        file,
-        language,
-    }
+    ToolActivity::with_file(label, file)
 }
 
 /// Upstream canonical tool names (legacy aliases are normalized first).
@@ -303,15 +278,6 @@ fn label_name(canonical: &str) -> &str {
         "grep_search" => "grep",
         other => other,
     }
-}
-
-/// Milliseconds since the epoch, used when a record has no usable timestamp.
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 #[cfg(test)]
