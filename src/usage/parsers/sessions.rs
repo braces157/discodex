@@ -1,30 +1,34 @@
 use std::{
     fs::{self, File},
-    io::{self, BufReader, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
 use serde_json::Value;
 
 use super::{
-    JSONL_READER_CAPACITY, extract_project_from_fields, for_each_jsonl_value, identity, label,
-    number, push_record, read_capped_bytes, resolve_project_from_path, system_time_ms,
-    timestamp_ms,
+    extract_project_from_fields, for_each_jsonl_value, identity, jsonl_reader, label, number,
+    push_record, read_capped_bytes, read_source_bytes, record_limit_reached,
+    resolve_project_from_path, system_time_ms, timestamp_ms, usage_with_cache,
 };
 use crate::usage::{
     discovery::fnv1a_64,
     project::ProjectResolver,
-    types::{
-        Context, MAX_FILE_BYTES, MAX_RECORDS, MAX_STREAMING_FILE_BYTES, ParsedFile, Record,
-        RecordKind, TokenUsage,
-    },
+    types::{Context, MAX_RECORDS, ParsedFile, Record, RecordKind, TokenUsage},
 };
 
+fn droid_session_name(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let stem_len = name
+        .to_ascii_lowercase()
+        .strip_suffix(".settings.json")?
+        .len();
+    Some(&name[..stem_len])
+}
+
 pub(crate) fn droid_log_path(settings_path: &Path) -> Option<PathBuf> {
-    let name = settings_path.file_name()?.to_str()?;
-    let lower = name.to_ascii_lowercase();
-    let stem_len = lower.strip_suffix(".settings.json")?.len();
-    Some(settings_path.with_file_name(format!("{}.jsonl", &name[..stem_len])))
+    let session = droid_session_name(settings_path)?;
+    Some(settings_path.with_file_name(format!("{session}.jsonl")))
 }
 
 fn droid_last_timestamp(jsonl_path: &Path) -> Option<i64> {
@@ -47,11 +51,7 @@ fn droid_last_timestamp(jsonl_path: &Path) -> Option<i64> {
 
 pub(super) fn parse_droid_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let Some(bytes) = read_capped_bytes(path, MAX_FILE_BYTES)? else {
-        parsed.warnings.insert(format!(
-            "Coverage excludes files larger than {} MiB.",
-            MAX_FILE_BYTES / 1024 / 1024
-        ));
+    let Some(bytes) = read_source_bytes(path, &mut parsed.warnings)? else {
         return Ok(parsed);
     };
     let doc: Value = match serde_json::from_slice(&bytes) {
@@ -76,14 +76,8 @@ pub(super) fn parse_droid_file(path: &Path) -> io::Result<ParsedFile> {
     {
         return Ok(parsed);
     }
-    let Some(session) = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| {
-            let lower = n.to_ascii_lowercase();
-            let len = lower.strip_suffix(".settings.json")?.len();
-            Some(n[..len].to_owned())
-        })
+    let Some(session) = droid_session_name(path)
+        .map(str::to_owned)
         .filter(|s| !s.is_empty() && s.len() <= 256)
     else {
         return Ok(parsed);
@@ -131,16 +125,28 @@ pub(super) fn parse_droid_file(path: &Path) -> io::Result<ParsedFile> {
     Ok(parsed)
 }
 
+// Some logs already include cache tokens in the reported input.
+fn input_with_possible_cache(
+    input: Option<u64>,
+    cached: Option<u64>,
+    written: Option<u64>,
+) -> Option<u64> {
+    let input = input?;
+    let extra = cached.unwrap_or(0).saturating_add(written.unwrap_or(0));
+    if extra > input {
+        input.checked_add(extra)
+    } else {
+        Some(input)
+    }
+}
+
 fn copilot_usage_from_obj(u: &Value) -> TokenUsage {
     let raw_in = number(u, "inputTokens").or_else(|| number(u, "input_tokens"));
     let output = number(u, "outputTokens").or_else(|| number(u, "output_tokens"));
     let cached = number(u, "cacheReadTokens").or_else(|| number(u, "cache_read_input_tokens"));
     let written =
         number(u, "cacheWriteTokens").or_else(|| number(u, "cache_creation_input_tokens"));
-    let input = raw_in.and_then(|i| {
-        let add = cached.unwrap_or(0).saturating_add(written.unwrap_or(0));
-        if add > i { i.checked_add(add) } else { Some(i) }
-    });
+    let input = input_with_possible_cache(raw_in, cached, written);
     TokenUsage {
         input_tokens: input,
         cached_input_tokens: cached,
@@ -152,10 +158,7 @@ fn copilot_usage_from_obj(u: &Value) -> TokenUsage {
 
 pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let reader = BufReader::with_capacity(
-        JSONL_READER_CAPACITY,
-        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
-    );
+    let reader = jsonl_reader(path)?;
     let fallback_session = path
         .parent()
         .and_then(|p| p.file_name())
@@ -241,8 +244,7 @@ pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
                     let Some(sess) = &session else {
                         return true;
                     };
-                    if usage_records.len() >= MAX_RECORDS {
-                        warnings.insert(format!("copilot-cli metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."));
+                    if record_limit_reached(usage_records.len(), "copilot-cli", warnings) {
                         return false;
                     }
                     let u = data.get("usage").filter(|v| v.is_object()).unwrap_or(data);
@@ -357,10 +359,7 @@ pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
 
 pub(super) fn parse_junie_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let reader = BufReader::with_capacity(
-        JSONL_READER_CAPACITY,
-        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
-    );
+    let reader = jsonl_reader(path)?;
     let dir_session = path
         .parent()
         .and_then(|p| p.file_name())
@@ -456,11 +455,7 @@ fn read_cline_history_model(ui_path: &Path) -> String {
 
 pub(super) fn parse_cline_like_file(path: &Path, provider: &str) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let Some(bytes) = read_capped_bytes(path, MAX_FILE_BYTES)? else {
-        parsed.warnings.insert(format!(
-            "Coverage excludes files larger than {} MiB.",
-            MAX_FILE_BYTES / 1024 / 1024
-        ));
+    let Some(bytes) = read_source_bytes(path, &mut parsed.warnings)? else {
         return Ok(parsed);
     };
     let doc: Value = match serde_json::from_slice(&bytes) {
@@ -515,17 +510,7 @@ pub(super) fn parse_cline_like_file(path: &Path, provider: &str) -> io::Result<P
         if raw_in.is_none() && raw_out.is_none() && cached.is_none() && written.is_none() {
             continue;
         }
-        let input = raw_in.and_then(|i| {
-            i.checked_add(cached.unwrap_or(0))?
-                .checked_add(written.unwrap_or(0))
-        });
-        let usage = TokenUsage {
-            input_tokens: input,
-            cached_input_tokens: cached,
-            cache_write_tokens: written,
-            output_tokens: raw_out,
-            reasoning_tokens: None,
-        };
+        let usage = usage_with_cache(raw_in, cached, written, raw_out, None);
         let mut model = label(&src["model"], 128);
         if model.is_empty() {
             model = label(&src["modelId"], 128);
@@ -631,20 +616,7 @@ fn parse_aider_tokens_line(rest: &str) -> Option<TokenUsage> {
     if sent.is_none() && received.is_none() {
         return None;
     }
-    let input = sent.and_then(|s| {
-        if cache_read.is_some() || cache_write.is_some() {
-            let extra = cache_read
-                .unwrap_or(0)
-                .saturating_add(cache_write.unwrap_or(0));
-            if extra > s {
-                s.checked_add(extra)
-            } else {
-                Some(s)
-            }
-        } else {
-            Some(s)
-        }
-    });
+    let input = input_with_possible_cache(sent, cache_read, cache_write);
     Some(TokenUsage {
         input_tokens: input,
         cached_input_tokens: cache_read,
@@ -656,11 +628,7 @@ fn parse_aider_tokens_line(rest: &str) -> Option<TokenUsage> {
 
 pub(super) fn parse_aider_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let Some(bytes) = read_capped_bytes(path, MAX_FILE_BYTES)? else {
-        parsed.warnings.insert(format!(
-            "Coverage excludes files larger than {} MiB.",
-            MAX_FILE_BYTES / 1024 / 1024
-        ));
+    let Some(bytes) = read_source_bytes(path, &mut parsed.warnings)? else {
         return Ok(parsed);
     };
     let text = String::from_utf8_lossy(&bytes);

@@ -19,6 +19,58 @@ const SCHEMA_VERSION: &str = "5";
 const MAX_BLOB_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 
+const CREATE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS schema_meta (
+                     key   TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS source_files (
+                     source_key     TEXT PRIMARY KEY,
+                     scope_key      TEXT NOT NULL,
+                     provider       TEXT NOT NULL,
+                     bytes          INTEGER NOT NULL,
+                     modified_ns    INTEGER,
+                     extra_bytes    INTEGER NOT NULL DEFAULT 0,
+                     extra_mod_ns   INTEGER,
+                     parsed_blob    BLOB NOT NULL,
+                     updated_at_ms  INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_source_files_scope ON source_files (scope_key);
+
+                 CREATE TABLE IF NOT EXISTS archived_sessions (
+                     provider       TEXT NOT NULL,
+                     session_id     TEXT NOT NULL,
+                     project_label  TEXT NOT NULL,
+                     records_blob   BLOB NOT NULL,
+                     archived_at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (provider, session_id)
+                 );
+
+                 CREATE TABLE IF NOT EXISTS session_summaries (
+                     origin              TEXT NOT NULL CHECK (origin IN ('live', 'archived')),
+                     provider            TEXT NOT NULL,
+                     session_id          TEXT NOT NULL,
+                     project_label       TEXT NOT NULL,
+                     primary_model       TEXT NOT NULL,
+                     effort              TEXT NOT NULL,
+                     started_at_ms       INTEGER NOT NULL,
+                     last_seen_ms        INTEGER NOT NULL,
+                     task_time_ms        INTEGER,
+                     requests            INTEGER NOT NULL,
+                     input_tokens        INTEGER,
+                     cached_input_tokens INTEGER,
+                     cache_write_tokens  INTEGER,
+                     output_tokens       INTEGER,
+                     reasoning_tokens    INTEGER,
+                     estimated_cost_usd  REAL,
+                     cache_savings_usd   REAL,
+                     cost_partial        INTEGER NOT NULL DEFAULT 0,
+                     archived_at_ms      INTEGER,
+                     PRIMARY KEY (origin, provider, session_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_sessions_time ON session_summaries (last_seen_ms DESC);
+                 CREATE INDEX IF NOT EXISTS idx_sessions_project ON session_summaries (project_label, last_seen_ms DESC);";
+
 /// Canonical archived record set for one `(provider, opaque_session_id)` pair.
 ///
 /// Contains only normalized numeric usage metadata and a local project basename;
@@ -99,92 +151,30 @@ impl UsageStore {
             None
         };
 
-        if matches!(existing_version.as_deref(), Some("1" | "2" | "3" | "4")) {
-            // Schema v1-v4 -> v5: clear live source cache so updated extractors
-            // (including Codex forked subagents whose rollout repeats parent session_meta)
-            // re-index cleanly while preserving user archives.
-            let tx = conn.transaction().map_err(classify_sqlite_err)?;
-            tx.execute_batch(
+        let migration = match existing_version.as_deref() {
+            None => Some(CREATE_SCHEMA),
+            // Reindex pre-v5 live records for Codex fork identity changes. Preserve archives.
+            Some("1" | "2" | "3" | "4") => Some(
                 "DELETE FROM source_files;
                  DELETE FROM session_summaries WHERE origin = 'live';",
-            )
-            .map_err(classify_sqlite_err)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
-                params![SCHEMA_VERSION],
-            )
-            .map_err(classify_sqlite_err)?;
-            tx.commit().map_err(classify_sqlite_err)?;
-        } else if !has_schema_meta || existing_version.is_none() {
+            ),
+            Some(SCHEMA_VERSION) => None,
+            Some(_) => {
+                return Err(OpenFailure::Other(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Unsupported discodex.db schema version {existing_version:?}"),
+                )));
+            }
+        };
+        if let Some(sql) = migration {
             let tx = conn.transaction().map_err(classify_sqlite_err)?;
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS schema_meta (
-                     key   TEXT PRIMARY KEY,
-                     value TEXT NOT NULL
-                 );
-
-                 CREATE TABLE IF NOT EXISTS source_files (
-                     source_key     TEXT PRIMARY KEY,
-                     scope_key      TEXT NOT NULL,
-                     provider       TEXT NOT NULL,
-                     bytes          INTEGER NOT NULL,
-                     modified_ns    INTEGER,
-                     extra_bytes    INTEGER NOT NULL DEFAULT 0,
-                     extra_mod_ns   INTEGER,
-                     parsed_blob    BLOB NOT NULL,
-                     updated_at_ms  INTEGER NOT NULL
-                 );
-                 CREATE INDEX IF NOT EXISTS idx_source_files_scope ON source_files (scope_key);
-
-                 CREATE TABLE IF NOT EXISTS archived_sessions (
-                     provider       TEXT NOT NULL,
-                     session_id     TEXT NOT NULL,
-                     project_label  TEXT NOT NULL,
-                     records_blob   BLOB NOT NULL,
-                     archived_at_ms INTEGER NOT NULL,
-                     PRIMARY KEY (provider, session_id)
-                 );
-
-                 CREATE TABLE IF NOT EXISTS session_summaries (
-                     origin              TEXT NOT NULL CHECK (origin IN ('live', 'archived')),
-                     provider            TEXT NOT NULL,
-                     session_id          TEXT NOT NULL,
-                     project_label       TEXT NOT NULL,
-                     primary_model       TEXT NOT NULL,
-                     effort              TEXT NOT NULL,
-                     started_at_ms       INTEGER NOT NULL,
-                     last_seen_ms        INTEGER NOT NULL,
-                     task_time_ms        INTEGER,
-                     requests            INTEGER NOT NULL,
-                     input_tokens        INTEGER,
-                     cached_input_tokens INTEGER,
-                     cache_write_tokens  INTEGER,
-                     output_tokens       INTEGER,
-                     reasoning_tokens    INTEGER,
-                     estimated_cost_usd  REAL,
-                     cache_savings_usd   REAL,
-                     cost_partial        INTEGER NOT NULL DEFAULT 0,
-                     archived_at_ms      INTEGER,
-                     PRIMARY KEY (origin, provider, session_id)
-                 );
-                 CREATE INDEX IF NOT EXISTS idx_sessions_time ON session_summaries (last_seen_ms DESC);
-                 CREATE INDEX IF NOT EXISTS idx_sessions_project ON session_summaries (project_label, last_seen_ms DESC);",
-            )
-            .map_err(classify_sqlite_err)?;
+            tx.execute_batch(sql).map_err(classify_sqlite_err)?;
             tx.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
                 params![SCHEMA_VERSION],
             )
             .map_err(classify_sqlite_err)?;
             tx.commit().map_err(classify_sqlite_err)?;
-        } else if existing_version.as_deref() != Some(SCHEMA_VERSION) {
-            return Err(OpenFailure::Other(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Unsupported discodex.db schema version {:?}",
-                    existing_version
-                ),
-            )));
         }
 
         Ok(Self {
@@ -220,34 +210,28 @@ impl UsageStore {
         expected: &Fingerprint,
     ) -> Option<ParsedFile> {
         expected.modified?;
-        let row = self
+        let (stored_fp, blob) = self
             .conn
             .query_row(
                 "SELECT bytes, modified_ns, extra_bytes, extra_mod_ns, parsed_blob
                  FROM source_files WHERE scope_key = ?1 AND source_key = ?2",
                 params![scope_key, source_key],
                 |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, Option<i64>>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                        row.get::<_, Vec<u8>>(4)?,
-                    ))
+                    let fingerprint = Fingerprint {
+                        bytes: row.get::<_, i64>(0)?.max(0) as u64,
+                        modified: row.get::<_, Option<i64>>(1)?.and_then(ns_to_system_time),
+                        extra_bytes: row.get::<_, i64>(2)?.max(0) as u64,
+                        extra_modified: row.get::<_, Option<i64>>(3)?.and_then(ns_to_system_time),
+                    };
+                    Ok((fingerprint, row.get::<_, Vec<u8>>(4)?))
                 },
             )
             .optional()
             .ok()??;
-        let stored_fp = Fingerprint {
-            bytes: row.0.max(0) as u64,
-            modified: row.1.and_then(ns_to_system_time),
-            extra_bytes: row.2.max(0) as u64,
-            extra_modified: row.3.and_then(ns_to_system_time),
-        };
         if stored_fp != *expected {
             return None;
         }
-        decode_zstd_json::<ParsedFile>(&row.4)
+        decode_zstd_json(&blob)
     }
 
     /// Atomically persists newly parsed source files and prunes deleted live sources.
@@ -304,9 +288,9 @@ impl UsageStore {
                         source_key,
                         scope_key,
                         provider,
-                        fp.bytes.min(i64::MAX as u64) as i64,
+                        sql_integer(fp.bytes),
                         fp.modified.and_then(system_time_to_ns),
-                        fp.extra_bytes.min(i64::MAX as u64) as i64,
+                        sql_integer(fp.extra_bytes),
                         fp.extra_modified.and_then(system_time_to_ns),
                         blob,
                         now_ms,
@@ -332,18 +316,7 @@ impl UsageStore {
             .ok()
             .flatten()
             .and_then(|s| s.parse::<i64>().ok());
-        let revision = self
-            .conn
-            .query_row(
-                "SELECT value FROM schema_meta WHERE key = 'archive_revision'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
+        let revision = self.archive_revision();
 
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT provider, session_id, project_label, records_blob, archived_at_ms
@@ -383,8 +356,7 @@ impl UsageStore {
         sessions: &[ArchivedSession],
         now_ms: i64,
     ) -> io::Result<ArchiveStatus> {
-        // Pre-encode & enforce MAX_BLOB_DECOMPRESSED_BYTES before mutating SQLite so
-        // an oversized session fails cleanly and leaves any prior readable archive intact.
+        // Reject oversized sessions before touching the previous archive.
         let mut encoded = Vec::with_capacity(sessions.len());
         for s in sessions {
             let blob = encode_zstd_json(&s.records)?;
@@ -449,44 +421,7 @@ impl UsageStore {
         let tx = self.conn.transaction().map_err(sqlite_io_err)?;
         tx.execute("DELETE FROM session_summaries", [])
             .map_err(sqlite_io_err)?;
-        {
-            let mut stmt = tx
-                .prepare(
-                    "INSERT OR REPLACE INTO session_summaries
-                     (origin, provider, session_id, project_label, primary_model, effort,
-                      started_at_ms, last_seen_ms, task_time_ms, requests,
-                      input_tokens, cached_input_tokens, cache_write_tokens,
-                      output_tokens, reasoning_tokens, estimated_cost_usd, cache_savings_usd,
-                      cost_partial, archived_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-                )
-                .map_err(sqlite_io_err)?;
-            for s in summaries {
-                let origin = if s.archived { "archived" } else { "live" };
-                stmt.execute(params![
-                    origin,
-                    s.provider,
-                    s.session_id,
-                    s.project,
-                    s.primary_model,
-                    s.effort,
-                    s.started_at_ms,
-                    s.last_seen_ms,
-                    s.task_time_ms.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.requests.min(i64::MAX as u64) as i64,
-                    s.input_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.cached_input_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.cache_write_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.output_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.reasoning_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.estimated_cost_usd,
-                    s.cache_savings_usd,
-                    i32::from(s.cost_partial),
-                    Option::<i64>::None,
-                ])
-                .map_err(sqlite_io_err)?;
-            }
-        }
+        upsert_summaries(&tx, summaries)?;
         tx.commit().map_err(sqlite_io_err)
     }
 
@@ -516,45 +451,57 @@ impl UsageStore {
             }
         }
         if !upserts.is_empty() {
-            let mut stmt = tx
-                .prepare(
-                    "INSERT OR REPLACE INTO session_summaries
-                     (origin, provider, session_id, project_label, primary_model, effort,
-                      started_at_ms, last_seen_ms, task_time_ms, requests,
-                      input_tokens, cached_input_tokens, cache_write_tokens,
-                      output_tokens, reasoning_tokens, estimated_cost_usd, cache_savings_usd,
-                      cost_partial, archived_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-                )
-                .map_err(sqlite_io_err)?;
-            for s in upserts {
-                let origin = if s.archived { "archived" } else { "live" };
-                stmt.execute(params![
-                    origin,
-                    s.provider,
-                    s.session_id,
-                    s.project,
-                    s.primary_model,
-                    s.effort,
-                    s.started_at_ms,
-                    s.last_seen_ms,
-                    s.task_time_ms.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.requests.min(i64::MAX as u64) as i64,
-                    s.input_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.cached_input_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.cache_write_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.output_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.reasoning_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.estimated_cost_usd,
-                    s.cache_savings_usd,
-                    i32::from(s.cost_partial),
-                    Option::<i64>::None,
-                ])
-                .map_err(sqlite_io_err)?;
-            }
+            upsert_summaries(&tx, upserts.iter().copied())?;
         }
         tx.commit().map_err(sqlite_io_err)
     }
+}
+
+fn sql_integer(value: u64) -> i64 {
+    value.min(i64::MAX as u64) as i64
+}
+
+fn upsert_summaries<'a>(
+    tx: &rusqlite::Transaction<'_>,
+    summaries: impl IntoIterator<Item = &'a SessionSummary>,
+) -> io::Result<()> {
+    let mut stmt = tx
+        .prepare(
+            "INSERT OR REPLACE INTO session_summaries
+             (origin, provider, session_id, project_label, primary_model, effort,
+              started_at_ms, last_seen_ms, task_time_ms, requests,
+              input_tokens, cached_input_tokens, cache_write_tokens,
+              output_tokens, reasoning_tokens, estimated_cost_usd, cache_savings_usd,
+              cost_partial, archived_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        )
+        .map_err(sqlite_io_err)?;
+    for s in summaries {
+        let origin = if s.archived { "archived" } else { "live" };
+        stmt.execute(params![
+            origin,
+            s.provider,
+            s.session_id,
+            s.project,
+            s.primary_model,
+            s.effort,
+            s.started_at_ms,
+            s.last_seen_ms,
+            s.task_time_ms.map(sql_integer),
+            sql_integer(s.requests),
+            s.input_tokens.map(sql_integer),
+            s.cached_input_tokens.map(sql_integer),
+            s.cache_write_tokens.map(sql_integer),
+            s.output_tokens.map(sql_integer),
+            s.reasoning_tokens.map(sql_integer),
+            s.estimated_cost_usd,
+            s.cache_savings_usd,
+            i32::from(s.cost_partial),
+            Option::<i64>::None,
+        ])
+        .map_err(sqlite_io_err)?;
+    }
+    Ok(())
 }
 
 fn bump_archive_revision(tx: &rusqlite::Transaction<'_>) -> io::Result<u64> {
