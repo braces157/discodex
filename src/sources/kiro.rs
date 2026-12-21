@@ -59,10 +59,7 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
     events
 }
 
-/// The session project, when the record names a workspace.
-///
-/// Kiro stores the workspace in an encoded folder key, so the plain project
-/// name is only known when a record names the workspace path itself.
+/// Kiro encodes directory names. Only explicit workspace paths give a usable project.
 fn session_metadata(value: &Value) -> Option<ParsedEvent> {
     let path = workspace_path(value)?;
     let project = project_name(&path)?;
@@ -120,10 +117,6 @@ fn workspace_path(value: &Value) -> Option<String> {
     None
 }
 
-/// The model id, when the record names one.
-///
-/// Internal placeholders such as `auto` or `qdev::auto` are dropped: they
-/// would show a wrong agent in the presence.
 fn detect_model(value: &Value) -> Option<String> {
     let mut candidates: Vec<&Value> = Vec::new();
     for holder in [Some(value), value.get("payload"), value.get("data")] {
@@ -192,10 +185,7 @@ fn parse_ide_payload(payload: &Map<String, Value>, root: &Value) -> Vec<ParsedEv
     }
 }
 
-/// Parse a tool call of the IDE / CLI v3 store.
-///
-/// The engine writes one line per action state (`awaiting_approval`,
-/// `executing`, `completed`, `failed`, `denied`).
+/// Kiro writes a separate line for each action state.
 fn parse_ide_tool_call(payload: &Map<String, Value>) -> Vec<ParsedEvent> {
     let failed = match payload.get("status").and_then(Value::as_str) {
         Some("awaiting_approval") => {
@@ -341,10 +331,7 @@ fn kiro_activity(name: &str, args: Option<&Value>) -> ToolActivity {
     ToolActivity::with_file(label, file)
 }
 
-/// The file basename of a Kiro tool call.
-///
-/// Kiro uses camelCase keys that the shared extractor does not know and it
-/// passes directories inside an `operations` list.
+/// Kiro adds camelCase keys and nests directories in an operations list.
 fn kiro_file_basename(args: Option<&Value>) -> Option<String> {
     let args = args?;
     if let Some(name) = extract_file_basename(args) {
@@ -375,9 +362,7 @@ fn kiro_file_basename(args: Option<&Value>) -> Option<String> {
     None
 }
 
-/// The timestamp of a CLI v2 record.
-///
-/// The CLI v2 store keeps float seconds in `data.meta.timestamp`.
+/// CLI v2 stores fractional seconds in data.meta.timestamp.
 fn cli_timestamp_ms(data: &Value) -> Option<i64> {
     let raw = data.get("meta").and_then(|meta| meta.get("timestamp"))?;
     match raw {

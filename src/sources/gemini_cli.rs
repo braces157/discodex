@@ -77,13 +77,6 @@ fn project_root_marker(path: &Path) -> Option<PathBuf> {
     Some(project_dir.join(".project_root"))
 }
 
-/// Parse a whole session file that holds JSON lines.
-///
-/// The harness rewrites the conversation in place: it appends a
-/// `{$set: {messages: [...]}}` snapshot for every change, and newer builds
-/// append one message record per line. Both shapes are handled here, and every
-/// message is keyed by its id, so a snapshot never replays a conversation that
-/// was already reported.
 fn is_subagent_snapshot(text: &str) -> bool {
     for line in text.lines() {
         let line = line.trim();
@@ -106,6 +99,8 @@ fn is_subagent_snapshot(text: &str) -> bool {
     false
 }
 
+/// Read both $set snapshots and individual message records. Message IDs in
+/// `seen` prevent replay when a snapshot repeats earlier messages.
 pub fn parse_snapshot(text: &str, seen: &mut HashSet<String>) -> Vec<ParsedEvent> {
     if is_subagent_snapshot(text) {
         return Vec::new();
@@ -246,13 +241,7 @@ fn parse_message_record(record: &Map<String, Value>) -> Vec<ParsedEvent> {
     events
 }
 
-/// Handle the session metadata record.
-///
-/// A main session record carries only a one-way sha256 of the project root, so
-/// the workspace cannot be recovered from the line. No `SessionMetadata` is
-/// invented for it; the project has to be resolved from the sibling
-/// `.project_root` marker file, which is outside of this line. A subagent
-/// record does carry the absolute workspace directories.
+/// Main sessions hash the project path. Only subagents record absolute workspaces.
 fn parse_session_metadata(record: &Map<String, Value>) -> Vec<ParsedEvent> {
     let _ = record;
     Vec::new()
@@ -272,8 +261,6 @@ fn parse_model_turn(record: &Map<String, Value>, events: &mut Vec<ParsedEvent>) 
 
     if let Some(calls) = tool_calls {
         for call in calls {
-            // A tool call without a name cannot be classified, so it is
-            // skipped instead of reported as a wrong activity.
             let Some(name) = call.get("name").and_then(Value::as_str) else {
                 continue;
             };
@@ -334,14 +321,7 @@ fn tool_activity(name: &str, args: Option<&Value>) -> ToolActivity {
     ToolActivity::with_file(tool_label(name, args), file)
 }
 
-/// Map a Gemini tool name to a normalized activity label.
-///
-/// The shared classifier mislabels some Gemini names (`replace` would become
-/// "Using development tools" and `grep_search` "Browsing documentation"), so
-/// the Gemini table is applied first. Only the shell tool falls through to the
-/// shared classifier, and it does so with the raw command so that the
-/// `cargo`/`npm`/`git` special cases keep working. The command itself never
-/// leaves the adapter.
+/// Handle Gemini names before generic matching, which misclassifies replace and grep_search.
 fn tool_label(name: &str, args: Option<&Value>) -> String {
     let lower = name.trim().to_ascii_lowercase();
     match lower.as_str() {

@@ -146,10 +146,7 @@ pub(crate) fn poll_connection(
     events
 }
 
-/// Read the durable event log.
-///
-/// Returns `false` when the log does not exist (or lost its `type` column) so
-/// that the caller can fall back to the message projection.
+/// Return false if the event log or its type column is missing so polling can use messages.
 fn poll_event_log(
     connection: &Connection,
     cache: &mut HashMap<String, Option<SessionInfo>>,
@@ -179,8 +176,6 @@ fn poll_event_log(
         records
     };
 
-    // The query returns the newest rows first; report them oldest first so the
-    // presence follows the order of the conversation.
     for record in records.into_iter().rev() {
         let key = record_key(&record);
         if !seen.insert(key) {
@@ -540,11 +535,7 @@ fn push_session_facts(
     }
 }
 
-/// The workspace of a conversation.
-///
-/// The session row is authoritative; the payload of a `session.created` event
-/// is the fallback. When neither is known the file a tool touched is used, but
-/// only when it is an absolute path.
+/// Prefer the session row, then session.created, then an absolute tool path.
 fn session_workspace(data: &Value, info: Option<&SessionInfo>) -> Option<(String, String)> {
     if let Some(directory) = info
         .and_then(|info| info.directory.clone())
@@ -603,9 +594,6 @@ fn model_labels(data: &Value, info: Option<&SessionInfo>) -> Vec<String> {
     labels
 }
 
-/// The label of a model reference.
-///
-/// A model reference is an object (`{id, providerID}`) or a plain id.
 fn model_label(model: &Value) -> Option<String> {
     match model {
         Value::String(text) => sanitize_id(text),
@@ -671,10 +659,7 @@ fn tool_activity(name: &str, input: &Value) -> ToolActivity {
     ToolActivity::with_file(label, file)
 }
 
-/// The basename of a file argument of an older build.
-///
-/// Current builds use `path`; older ones used `filePath`. The patch tool
-/// carries the file name inside the patch text.
+/// Older builds used filePath. Patch tools embed paths in patch text.
 fn legacy_file_basename(input: &Value) -> Option<String> {
     for key in ["filePath", "file_path", "file", "path"] {
         if let Some(path) = input.get(key).and_then(Value::as_str)

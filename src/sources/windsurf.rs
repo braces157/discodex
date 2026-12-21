@@ -139,10 +139,7 @@ fn classify_step(step_type: &str) -> Option<Step> {
     }
 }
 
-/// The basename of the file a step works on.
-///
-/// The payload key of a step is unknown, so every object of the record is
-/// searched for a path-like key. Only the basename of the path is kept.
+/// The payload key varies by step type.
 fn step_file_basename(record: &Map<String, Value>) -> Option<String> {
     for (key, value) in record {
         if key.as_str() == "type" || key.as_str() == "status" {
@@ -190,11 +187,7 @@ fn publishable_basename(name: String) -> Option<String> {
     Some(name)
 }
 
-/// True when the step of the transcript is over.
-///
-/// Only a status that says so ends the step. A record without a status (a
-/// renamed upstream field) keeps the step open instead of guessing that it is
-/// over.
+/// Missing status leaves a step open.
 fn step_is_finished(status: Option<&str>) -> bool {
     match status {
         None => false,
@@ -205,10 +198,6 @@ fn step_is_finished(status: Option<&str>) -> bool {
     }
 }
 
-/// The timestamp of the record, when it has one.
-///
-/// The transcript lines carry no timestamp today. The instant of the record is
-/// only used when it names one explicitly.
 fn record_timestamp_ms(record: &Map<String, Value>) -> Option<i64> {
     for key in [
         "timestamp",

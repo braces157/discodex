@@ -4,6 +4,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use serde_json::Value;
+
 use crate::{
     events, now_ms,
     provider::{self, Provider, SessionSource, SessionStore},
@@ -69,106 +71,78 @@ fn is_claude_session_released(log_path: &Path) -> bool {
 
 fn is_t3_code_originator(originator: &str) -> bool {
     let normalized = originator.trim().to_ascii_lowercase();
-    normalized == "t3 code"
-        || normalized == "t3-code"
-        || normalized == "t3code"
+    matches!(normalized.as_str(), "t3 code" | "t3-code" | "t3code")
         || normalized.starts_with("t3 code ")
         || normalized.starts_with("t3 code(")
 }
 
-fn is_codex_subagent_session_meta(line: &str) -> bool {
-    if !line.contains("\"session_meta\"") || !line.contains("\"subagent\"") {
-        return false;
+fn codex_session_meta(line: &str) -> Option<Value> {
+    if !line.contains("\"session_meta\"") {
+        return None;
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-        return false;
-    };
-    if value.get("type").and_then(serde_json::Value::as_str) != Some("session_meta") {
-        return false;
-    }
-    match value.pointer("/payload/source") {
-        Some(serde_json::Value::String(s)) => s.trim().eq_ignore_ascii_case("subagent"),
-        Some(serde_json::Value::Object(map)) => map.contains_key("subagent"),
-        _ => false,
-    }
-}
-
-fn is_subagent_log_line(provider: Provider, path: &Path, line: &str) -> bool {
-    match provider {
-        Provider::Codex => is_codex_subagent_session_meta(line),
-        Provider::ClaudeCode => {
-            let is_agent_file = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.to_ascii_lowercase().starts_with("agent-"));
-            if !is_agent_file || !line.contains("\"isSidechain\"") {
-                return false;
-            }
-            serde_json::from_str::<serde_json::Value>(line)
-                .ok()
-                .and_then(|v| v.get("isSidechain").and_then(serde_json::Value::as_bool))
-                .unwrap_or(false)
-        }
-        Provider::DeepSeekHarness => {
-            if !line.contains("subagent/descriptor") {
-                return false;
-            }
-            serde_json::from_str::<serde_json::Value>(line)
-                .ok()
-                .and_then(|v| {
-                    v.get("type")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string)
-                })
-                .is_some_and(|t| t == "subagent/descriptor")
-        }
-        Provider::FactoryDroid => {
-            if !line.contains("\"session_start\"")
-                || (!line.contains("\"parent\"") && !line.contains("\"callingSessionId\""))
-            {
-                return false;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                return false;
-            };
-            if v.get("type").and_then(serde_json::Value::as_str) != Some("session_start") {
-                return false;
-            }
-            v.get("callingSessionId")
-                .or_else(|| v.get("parent"))
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-        }
-        Provider::Cursor => {
-            if !line.contains("parentConversationId") && !line.contains("parent_conversation_id") {
-                return false;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                return false;
-            };
-            v.get("parentConversationId")
-                .or_else(|| v.get("parent_conversation_id"))
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-        }
-        _ => false,
-    }
+    let value: Value = serde_json::from_str(line).ok()?;
+    (value.get("type")?.as_str()? == "session_meta").then_some(value)
 }
 
 fn is_t3_code_codex_session_meta(line: &str) -> bool {
-    if !line.contains("\"session_meta\"") || !line.contains("\"originator\"") {
-        return false;
+    line.contains("\"originator\"")
+        && codex_session_meta(line).is_some_and(|value| {
+            value
+                .pointer("/payload/originator")
+                .and_then(Value::as_str)
+                .is_some_and(is_t3_code_originator)
+        })
+}
+
+fn has_parent_id(record: &Value, key: &str, fallback: &str) -> bool {
+    record
+        .get(key)
+        .or_else(|| record.get(fallback))
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
+fn is_subagent_log_line(provider: Provider, path: &Path, line: &str) -> bool {
+    // Most lines have no lineage markers. Avoid decoding them a second time.
+    let parse = || serde_json::from_str::<Value>(line);
+    match provider {
+        Provider::Codex => {
+            line.contains("\"subagent\"")
+                && codex_session_meta(line).is_some_and(|value| {
+                    match value.pointer("/payload/source") {
+                        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("subagent"),
+                        Some(Value::Object(map)) => map.contains_key("subagent"),
+                        _ => false,
+                    }
+                })
+        }
+        Provider::ClaudeCode => {
+            line.contains("\"isSidechain\"")
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.to_ascii_lowercase().starts_with("agent-"))
+                && parse().is_ok_and(|v| v["isSidechain"].as_bool() == Some(true))
+        }
+        Provider::DeepSeekHarness => {
+            line.contains("subagent/descriptor")
+                && parse().is_ok_and(|v| v["type"] == "subagent/descriptor")
+        }
+        Provider::FactoryDroid => {
+            line.contains("\"session_start\"")
+                && (line.contains("\"parent\"") || line.contains("\"callingSessionId\""))
+                && parse().is_ok_and(|v| {
+                    v["type"] == "session_start" && has_parent_id(&v, "callingSessionId", "parent")
+                })
+        }
+        Provider::Cursor => {
+            (line.contains("parentConversationId") || line.contains("parent_conversation_id"))
+                && parse().is_ok_and(|v| {
+                    has_parent_id(&v, "parentConversationId", "parent_conversation_id")
+                })
+        }
+        _ => false,
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-        return false;
-    };
-    if value.get("type").and_then(serde_json::Value::as_str) != Some("session_meta") {
-        return false;
-    }
-    value
-        .pointer("/payload/originator")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(is_t3_code_originator)
 }
 
 #[derive(Debug)]
@@ -462,7 +436,7 @@ impl Ingestion {
                 .map_err(|error| format!("Session read failed ({:?})", error.kind()))?;
             let document = if source.store == SessionStore::JsonFiles {
                 Some(
-                    serde_json::from_str::<serde_json::Value>(&text)
+                    serde_json::from_str::<Value>(&text)
                         .map_err(|_| "Invalid session JSON; retrying".to_string())?,
                 )
             } else {

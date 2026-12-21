@@ -82,18 +82,12 @@ pub(crate) fn poll_connection(
     };
 
     let mut events = Vec::new();
-    // The query returns the newest rows first; report them oldest first so the
-    // presence follows the order of the conversations.
     for row in rows.into_iter().rev() {
         events.extend(row_events(&row, seen));
     }
     events
 }
 
-/// Read the newest thread rows, tolerating a changed schema.
-///
-/// The columns are resolved by name, so a column that Zed added or renamed
-/// only removes the fact it carried and never the whole row.
 fn read_rows(connection: &Connection) -> Option<Vec<ThreadRow>> {
     const QUERIES: &[&str] = &[
         "SELECT * FROM threads ORDER BY updated_at DESC LIMIT ?",
@@ -133,9 +127,7 @@ fn thread_row(row: &rusqlite::Row<'_>) -> Option<ThreadRow> {
     })
 }
 
-/// Read a column as raw bytes.
-///
-/// The thread blob is compressed, so it must not be converted to text.
+/// Compressed threads must stay binary until decoded.
 fn column_bytes(row: &rusqlite::Row<'_>, name: &str) -> Option<Vec<u8>> {
     let index = row.as_ref().column_index(name).ok()?;
     match row.get_ref(index) {
@@ -153,9 +145,6 @@ fn row_events(row: &ThreadRow, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
         return Vec::new();
     };
 
-    // The revision of the snapshot is part of the row key, so a row that was
-    // not rewritten is skipped and a rewritten row reports only the new
-    // events of the conversation.
     let revision = format!(
         "{}|{}|{:016x}",
         row.updated_at.as_deref().unwrap_or_default(),
@@ -356,11 +345,7 @@ fn tool_finished_events(
     events
 }
 
-/// The arguments of a tool call.
-///
-/// The stored input is either a typed input object or the raw JSON string of
-/// the call. Both are read, but only the file path and the command are used,
-/// and they are reduced to a basename and a fixed label.
+/// Zed can store typed input and raw JSON together.
 fn tool_arguments(tool_use: &Map<String, Value>) -> Vec<Value> {
     let mut candidates = Vec::new();
     if let Some(input) = tool_use.get("input") {
@@ -397,9 +382,7 @@ fn tool_activity(name: &str, arguments: &[Value]) -> ToolActivity {
     ToolActivity::with_file(classify_tool(&name.to_ascii_lowercase(), command), file)
 }
 
-/// The worktree path of a conversation.
-///
-/// The column holds the newline joined paths of the worktrees of the thread.
+/// The column holds newline-separated worktree paths.
 fn workspace_path(folder_paths: Option<&str>) -> Option<String> {
     let text = folder_paths?;
     text.split('\n')
@@ -408,10 +391,7 @@ fn workspace_path(folder_paths: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The moment a user turn started.
-///
-/// The messages of a thread carry no timestamp, so the update time of the
-/// row is used. It is the time of the save that first held the message.
+/// Messages lack timestamps. Use the first save containing the message.
 fn turn_started_ms(row: &ThreadRow) -> i64 {
     row.updated_at
         .as_deref()
@@ -437,10 +417,6 @@ fn model_id(snapshot: &Value) -> Option<String> {
     sanitize_id(raw)
 }
 
-/// Decode the thread blob of a row.
-///
-/// Zed compresses the blob and tags the row with the encoding. A tag that is
-/// not known yields no events at all.
 fn decode_snapshot(data_type: Option<&str>, data: &[u8]) -> Option<Value> {
     let kind = data_type.unwrap_or("").trim().to_ascii_lowercase();
     match kind.as_str() {
@@ -468,10 +444,6 @@ fn decode_zstd(data: &[u8]) -> Option<Value> {
     serde_json::from_slice(&buffer.bytes).ok()
 }
 
-/// Whether the snapshot has a version this adapter understands.
-///
-/// A version that is not a plain `major.minor.patch` number means the shape of
-/// the blob changed, so the row is skipped instead of guessed.
 fn known_version(snapshot: &Value) -> bool {
     match snapshot.get("version") {
         None => true,

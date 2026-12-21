@@ -89,8 +89,6 @@ pub(crate) fn poll_connection(
     };
 
     let mut events = Vec::new();
-    // The query returns the newest rows first; report them oldest first so the
-    // presence follows the order of the conversation.
     for row in rows.into_iter().rev() {
         let key = format!("row:{}:{}", row.session_id, row.id);
         if !seen.insert(key) {
@@ -106,11 +104,7 @@ pub(crate) fn poll_connection(
     events
 }
 
-/// Read the newest message rows, tolerating a changed schema.
-///
-/// The full query joins the session table. When a column was renamed the
-/// query fails and the reader falls back to the messages table alone and
-/// resolves the session columns by name.
+/// Fall back to messages alone if the session join fails after a schema change.
 fn read_rows(connection: &Connection) -> Option<Vec<MessageRow>> {
     query_joined(connection).or_else(|| query_split(connection))
 }
@@ -168,10 +162,6 @@ fn query_split(connection: &Connection) -> Option<Vec<MessageRow>> {
     Some(out)
 }
 
-/// Read the session columns of a row by name.
-///
-/// A renamed column yields `None` instead of an error, so the adapter
-/// degrades to "no activity" instead of guessing.
 fn session_row(row: &rusqlite::Row<'_>) -> SessionInfo {
     SessionInfo {
         working_dir: column_text_opt(row, "working_dir"),
@@ -197,10 +187,7 @@ fn message_row(
     })
 }
 
-/// The point in time the message was created.
-///
-/// `created_timestamp` holds epoch seconds, `timestamp` is the SQLite UTC
-/// text of the same moment.
+/// The created_timestamp column uses epoch seconds and timestamp uses SQLite UTC text.
 fn message_timestamp_ms(row: &rusqlite::Row<'_>) -> Option<i64> {
     column_text_opt(row, "created_timestamp")
         .and_then(|text| text.trim().parse::<i64>().ok())

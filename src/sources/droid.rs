@@ -47,11 +47,6 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
     }
 }
 
-/// The header of a session.
-///
-/// `title`, `owner`, `organizationId` and `hostId` are private and are never
-/// read. Only the workspace path, the model id and the parent session of a
-/// sub-agent are used.
 fn parse_session_start(record: &Value) -> Vec<ParsedEvent> {
     let parent = record
         .get("callingSessionId")
@@ -196,12 +191,7 @@ fn tool_result_event(block: &Value) -> Vec<ParsedEvent> {
     Vec::new()
 }
 
-/// Build the safe activity description of a tool call.
-///
-/// The tool name is translated into the vocabulary of [`classify_tool`] first:
-/// the raw Droid ids (`ApplyPatch`, `Create`, `Execute`, ...) would otherwise
-/// degrade into a generic label. The command is only used to pick one of the
-/// fixed labels, the command itself never leaves the adapter.
+/// Droid names such as ApplyPatch and Execute need mapping before classification.
 fn tool_activity(name: &str, input: &Value) -> ToolActivity {
     let command = input
         .get("command")
@@ -258,9 +248,7 @@ fn call_id_of_use(block: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// The call id of a tool result.
-///
-/// The on-disk blocks use `tool_use_id`, the live protocol `toolUseId`.
+/// The on-disk key is `tool_use_id` and the live protocol uses `toolUseId`.
 fn call_id_of_result(block: &Value) -> Option<&str> {
     block
         .get("tool_use_id")

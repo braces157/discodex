@@ -146,8 +146,6 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
     events
 }
 
-/// The workspace path of a session. Only the path itself is read; no other
-/// context field (repository, branch, commit) is touched.
 fn workspace_cwd(data: &Value) -> Option<&str> {
     let context = data.get("context");
     ["cwd", "gitRoot", "workingDirectory"]
@@ -157,8 +155,6 @@ fn workspace_cwd(data: &Value) -> Option<&str> {
         .filter(|cwd| !cwd.is_empty())
 }
 
-/// Tool arguments are an opaque JSON blob: an object in the log, or the JSON
-/// text of an object.
 fn tool_arguments(data: &Value) -> Option<Value> {
     match data.get("arguments")? {
         Value::Object(_) => data.get("arguments").cloned(),
@@ -175,9 +171,6 @@ fn model_label(value: &Value) -> Option<String> {
     sanitize_id(value.as_str()?)
 }
 
-/// Copilot's built-in file tools use names the shared label table does not
-/// know. Map them onto the generic names the table understands, so the label
-/// stays a fixed string and never depends on the tool's own wording.
 fn canonical_tool_name(name: &str) -> &str {
     match name {
         "create" | "insert" | "str_replace" | "str_replace_editor" => "edit",

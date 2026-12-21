@@ -196,11 +196,7 @@ pub fn parse_line(line: &str) -> Option<ParsedEvent> {
         ("event_msg", "task_complete" | "task_completed" | "task_cancelled" | "task_failed") => {
             Some(ParsedEvent::Completed)
         }
-        ("event_msg", "plan_update") => payload
-            .get("plan")
-            .or_else(|| payload.get("steps"))
-            .and_then(parse_steps_array)
-            .map(|steps| ParsedEvent::StepsUpdated { steps }),
+        ("event_msg", "plan_update") => plan_update(payload),
         ("response_item", "reasoning") => {
             let reasoning = payload
                 .get("summary")
@@ -214,34 +210,33 @@ pub fn parse_line(line: &str) -> Option<ParsedEvent> {
         }
         ("response_item", "function_call" | "custom_tool_call") => {
             let name = payload.get("name").and_then(Value::as_str).unwrap_or("");
+            let arguments = tool_arguments(payload);
             if name.eq_ignore_ascii_case("update_plan")
-                && let Some(args) = tool_arguments(payload)
-                && let Some(steps) = args
-                    .get("plan")
-                    .or_else(|| args.get("steps"))
-                    .and_then(parse_steps_array)
+                && let Some(event) = arguments.as_ref().and_then(plan_update)
             {
-                return Some(ParsedEvent::StepsUpdated { steps });
+                return Some(event);
             }
             Some(ParsedEvent::ToolStarted {
-                activity: tool_activity(payload),
+                activity: tool_activity_from_parts(name, arguments),
             })
         }
         ("response_item", "function_call_output" | "custom_tool_call_output") => {
             Some(ParsedEvent::ToolFinished)
         }
-        ("response_item", "message") => {
-            if payload.get("role").and_then(Value::as_str) == Some("assistant") {
-                match payload.get("phase").and_then(Value::as_str) {
-                    Some("final_answer" | "final") => Some(ParsedEvent::TerminalCandidate),
-                    _ => Some(ParsedEvent::Thinking { reasoning: None }),
-                }
-            } else {
-                Some(ParsedEvent::Thinking { reasoning: None })
-            }
+        ("response_item", "message")
+            if payload["role"] == "assistant"
+                && matches!(payload["phase"].as_str(), Some("final_answer" | "final")) =>
+        {
+            Some(ParsedEvent::TerminalCandidate)
         }
+        ("response_item", "message") => Some(ParsedEvent::Thinking { reasoning: None }),
         _ => None,
     }
+}
+
+fn plan_update(payload: &Value) -> Option<ParsedEvent> {
+    let steps = payload.get("plan").or_else(|| payload.get("steps"))?;
+    parse_steps_array(steps).map(|steps| ParsedEvent::StepsUpdated { steps })
 }
 
 fn parse_claude_line(line: &str) -> Vec<ParsedEvent> {
@@ -270,14 +265,13 @@ fn parse_claude_line(line: &str) -> Vec<ParsedEvent> {
     }
 
     let message = value.get("message").unwrap_or(&Value::Null);
-    let content = message.get("content").and_then(Value::as_array);
+    let content = message["content"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     match top_type {
         "user" => {
-            if content.is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| item.get("type").and_then(Value::as_str) == Some("tool_result"))
-            }) {
+            if content.iter().any(|item| item["type"] == "tool_result") {
                 events.push(ParsedEvent::ToolFinished);
             } else {
                 let started_at_ms = value
@@ -294,61 +288,7 @@ fn parse_claude_line(line: &str) -> Vec<ParsedEvent> {
                 events.push(ParsedEvent::AgentDetected { agent });
             }
 
-            let tool_uses: Vec<&Value> = content
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter(|item| item.get("type").and_then(Value::as_str) == Some("tool_use"))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let thinking = content.and_then(|items| {
-                items
-                    .iter()
-                    .find(|item| item.get("type").and_then(Value::as_str) == Some("thinking"))
-                    .and_then(|item| item.get("thinking").and_then(Value::as_str))
-            });
-            let reasoning = thinking.and_then(extract_reasoning_summary);
-
-            let mut step_events = Vec::new();
-            let mut wrap_up_event: Option<ParsedEvent> = None;
-            let mut primary_tool: Option<&Value> = None;
-            for item in &tool_uses {
-                let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-                let input = item.get("input");
-                let parsed_steps = parse_claude_step_tool(name, input);
-                if !parsed_steps.is_empty() {
-                    step_events.extend(parsed_steps);
-                } else if let Some(wrap_up) = parse_claude_wrap_up_tool(name, input) {
-                    wrap_up_event = Some(wrap_up);
-                } else if primary_tool.is_none() {
-                    primary_tool = Some(*item);
-                }
-            }
-            events.extend(step_events);
-
-            if let Some(tool) = primary_tool {
-                let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
-                let arguments = tool.get("input").cloned();
-                if let Some(agent) = extract_claude_subagent(name, arguments.as_ref()) {
-                    events.push(ParsedEvent::AgentDetected { agent });
-                }
-                events.push(ParsedEvent::ToolStarted {
-                    activity: tool_activity_from_parts(name, arguments),
-                });
-            } else if let Some(wrap_up) = wrap_up_event {
-                events.push(wrap_up);
-            } else if !tool_uses.is_empty() {
-                // Step-only turn already emitted step events above.
-            } else if content.is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| item.get("type").and_then(Value::as_str) == Some("text"))
-            }) {
-                events.push(ParsedEvent::TerminalCandidate);
-            } else {
-                events.push(ParsedEvent::Thinking { reasoning });
-            }
+            parse_claude_content(content, &mut events);
         }
         "system" | "progress" => events.push(ParsedEvent::Thinking { reasoning: None }),
         "result" => events.push(ParsedEvent::Completed),
@@ -356,6 +296,47 @@ fn parse_claude_line(line: &str) -> Vec<ParsedEvent> {
     }
 
     events
+}
+
+fn parse_claude_content(content: &[Value], events: &mut Vec<ParsedEvent>) {
+    let mut primary_tool = None;
+    let mut wrap_up = None;
+    let before_steps = events.len();
+    for tool in content.iter().filter(|item| item["type"] == "tool_use") {
+        let name = tool["name"].as_str().unwrap_or("");
+        let input = tool.get("input");
+        let steps = parse_claude_step_tool(name, input);
+        if !steps.is_empty() {
+            events.extend(steps);
+        } else if let Some(event) = parse_claude_wrap_up_tool(name, input) {
+            wrap_up = Some(event);
+        } else if primary_tool.is_none() {
+            primary_tool = Some((name, input));
+        }
+    }
+
+    // Step updates always precede the first ordinary tool or the last wrap-up.
+    if let Some((name, input)) = primary_tool {
+        if let Some(agent) = extract_claude_subagent(name, input) {
+            events.push(ParsedEvent::AgentDetected { agent });
+        }
+        events.push(ParsedEvent::ToolStarted {
+            activity: tool_activity_from_parts(name, input.cloned()),
+        });
+    } else if let Some(event) = wrap_up {
+        events.push(event);
+    } else if events.len() == before_steps {
+        if content.iter().any(|item| item["type"] == "text") {
+            events.push(ParsedEvent::TerminalCandidate);
+        } else {
+            let reasoning = content
+                .iter()
+                .find(|item| item["type"] == "thinking")
+                .and_then(|item| item["thinking"].as_str())
+                .and_then(extract_reasoning_summary);
+            events.push(ParsedEvent::Thinking { reasoning });
+        }
+    }
 }
 
 /// Extracts the workspace/project root path from an Antigravity transcript JSON line,
@@ -426,137 +407,8 @@ fn parse_antigravity_line(line: &str) -> Vec<ParsedEvent> {
                 events.push(ParsedEvent::AgentDetected { agent });
             }
         }
-        "PLANNER_RESPONSE" => {
-            if value.get("status").and_then(Value::as_str) == Some("CANCELED") {
-                events.push(ParsedEvent::Completed);
-                return events;
-            }
-            let thinking = value.get("thinking").and_then(Value::as_str);
-            let reasoning = thinking.and_then(extract_reasoning_summary);
-
-            let tool_calls = value.get("tool_calls").and_then(Value::as_array);
-            if let Some(tool_calls) = tool_calls
-                && !tool_calls.is_empty()
-            {
-                if let Some(r) = reasoning {
-                    events.push(ParsedEvent::Thinking { reasoning: Some(r) });
-                }
-
-                for tool in tool_calls {
-                    let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
-                    let lower_name = name.to_ascii_lowercase();
-                    let arguments = tool_arguments(tool);
-
-                    if lower_name == "update_steps"
-                        && let Some(steps) = arguments
-                            .as_ref()
-                            .and_then(|args| args.get("steps"))
-                            .and_then(parse_steps_array)
-                    {
-                        events.push(ParsedEvent::StepsUpdated { steps });
-                        continue;
-                    }
-
-                    if lower_name == "notify_user"
-                        && arguments
-                            .as_ref()
-                            .is_some_and(|args| arg_is_true(args, "BlockedOnUser"))
-                    {
-                        events.push(ParsedEvent::WaitingForInput {
-                            activity: "Waiting for input".to_string(),
-                        });
-                        continue;
-                    }
-
-                    if matches!(lower_name.as_str(), "run_command" | "schedule")
-                        && arguments
-                            .as_ref()
-                            .is_some_and(|args| arg_is_true(args, "IsDaemon"))
-                    {
-                        events.push(ParsedEvent::DaemonToolStarted);
-                    }
-
-                    if let Some(metadata) = extract_antigravity_metadata(arguments.as_ref())
-                        && !events.contains(&metadata)
-                    {
-                        events.push(metadata);
-                    }
-
-                    if let Some(agent) = extract_antigravity_agent(name, arguments.as_ref()) {
-                        events.push(ParsedEvent::AgentDetected { agent });
-                    }
-
-                    events.push(ParsedEvent::ToolStarted {
-                        activity: tool_activity_from_parts(name, arguments),
-                    });
-                }
-            } else {
-                let content = value.get("content").and_then(Value::as_str);
-                if content.is_some_and(|c| !c.trim().is_empty()) {
-                    events.push(ParsedEvent::TerminalCandidate);
-                } else if reasoning.is_some() || thinking.is_some_and(|t| !t.trim().is_empty()) {
-                    events.push(ParsedEvent::Thinking { reasoning });
-                } else if value.get("status").and_then(Value::as_str) == Some("DONE") {
-                    events.push(ParsedEvent::TerminalCandidate);
-                }
-            }
-        }
-        "GENERIC" => {
-            let status = value.get("status").and_then(Value::as_str).unwrap_or("");
-            let content = value.get("content").and_then(Value::as_str).unwrap_or("");
-            let created_at_ms = value.get("created_at").and_then(timestamp_ms);
-
-            if status == "RUNNING" {
-                if let Some(task_id) = extract_background_task_id(content) {
-                    let activity = if content.contains("Task Description: Timer:")
-                        || content.contains("Task Description: Cron:")
-                    {
-                        "Waiting on timer"
-                    } else {
-                        "Waiting on background task"
-                    };
-                    events.push(ParsedEvent::BackgroundTaskStarted {
-                        task_id,
-                        activity: activity.to_string(),
-                    });
-                }
-            } else if status == "DONE" {
-                if content.contains("Waiting for a message that calls on you") {
-                    events.push(ParsedEvent::Waiting {
-                        activity: "Waiting on swarm".to_string(),
-                        started_at_ms: created_at_ms,
-                    });
-                } else {
-                    events.push(ParsedEvent::ToolFinished);
-                }
-                for task_id in extract_confirmed_stopped_task_ids(content) {
-                    events.push(ParsedEvent::BackgroundTaskFinished { task_id });
-                }
-            } else if status == "ERROR" {
-                events.push(ParsedEvent::ToolFinished);
-            }
-
-            if !content.is_empty() {
-                let is_subagent_creation = content.contains("Created the following subagent");
-                for conv_id in extract_conversation_ids_from_generic(content) {
-                    if is_subagent_creation {
-                        events.push(ParsedEvent::BackgroundTaskStarted {
-                            task_id: conv_id.clone(),
-                            activity: "Waiting on subagent".to_string(),
-                        });
-                    }
-                    events.push(ParsedEvent::SubagentSpawned {
-                        conversation_id: conv_id,
-                        agent: String::new(),
-                    });
-                }
-                if let Some(metadata) = extract_metadata_from_workspace_uris(content)
-                    && !events.contains(&metadata)
-                {
-                    events.push(metadata);
-                }
-            }
-        }
+        "PLANNER_RESPONSE" => parse_antigravity_planner(&value, &mut events),
+        "GENERIC" => parse_antigravity_generic(&value, &mut events),
         "SYSTEM_MESSAGE" => {
             let content = value.get("content").and_then(Value::as_str).unwrap_or("");
             parse_antigravity_system_message(content, &mut events);
@@ -565,6 +417,143 @@ fn parse_antigravity_line(line: &str) -> Vec<ParsedEvent> {
     }
 
     events
+}
+
+fn parse_antigravity_planner(value: &Value, events: &mut Vec<ParsedEvent>) {
+    if value.get("status").and_then(Value::as_str) == Some("CANCELED") {
+        events.push(ParsedEvent::Completed);
+        return;
+    }
+    let thinking = value.get("thinking").and_then(Value::as_str);
+    let reasoning = thinking.and_then(extract_reasoning_summary);
+
+    let tool_calls = value.get("tool_calls").and_then(Value::as_array);
+    if let Some(tool_calls) = tool_calls
+        && !tool_calls.is_empty()
+    {
+        if let Some(r) = reasoning {
+            events.push(ParsedEvent::Thinking { reasoning: Some(r) });
+        }
+
+        for tool in tool_calls {
+            parse_antigravity_tool(tool, events);
+        }
+    } else {
+        let content = value.get("content").and_then(Value::as_str);
+        if content.is_some_and(|c| !c.trim().is_empty()) {
+            events.push(ParsedEvent::TerminalCandidate);
+        } else if reasoning.is_some() || thinking.is_some_and(|t| !t.trim().is_empty()) {
+            events.push(ParsedEvent::Thinking { reasoning });
+        } else if value.get("status").and_then(Value::as_str) == Some("DONE") {
+            events.push(ParsedEvent::TerminalCandidate);
+        }
+    }
+}
+
+fn parse_antigravity_tool(tool: &Value, events: &mut Vec<ParsedEvent>) {
+    let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+    let lower_name = name.to_ascii_lowercase();
+    let arguments = tool_arguments(tool);
+
+    if lower_name == "update_steps"
+        && let Some(steps) = arguments
+            .as_ref()
+            .and_then(|args| args.get("steps"))
+            .and_then(parse_steps_array)
+    {
+        events.push(ParsedEvent::StepsUpdated { steps });
+        return;
+    }
+
+    if lower_name == "notify_user"
+        && arguments
+            .as_ref()
+            .is_some_and(|args| arg_is_true(args, "BlockedOnUser"))
+    {
+        events.push(ParsedEvent::WaitingForInput {
+            activity: "Waiting for input".to_string(),
+        });
+        return;
+    }
+
+    if matches!(lower_name.as_str(), "run_command" | "schedule")
+        && arguments
+            .as_ref()
+            .is_some_and(|args| arg_is_true(args, "IsDaemon"))
+    {
+        events.push(ParsedEvent::DaemonToolStarted);
+    }
+
+    if let Some(metadata) = extract_antigravity_metadata(arguments.as_ref())
+        && !events.contains(&metadata)
+    {
+        events.push(metadata);
+    }
+
+    if let Some(agent) = extract_antigravity_agent(name, arguments.as_ref()) {
+        events.push(ParsedEvent::AgentDetected { agent });
+    }
+
+    events.push(ParsedEvent::ToolStarted {
+        activity: tool_activity_from_parts(name, arguments),
+    });
+}
+
+fn parse_antigravity_generic(value: &Value, events: &mut Vec<ParsedEvent>) {
+    let status = value.get("status").and_then(Value::as_str).unwrap_or("");
+    let content = value.get("content").and_then(Value::as_str).unwrap_or("");
+    let created_at_ms = value.get("created_at").and_then(timestamp_ms);
+
+    if status == "RUNNING" {
+        if let Some(task_id) = extract_background_task_id(content) {
+            let activity = if content.contains("Task Description: Timer:")
+                || content.contains("Task Description: Cron:")
+            {
+                "Waiting on timer"
+            } else {
+                "Waiting on background task"
+            };
+            events.push(ParsedEvent::BackgroundTaskStarted {
+                task_id,
+                activity: activity.to_string(),
+            });
+        }
+    } else if status == "DONE" {
+        if content.contains("Waiting for a message that calls on you") {
+            events.push(ParsedEvent::Waiting {
+                activity: "Waiting on swarm".to_string(),
+                started_at_ms: created_at_ms,
+            });
+        } else {
+            events.push(ParsedEvent::ToolFinished);
+        }
+        for task_id in extract_confirmed_stopped_task_ids(content) {
+            events.push(ParsedEvent::BackgroundTaskFinished { task_id });
+        }
+    } else if status == "ERROR" {
+        events.push(ParsedEvent::ToolFinished);
+    }
+
+    if !content.is_empty() {
+        let is_subagent_creation = content.contains("Created the following subagent");
+        for conv_id in extract_conversation_ids_from_generic(content) {
+            if is_subagent_creation {
+                events.push(ParsedEvent::BackgroundTaskStarted {
+                    task_id: conv_id.clone(),
+                    activity: "Waiting on subagent".to_string(),
+                });
+            }
+            events.push(ParsedEvent::SubagentSpawned {
+                conversation_id: conv_id,
+                agent: String::new(),
+            });
+        }
+        if let Some(metadata) = extract_metadata_from_workspace_uris(content)
+            && !events.contains(&metadata)
+        {
+            events.push(metadata);
+        }
+    }
 }
 
 pub(crate) fn arg_is_true(args: &Value, key: &str) -> bool {
@@ -794,12 +783,6 @@ fn clean_arg_str(val: &Value) -> Option<String> {
     }
 }
 
-fn tool_activity(payload: &Value) -> ToolActivity {
-    let name = payload.get("name").and_then(Value::as_str).unwrap_or("");
-    let arguments = tool_arguments(payload);
-    tool_activity_from_parts(name, arguments)
-}
-
 pub(crate) fn tool_activity_from_parts(name: &str, arguments: Option<Value>) -> ToolActivity {
     let lower_name = name.to_ascii_lowercase();
     let command = arguments
@@ -813,14 +796,8 @@ pub(crate) fn tool_activity_from_parts(name: &str, arguments: Option<Value>) -> 
         .and_then(clean_arg_str)
         .unwrap_or_default();
 
-    let agent_detected = arguments
-        .as_ref()
-        .and_then(|args| extract_antigravity_agent(&lower_name, Some(args)))
-        .or_else(|| {
-            arguments
-                .as_ref()
-                .and_then(|args| extract_claude_subagent(&lower_name, Some(args)))
-        });
+    let agent_detected = extract_antigravity_agent(&lower_name, arguments.as_ref())
+        .or_else(|| extract_claude_subagent(&lower_name, arguments.as_ref()));
 
     let label = if let Some(agent) = agent_detected {
         format!("Running {agent}")

@@ -165,9 +165,7 @@ fn file_changes_block(agent_event: &Value) -> Vec<ParsedEvent> {
     block_events(agent_event, activity)
 }
 
-/// A block of a tool whose name Junie does not report.
-///
-/// The tool title of the block is agent prose and stays private.
+/// Junie supplies a free-text title here, so use a fixed label.
 fn tool_block(agent_event: &Value) -> Vec<ParsedEvent> {
     let activity = ToolActivity {
         label: "Using development tools".to_string(),
@@ -177,17 +175,10 @@ fn tool_block(agent_event: &Value) -> Vec<ParsedEvent> {
     block_events(agent_event, activity)
 }
 
-/// The events of one agent block.
-///
-/// Junie updates a block in place: the same `stepId` is written again with
-/// the next status. The start is published for every update so that the
-/// activity and the file are visible even when only the final record was
-/// logged, and the finish is published once the block reached a terminal
-/// status. A block without a `stepId` cannot be paired and uses the
-/// untracked variants.
+/// Junie rewrites each stepId in place. Emit a start even for a terminal update
+/// so a block logged only once still reports its activity and file.
 fn block_events(agent_event: &Value, activity: ToolActivity) -> Vec<ParsedEvent> {
     let Some(status) = block_status(agent_event) else {
-        // A renamed status value yields no activity instead of a guess.
         return Vec::new();
     };
 
@@ -241,10 +232,6 @@ fn step_id(agent_event: &Value) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// The basename of the first path of a list of path objects.
-///
-/// The paths of Junie are absolute, so only their last component may leave
-/// the adapter.
 fn first_basename(items: Option<&Value>, keys: &[&str]) -> Option<String> {
     for item in items?.as_array()? {
         for key in keys {

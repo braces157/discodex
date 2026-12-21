@@ -291,10 +291,7 @@ fn session_events(
     events
 }
 
-/// Read the session table.
-///
-/// The `title` and the `slug` of a session hold the prompt of the
-/// conversation and are deliberately ignored.
+/// Session titles and slugs contain prompts.
 fn read_sessions(connection: &Connection) -> HashMap<String, SessionInfo> {
     let mut sessions = HashMap::new();
     let Some(mut statement) = prepare_first(connection, SESSION_QUERIES) else {
@@ -327,10 +324,7 @@ fn read_sessions(connection: &Connection) -> HashMap<String, SessionInfo> {
     sessions
 }
 
-/// The model of a session row.
-///
-/// The column holds the JSON object `{"id": ..., "providerID": ...}`; a
-/// plain column holds the id itself.
+/// The model column may contain a plain ID or an object with id and providerID.
 fn session_model(row: &rusqlite::Row<'_>) -> Option<String> {
     if let Some(value) = json_column(row, "model")
         && let Some(model) = model_id(&value)
@@ -579,10 +573,7 @@ fn message_events(
     }
 }
 
-/// Map one tool item of an assistant message to normalized events.
-///
-/// The item is rewritten in place while the tool runs, so the call id is
-/// remembered and the same call is never reported twice.
+/// Deduplicate by call ID because the tool item is rewritten in place.
 fn tool_item_events(
     item: &Value,
     session_id: &str,
@@ -650,10 +641,7 @@ fn part_events(record: &Record, session_id: &str, seen: &mut HashSet<String>) ->
     tool_item_events(data, session_id, seen)
 }
 
-/// The kind of a durable event.
-///
-/// The name is matched on its last two segments, so a renamed prefix does not
-/// change the meaning, and an unknown name yields no activity.
+/// Only the last two segments are stable across versions.
 fn classify_event(name: &str) -> Option<EventKind> {
     let mut segments = name.rsplit('.');
     let last = segments.next().unwrap_or_default();
@@ -762,10 +750,7 @@ fn is_shell_tool(name: &str) -> bool {
     )
 }
 
-/// True for the tools that work on a file.
-///
-/// A search tool carries a directory in its path, so its path is not a file
-/// name and is not published.
+/// Search tools use the path for a directory.
 fn is_file_tool(name: &str) -> bool {
     matches!(
         name,
@@ -810,10 +795,7 @@ fn file_basename(name: &str, input: Option<&Value>) -> Option<String> {
     None
 }
 
-/// A fingerprint of the tool states of a message row.
-///
-/// Only the structure of the row is hashed, never its text, so the key of a
-/// rewritten row changes when a tool advances but never carries content.
+/// Hash tool state without including message content in the key.
 fn message_signature(data: &Value) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(items) = data.get("content").and_then(Value::as_array) {

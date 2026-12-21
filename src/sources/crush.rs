@@ -126,8 +126,6 @@ pub(crate) fn poll_connection(
     let workspace = workspace_of_database(db);
 
     let mut events = Vec::new();
-    // The query returns the newest rows first; report them oldest first so the
-    // presence follows the order of the conversation.
     for row in rows.into_iter().rev() {
         for event in row_events(&row, &parents, workspace.as_deref(), seen) {
             events.push(StoreEvent {
@@ -182,10 +180,6 @@ fn read_messages(connection: &Connection) -> Option<Vec<MessageRow>> {
     None
 }
 
-/// Read one message row.
-///
-/// Every column is read by name, so a column that was added or renamed by a
-/// migration yields `None` instead of an error.
 fn message_row(row: &rusqlite::Row<'_>) -> Option<MessageRow> {
     let id = column_text_opt(row, "id")?.trim().to_string();
     if id.is_empty() {
@@ -222,10 +216,6 @@ fn message_row(row: &rusqlite::Row<'_>) -> Option<MessageRow> {
     })
 }
 
-/// Read the parts column.
-///
-/// A compressed blob is detected and skipped, an undecodable blob yields no
-/// part at all.
 fn parts_column(row: &rusqlite::Row<'_>, index: usize) -> Option<Value> {
     if is_compressed(row, index) {
         return None;
@@ -236,10 +226,7 @@ fn parts_column(row: &rusqlite::Row<'_>, index: usize) -> Option<Value> {
     }
 }
 
-/// Whether the column holds a compressed frame.
-///
-/// Upstream plans to store the parts zstd compressed. A compressed blob is
-/// skipped instead of being guessed at.
+/// Skip zstd frames until the adapter supports compressed parts.
 fn is_compressed(row: &rusqlite::Row<'_>, index: usize) -> bool {
     match row.get_ref(index) {
         Ok(rusqlite::types::ValueRef::Blob(bytes)) => bytes.starts_with(&ZSTD_MAGIC),
@@ -348,7 +335,6 @@ fn row_events(
                         }
                     }
                     None => {
-                        // The store has no call id, so the tool cannot be paired.
                         if seen.insert(format!("call:{}:{}:{}", row.session_id, row.id, index)) {
                             events.push(ParsedEvent::ToolStarted { activity });
                         }
@@ -386,10 +372,7 @@ fn row_events(
     events
 }
 
-/// The payload of a part.
-///
-/// Upstream stores every part as `{type, data}`. A flat part is accepted as
-/// well, a part whose payload is not an object is ignored.
+/// Crush writes both flat parts and nested `{type, data}` records.
 fn part_data(part: &Value) -> Option<&Value> {
     match part.get("data") {
         Some(data @ Value::Object(_)) => Some(data),
@@ -412,10 +395,6 @@ fn tool_activity(name: &str, input: Option<&Value>) -> ToolActivity {
     ToolActivity::with_file(crush_label(&base, command.unwrap_or("")), file)
 }
 
-/// The label of a Crush tool.
-///
-/// The shared classifier covers most tool names, the names Crush adds get
-/// their own label.
 fn crush_label(name: &str, command: &str) -> &'static str {
     for (tool, label) in CRUSH_TOOL_LABELS {
         if name == *tool {
@@ -425,10 +404,6 @@ fn crush_label(name: &str, command: &str) -> &'static str {
     classify_tool(name, command)
 }
 
-/// The arguments of a tool call.
-///
-/// Crush stores the arguments as a JSON string. A string that is not JSON is
-/// ignored, so no argument is ever guessed at.
 fn parse_arguments(input: &Value) -> Option<Value> {
     match input {
         Value::String(text) => serde_json::from_str::<Value>(text).ok(),
@@ -437,10 +412,7 @@ fn parse_arguments(input: &Value) -> Option<Value> {
     }
 }
 
-/// Convert a stored timestamp into milliseconds.
-///
-/// Crush stores Unix seconds. A value that is already in milliseconds is kept
-/// as it is.
+/// Crush uses Unix seconds. Also accept milliseconds.
 fn epoch_ms(text: Option<String>) -> Option<i64> {
     let text = text?.trim().to_string();
     if text.is_empty() {
@@ -467,10 +439,6 @@ fn registry_path(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Read the project registry.
-///
-/// The file holds an array of `{path, data_dir, last_accessed}` entries. An
-/// unknown shape yields no project at all.
 fn read_registry(registry: &Path, root: &Path) -> Vec<(PathBuf, String)> {
     let Ok(text) = std::fs::read_to_string(registry) else {
         return Vec::new();
@@ -521,10 +489,7 @@ fn read_registry(registry: &Path, root: &Path) -> Vec<(PathBuf, String)> {
     projects
 }
 
-/// The workspace directory of a database.
-///
-/// Crush stores the database of a project in `<project>\.crush\crush.db`, so
-/// the project folder is the parent of the `.crush` directory.
+/// Crush stores its database at `<project>\.crush\crush.db`.
 fn workspace_of(database: &Path) -> Option<String> {
     let parent = database.parent()?;
     let name = parent.file_name().and_then(|name| name.to_str());

@@ -142,8 +142,6 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
                 }
             }
         }
-        // The tool result closes the matching call. The result payload itself
-        // is never read.
         "tool_result" => {
             let call_id = value
                 .pointer("/toolCallResult/callId")
@@ -251,8 +249,6 @@ fn tool_activity(name: &str, args: Option<&Value>) -> ToolActivity {
                 .and_then(Value::as_str)
         })
         .unwrap_or_default();
-    // The label always comes from the shared closed table, never from the
-    // tool description or the raw command text.
     let label = classify_tool(label_name(canonical), command);
     let file = args.and_then(extract_file_basename);
     ToolActivity::with_file(label, file)
@@ -268,11 +264,7 @@ fn canonical_tool_name(name: &str) -> &str {
     }
 }
 
-/// Map a canonical Qwen tool name onto the name the shared label table knows.
-///
-/// The shared table checks `search` before `grep`, so the Qwen search tool is
-/// routed through the `grep` classifier to keep the "Searching project" label
-/// instead of the "Browsing documentation" one.
+/// Route project searches through grep because the shared classifier checks search first.
 fn label_name(canonical: &str) -> &str {
     match canonical {
         "grep_search" => "grep",

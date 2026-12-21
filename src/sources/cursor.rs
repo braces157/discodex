@@ -254,9 +254,7 @@ fn parts_of(value: &Value) -> Vec<Part<'_>> {
     parts
 }
 
-/// The input object of a tool call.
-///
-/// Upstream writes an object, older builds wrote a JSON encoded string.
+/// Older builds encoded input as a JSON string.
 fn tool_input(item: &Value) -> Value {
     let raw = item
         .get("input")
@@ -275,10 +273,6 @@ fn tool_activity(name: &str, input: &Value) -> ToolActivity {
     ToolActivity::with_file(label, file)
 }
 
-/// Map a Cursor tool name onto a label of the shared closed table.
-///
-/// Cursor uses its own tool vocabulary, so the names are normalized first. The
-/// shell tool keeps the command based labels of the shared table.
 fn cursor_label(name: &str, command: &str) -> &'static str {
     let lower = name.trim().to_ascii_lowercase();
     match lower.as_str() {
@@ -338,11 +332,7 @@ fn model_label(value: &Value) -> Option<String> {
         .and_then(sanitize_id)
 }
 
-/// The parent conversation of a subagent run, if the record names one.
-///
-/// Upstream keeps the parent link in the transcript path only, so this is
-/// read from an explicit field when a build provides one. The value must look
-/// like the conversation id upstream uses, a UUID.
+/// The parent is usually encoded in the transcript path. Accept an explicit UUID when present.
 fn parent_conversation_id(value: &Value) -> Option<String> {
     for key in ["parentConversationId", "parent_conversation_id"] {
         if let Some(id) = value.get(key).and_then(Value::as_str)
@@ -374,11 +364,7 @@ fn record_timestamp_ms(value: &Value) -> Option<i64> {
     })
 }
 
-/// Parse the IDE injected `<timestamp>` block of a user text.
-///
-/// The block is the only in band time the transcript carries. It is accepted
-/// only at the very start of the text and only in the documented shape, and
-/// only the time itself is read: the surrounding prompt never is.
+/// Only trust a leading IDE timestamp block, never a timestamp within the prompt.
 fn timestamp_block_ms(text: &str) -> Option<i64> {
     let trimmed = text.trim_start();
     let rest = trimmed.strip_prefix("<timestamp>")?;
