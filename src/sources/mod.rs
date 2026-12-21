@@ -157,10 +157,44 @@ pub(crate) fn poll_database_connection(
 /// Returns true when a SQLite provider tracks wall-clock heartbeats or timers that
 /// still require periodic re-evaluation even if the database files have not changed.
 pub(crate) fn sqlite_has_active_timer(provider: Provider, seen: &HashSet<String>) -> bool {
+    const T3_TIMER_KEY_PREFIXES: &[&str] = &[
+        "pr_watch_active:",
+        "run_active:",
+        "passive_wait_active:",
+        "passive_wait_tracked:",
+    ];
+
     provider == Provider::T3Code
-        && seen
-            .iter()
-            .any(|key| key.starts_with("pr_watch_active:") || key.starts_with("run_active:"))
+        && seen.iter().any(|key| {
+            T3_TIMER_KEY_PREFIXES
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t3_sqlite_active_timer_recognizes_passive_wait_keys() {
+        for key in [
+            "pr_watch_active:thread-1:Watching PR #1",
+            "run_active:thread-1",
+            "passive_wait_active:thread-1:Waiting on subagent",
+            "passive_wait_tracked:thread-1",
+        ] {
+            let seen = HashSet::from([key.to_string()]);
+            assert!(sqlite_has_active_timer(Provider::T3Code, &seen), "{key}");
+        }
+
+        let seen = HashSet::from(["passive_wait_hb:thread-1:123".to_string()]);
+        assert!(!sqlite_has_active_timer(Provider::T3Code, &seen));
+        assert!(!sqlite_has_active_timer(
+            Provider::ZCode,
+            &HashSet::from(["passive_wait_active:thread-1:Waiting on subagent".to_string(),])
+        ));
+    }
 }
 
 /// Databases that hold the activity of the provider below the given root.
