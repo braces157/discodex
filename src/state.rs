@@ -21,14 +21,6 @@ fn session_max_age_ms(phase: Phase, base_max_age_ms: i64) -> i64 {
     }
 }
 
-fn is_waiting_input_label(label: &str) -> bool {
-    matches!(label, "Waiting for input" | "Needs approval")
-}
-
-fn is_passive_waiting_label(label: &str) -> bool {
-    label.starts_with("Waiting on ")
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Waiting,
@@ -38,6 +30,14 @@ pub enum Phase {
 }
 
 impl Phase {
+    fn for_tool(activity: &ToolActivity) -> Self {
+        match activity.label.as_str() {
+            "Waiting for input" | "Needs approval" => Self::WaitingForInput,
+            label if label.starts_with("Waiting on ") => Self::Waiting,
+            _ => Self::RunningTools,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Waiting => "Waiting",
@@ -130,64 +130,98 @@ impl SessionState {
         self.step_ids.clear();
     }
 
-    fn waiting_tracked_tool(&self) -> Option<&ToolActivity> {
-        self.active_tools
-            .values()
-            .find(|activity| is_waiting_input_label(&activity.label))
+    fn start_task(&mut self, started_at_ms: i64, now_ms: i64) {
+        self.touch_active(now_ms);
+        self.started_at_ms = started_at_ms;
+        self.active_tools.clear();
+        self.pending_daemon_tasks = 0;
+        self.clear_steps();
+        self.phase = Phase::Thinking;
+        self.current_file = None;
+        self.current_language = None;
+        self.activity = "Planning changes".to_string();
+        self.deepseek_subagent_work = false;
     }
 
-    fn running_tracked_tool(&self) -> Option<&ToolActivity> {
-        self.active_tools.values().find(|activity| {
-            !is_waiting_input_label(&activity.label) && !is_passive_waiting_label(&activity.label)
-        })
+    fn enter_wait(&mut self, activity: String, now_ms: i64) {
+        self.active_tools.clear();
+        self.current_file = None;
+        self.current_language = None;
+        self.reasoning = None;
+        self.phase = Phase::Waiting;
+        self.activity = activity;
+        self.last_activity_ms = now_ms;
+        self.terminal_deadline_ms = None;
     }
 
-    fn best_tracked_tool(&self) -> Option<&ToolActivity> {
-        self.waiting_tracked_tool()
-            .or_else(|| self.running_tracked_tool())
-            .or_else(|| self.active_tools.values().next())
+    fn clear_background_tasks(&mut self) {
+        self.background_tasks.clear();
+        self.pending_daemon_tasks = 0;
+    }
+
+    fn end_run(&mut self, now_ms: i64) {
+        self.active_tools.clear();
+        self.clear_background_tasks();
+        self.clear_steps();
+        self.active = false;
+        self.stale_expired = false;
+        self.terminal_deadline_ms = None;
+        self.last_activity_ms = now_ms;
+        self.reasoning = None;
+    }
+
+    fn terminal_candidate(&mut self, now_ms: i64) {
+        self.pending_daemon_tasks = 0;
+        if !self.active {
+            return;
+        }
+        if let Some(label) = self.background_wait_label() {
+            self.enter_wait(label, now_ms);
+        } else {
+            self.phase = Phase::Thinking;
+            self.activity = "Wrapping up".to_string();
+            self.last_activity_ms = now_ms;
+            self.terminal_deadline_ms = Some(now_ms + TERMINAL_DEBOUNCE_MS);
+        }
     }
 
     fn background_wait_label(&self) -> Option<String> {
         let count = self.background_tasks.len();
-        if count == 0 {
-            return None;
-        }
+        let mut labels = self.background_tasks.values();
+        let first = labels.next()?;
         if count == 1 {
-            return self.background_tasks.values().next().cloned();
+            return Some(first.clone());
         }
-        let mut unique = self.background_tasks.values();
-        let first = unique.next().map(String::as_str).unwrap_or("");
-        if unique.all(|label| label == first) {
-            let plural = match first {
-                "Waiting on timer" => format!("Waiting on {count} timers"),
-                "Waiting on subagent" => format!("Waiting on {count} subagents"),
-                "Waiting on background task" => format!("Waiting on {count} background tasks"),
-                _ => first.to_string(),
-            };
-            Some(plural)
-        } else {
-            Some(format!("Waiting on {count} background tasks"))
+        if !labels.all(|label| label == first) {
+            return Some(format!("Waiting on {count} background tasks"));
         }
+        Some(match first.as_str() {
+            "Waiting on timer" => format!("Waiting on {count} timers"),
+            "Waiting on subagent" => format!("Waiting on {count} subagents"),
+            "Waiting on background task" => format!("Waiting on {count} background tasks"),
+            _ => first.clone(),
+        })
     }
+
     fn start_tool(&mut self, activity: ToolActivity, now_ms: i64) {
-        self.active = true;
-        self.stale_expired = false;
-        if self.started_at_ms == 0 {
-            self.started_at_ms = now_ms;
-        }
-        self.phase = if is_waiting_input_label(&activity.label) {
-            Phase::WaitingForInput
-        } else if is_passive_waiting_label(&activity.label) {
-            Phase::Waiting
-        } else {
-            Phase::RunningTools
-        };
+        self.touch_active(now_ms);
+        self.phase = Phase::for_tool(&activity);
         self.activity = activity.label;
         self.current_file = activity.file;
         self.current_language = activity.language;
-        self.last_activity_ms = now_ms;
-        self.terminal_deadline_ms = None;
+    }
+
+    fn refresh_tracked_tool(&mut self, newest: Option<&ToolActivity>, now_ms: i64) {
+        // min_by_key keeps the first tie, so the newest tool wins at equal priority.
+        let best = newest
+            .into_iter()
+            .chain(self.active_tools.values())
+            .min_by_key(|tool| std::cmp::Reverse(Phase::for_tool(tool).priority_rank()));
+        if let Some(activity) = best.cloned() {
+            self.start_tool(activity, now_ms);
+        } else {
+            self.finish_tool(now_ms);
+        }
     }
 
     fn finish_tool(&mut self, now_ms: i64) {
@@ -196,6 +230,60 @@ impl SessionState {
             self.activity = "Reviewing tool results".to_string();
             self.last_activity_ms = now_ms;
             self.terminal_deadline_ms = None;
+        }
+    }
+
+    fn step_index(&self, task_id: &str) -> Option<usize> {
+        if let Some(index) = self
+            .step_ids
+            .iter()
+            .position(|id| id.as_deref() == Some(task_id))
+        {
+            return Some(index);
+        }
+        // Snapshot steps have positional IDs. Never reuse a deleted incremental ID.
+        let index = task_id.parse::<usize>().ok()?.checked_sub(1)?;
+        self.step_ids.get(index)?.is_none().then_some(index)
+    }
+
+    fn update_step(
+        &mut self,
+        task_id: &str,
+        title: Option<String>,
+        status: Option<StepStatus>,
+        deleted: bool,
+    ) {
+        let Some(index) = self.step_index(task_id) else {
+            return;
+        };
+        if deleted {
+            self.steps.remove(index);
+            self.step_ids.remove(index);
+            return;
+        }
+        let step = &mut self.steps[index];
+        if let Some(title) = title {
+            step.title = title;
+        }
+        if let Some(status) = status {
+            step.status = status;
+        }
+    }
+
+    fn advance_step(&mut self) {
+        let mut remaining = self.steps.as_mut_slice();
+        if let Some(index) = remaining
+            .iter()
+            .position(|step| step.status == StepStatus::InProgress)
+        {
+            remaining[index].status = StepStatus::Done;
+            remaining = &mut remaining[index + 1..];
+        }
+        if let Some(next) = remaining
+            .iter_mut()
+            .find(|step| step.status == StepStatus::Pending)
+        {
+            next.status = StepStatus::InProgress;
         }
     }
 }
@@ -228,6 +316,7 @@ impl ActivityState {
             .iter()
             .any(|(sub_provider, id)| *sub_provider == provider && path_lower.contains(id.as_str()))
     }
+
     pub fn has_direct_project(&self, path: &Path) -> bool {
         self.sessions.get(path).is_some_and(|session| {
             !is_default_project(&session.project, session.provider) && !session.project_inherited
@@ -294,34 +383,14 @@ impl ActivityState {
                     }
                 }
             }
-            ParsedEvent::TaskStarted { started_at_ms } => {
-                session.active_tools.clear();
-                session.pending_daemon_tasks = 0;
-                session.clear_steps();
-                session.active = true;
-                session.stale_expired = false;
-                session.phase = Phase::Thinking;
-                session.current_file = None;
-                session.current_language = None;
-                session.activity = "Planning changes".to_string();
-                session.started_at_ms = started_at_ms;
-                session.last_activity_ms = now_ms;
-                session.terminal_deadline_ms = None;
-                session.deepseek_subagent_work = false;
-            }
+            ParsedEvent::TaskStarted { started_at_ms } => session.start_task(started_at_ms, now_ms),
             ParsedEvent::Thinking { reasoning } => {
-                session.active = true;
-                session.stale_expired = false;
-                if session.started_at_ms == 0 {
-                    session.started_at_ms = now_ms;
-                }
+                session.touch_active(now_ms);
                 session.phase = Phase::Thinking;
-                if let Some(r) = reasoning {
-                    session.reasoning = Some(r);
+                if reasoning.is_some() {
+                    session.reasoning = reasoning;
                 }
                 session.activity = "Thinking through changes".to_string();
-                session.last_activity_ms = now_ms;
-                session.terminal_deadline_ms = None;
             }
             ParsedEvent::WaitingForInput { activity } => {
                 session.touch_active(now_ms);
@@ -332,33 +401,17 @@ impl ActivityState {
                 activity,
                 started_at_ms,
             } => {
-                session.active_tools.clear();
-                session.current_file = None;
-                session.current_language = None;
-                session.reasoning = None;
-                session.active = true;
-                session.stale_expired = false;
-                session.phase = Phase::Waiting;
-                session.activity = activity;
+                session.touch_active(now_ms);
                 if let Some(started) = started_at_ms {
                     session.started_at_ms = started;
-                } else if session.started_at_ms == 0 {
-                    session.started_at_ms = now_ms;
                 }
-                session.last_activity_ms = now_ms;
-                session.terminal_deadline_ms = None;
+                session.enter_wait(activity, now_ms);
             }
-            ParsedEvent::WaitEnded => {
+            ParsedEvent::WaitEnded | ParsedEvent::BackgroundTasksCleared => {
                 if session.active && session.phase == Phase::Waiting {
-                    session.active_tools.clear();
-                    session.background_tasks.clear();
-                    session.pending_daemon_tasks = 0;
-                    session.clear_steps();
-                    session.active = false;
-                    session.stale_expired = false;
-                    session.terminal_deadline_ms = None;
-                    session.last_activity_ms = now_ms;
-                    session.reasoning = None;
+                    session.end_run(now_ms);
+                } else if matches!(event, ParsedEvent::BackgroundTasksCleared) {
+                    session.clear_background_tasks();
                 }
             }
             ParsedEvent::DaemonToolStarted => {
@@ -375,51 +428,18 @@ impl ActivityState {
             ParsedEvent::BackgroundTaskFinished { task_id } => {
                 session.background_tasks.remove(&task_id);
             }
-            ParsedEvent::BackgroundTasksCleared => {
-                session.background_tasks.clear();
-                session.pending_daemon_tasks = 0;
-                if session.active && session.phase == Phase::Waiting {
-                    session.active_tools.clear();
-                    session.clear_steps();
-                    session.active = false;
-                    session.stale_expired = false;
-                    session.terminal_deadline_ms = None;
-                    session.last_activity_ms = now_ms;
-                    session.reasoning = None;
-                }
-            }
-            ParsedEvent::ToolStarted { activity } => {
-                session.start_tool(activity, now_ms);
-            }
+            ParsedEvent::ToolStarted { activity } => session.start_tool(activity, now_ms),
             ParsedEvent::ToolFinished => {
-                if session.pending_daemon_tasks > 0 {
-                    session.pending_daemon_tasks -= 1;
-                }
+                session.pending_daemon_tasks = session.pending_daemon_tasks.saturating_sub(1);
                 session.finish_tool(now_ms);
             }
             ParsedEvent::TrackedToolStarted { call_id, activity } => {
                 session.active_tools.insert(call_id, activity.clone());
-                let effective = if is_waiting_input_label(&activity.label) {
-                    activity
-                } else if let Some(waiting) = session.waiting_tracked_tool().cloned() {
-                    waiting
-                } else if !is_passive_waiting_label(&activity.label) {
-                    activity
-                } else if let Some(running) = session.running_tracked_tool().cloned() {
-                    running
-                } else {
-                    activity
-                };
-                session.start_tool(effective, now_ms);
+                session.refresh_tracked_tool(Some(&activity), now_ms);
             }
             ParsedEvent::TrackedToolFinished { call_id } => {
-                let removed = session.active_tools.remove(&call_id).is_some();
-                if session.active && removed {
-                    if let Some(activity) = session.best_tracked_tool().cloned() {
-                        session.start_tool(activity, now_ms);
-                    } else {
-                        session.finish_tool(now_ms);
-                    }
+                if session.active_tools.remove(&call_id).is_some() && session.active {
+                    session.refresh_tracked_tool(None, now_ms);
                 }
             }
             ParsedEvent::StepsUpdated { steps } => {
@@ -448,119 +468,42 @@ impl ActivityState {
                 deleted,
             } => {
                 session.touch_active(now_ms);
-                let index = session
-                    .step_ids
-                    .iter()
-                    .position(|id| id.as_deref() == Some(task_id.as_str()))
-                    .or_else(|| {
-                        task_id
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|n| n.checked_sub(1))
-                            .filter(|&i| {
-                                i < session.steps.len()
-                                    && session
-                                        .step_ids
-                                        .get(i)
-                                        .and_then(|id| id.as_deref())
-                                        .is_none()
-                            })
-                    });
-                if let Some(idx) = index {
-                    if deleted {
-                        session.steps.remove(idx);
-                        session.step_ids.remove(idx);
-                    } else {
-                        if let Some(new_title) = title {
-                            session.steps[idx].title = new_title;
-                        }
-                        if let Some(new_status) = status {
-                            session.steps[idx].status = new_status;
-                        }
-                    }
-                }
+                session.update_step(&task_id, title, status, deleted);
             }
             ParsedEvent::StepAdvance => {
                 session.touch_active(now_ms);
-                if let Some(in_prog) = session
-                    .steps
-                    .iter()
-                    .position(|s| s.status == StepStatus::InProgress)
-                {
-                    session.steps[in_prog].status = StepStatus::Done;
-                    if let Some(next) = session.steps[in_prog + 1..]
-                        .iter_mut()
-                        .find(|s| s.status == StepStatus::Pending)
-                    {
-                        next.status = StepStatus::InProgress;
-                    }
-                } else if let Some(first_pending) = session
-                    .steps
-                    .iter_mut()
-                    .find(|s| s.status == StepStatus::Pending)
-                {
-                    first_pending.status = StepStatus::InProgress;
-                }
+                session.advance_step();
             }
-            ParsedEvent::TerminalCandidate => {
-                session.pending_daemon_tasks = 0;
-                if session.active {
-                    if let Some(wait_activity) = session.background_wait_label() {
-                        session.active_tools.clear();
-                        session.current_file = None;
-                        session.current_language = None;
-                        session.reasoning = None;
-                        session.phase = Phase::Waiting;
-                        session.activity = wait_activity;
-                        session.last_activity_ms = now_ms;
-                        session.terminal_deadline_ms = None;
-                    } else {
-                        session.phase = Phase::Thinking;
-                        session.activity = "Wrapping up".to_string();
-                        session.last_activity_ms = now_ms;
-                        session.terminal_deadline_ms = Some(now_ms + TERMINAL_DEBOUNCE_MS);
-                    }
-                }
-            }
+            ParsedEvent::TerminalCandidate => session.terminal_candidate(now_ms),
             ParsedEvent::Completed => {
                 let can_complete = session.active || session.stale_expired;
                 let suppress_completion = session.t3_delegated
                     || (provider == Provider::DeepSeekHarness && session.deepseek_subagent_work);
-                let completed = (can_complete && !suppress_completion)
-                    .then(|| build_completed_entry(path, session, now_ms));
-                session.active_tools.clear();
-                session.background_tasks.clear();
-                session.pending_daemon_tasks = 0;
-                session.clear_steps();
-                session.active = false;
-                session.stale_expired = false;
-                session.terminal_deadline_ms = None;
-                session.last_activity_ms = now_ms;
-                session.reasoning = None;
-                session.deepseek_subagent_work = false;
-                if let Some(entry) = completed {
-                    self.completed_runs.push(entry);
+                if can_complete && !suppress_completion {
+                    self.completed_runs
+                        .push(build_completed_entry(path, session, now_ms));
                 }
+                session.end_run(now_ms);
+                session.deepseek_subagent_work = false;
             }
         }
     }
 
     pub fn expire_terminal_candidates(&mut self, now_ms: i64) {
-        let mut completed = Vec::new();
         for (path, session) in &mut self.sessions {
             if session.active
                 && session
                     .terminal_deadline_ms
                     .is_some_and(|deadline| now_ms >= deadline)
             {
-                completed.push(build_completed_entry(path, session, now_ms));
+                self.completed_runs
+                    .push(build_completed_entry(path, session, now_ms));
                 session.clear_steps();
                 session.active = false;
                 session.stale_expired = false;
                 session.terminal_deadline_ms = None;
             }
         }
-        self.completed_runs.extend(completed);
     }
 
     pub fn discard_stale_active(&mut self, now_ms: i64, max_age_ms: i64) {
@@ -571,8 +514,7 @@ impl ActivityState {
                 session.active = false;
                 session.stale_expired = true;
                 session.active_tools.clear();
-                session.background_tasks.clear();
-                session.pending_daemon_tasks = 0;
+                session.clear_background_tasks();
                 session.terminal_deadline_ms = None;
             }
         }
@@ -1210,7 +1152,6 @@ mod tests {
             3_000,
         );
 
-        // Only the parent session should be active, and the subagent completion must not alert.
         let live = state.all_active_live_agents();
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].project, "Discodex");
@@ -1246,7 +1187,6 @@ mod tests {
             },
             1_000,
         );
-        // Child Codex log writes a newer tool event while T3 Code is running.
         state.apply(
             codex_path,
             Provider::Codex,
@@ -1263,7 +1203,6 @@ mod tests {
         let while_running = state.selected_presence().unwrap();
         assert_eq!(while_running.provider, Provider::T3Code);
 
-        // Once T3 Code completes, any remaining active harness session takes over cleanly.
         state.apply(t3_path, Provider::T3Code, ParsedEvent::Completed, 2_500);
         let after_done = state.selected_presence().unwrap();
         assert_eq!(after_done.provider, Provider::Codex);
@@ -1419,7 +1358,6 @@ mod tests {
             vec![Provider::ChatGpt, Provider::Codex]
         );
 
-        // Single rich session + distinct focused app fills both slots automatically.
         let mut single = ActivityState::default();
         single.apply(
             codex_path,
@@ -1448,21 +1386,17 @@ mod tests {
             },
             1_000,
         );
-        // Stale expiry must NOT produce a completed run...
         state.discard_stale_active(200_000, 180_000);
         assert!(state.all_active_live_agents().is_empty());
         assert!(state.take_completed_live_agents().is_empty());
 
-        // ...but a subsequent explicit Completed event records the completion ONCE.
         state.apply(path, Provider::Codex, ParsedEvent::Completed, 210_000);
         let late = state.take_completed_live_agents();
         assert_eq!(late.len(), 1);
         assert_eq!(late[0].duration_ms, 209_000);
-        // A duplicate Completed event after that is ignored.
         state.apply(path, Provider::Codex, ParsedEvent::Completed, 220_000);
         assert!(state.take_completed_live_agents().is_empty());
 
-        // Start run A, finish run A, and immediately start run B on the same session path.
         state.apply(
             path,
             Provider::Codex,
@@ -1554,7 +1488,6 @@ mod tests {
         assert_eq!(live[0].steps[0].status, StepStatus::Done);
         assert_eq!(live[0].steps[1].status, StepStatus::InProgress);
 
-        // Complete run: final steps are preserved on CompletedAgentEntry and cleared on next run.
         state.apply(
             path,
             Provider::ClaudeCode,
@@ -1577,7 +1510,6 @@ mod tests {
                 .all(|s| s.status == StepStatus::Done)
         );
 
-        // Next run starts with empty steps.
         state.apply(
             path,
             Provider::ClaudeCode,
@@ -1631,7 +1563,6 @@ mod tests {
         assert_eq!(live[2].project, "plan_proj");
         assert_eq!(live[2].phase, "Thinking");
 
-        // Completing the interactive question tool returns the session to Thinking.
         state.apply(
             Path::new("input_proj"),
             Provider::ClaudeCode,
@@ -1679,7 +1610,6 @@ mod tests {
         let live = state.all_active_live_agents();
         assert_eq!(live[0].phase, "Needs input");
 
-        // Finishing the question while read-1 is still active returns to Running tools.
         state.apply(
             path,
             Provider::Cline,
@@ -1713,7 +1643,6 @@ mod tests {
             },
             1_200,
         );
-        // Delete task "1" (Task A); remaining task B has tracked ID "2".
         state.apply(
             path,
             Provider::ClaudeCode,
@@ -1742,7 +1671,6 @@ mod tests {
         assert_eq!(live[0].steps[0].title, "Task B");
         assert_eq!(live[0].steps[0].status, StepStatus::Pending);
 
-        // Update for surviving task "2" still updates Task B.
         state.apply(
             path,
             Provider::ClaudeCode,
@@ -1823,7 +1751,6 @@ mod tests {
         assert_eq!(presence.activity, "Watching PR #16");
         assert_eq!(presence.started_at_ms, 900);
 
-        // An actively thinking thread outranks a passive waiting thread.
         state.apply(
             work_path,
             Provider::T3Code,
@@ -1847,7 +1774,6 @@ mod tests {
         assert_eq!(live[1].phase, "Waiting");
         assert_eq!(state.selected_presence().unwrap().phase, Phase::Thinking);
 
-        // Ending the passive wait removes it without recording a completed run.
         state.apply(watch_path, Provider::T3Code, ParsedEvent::WaitEnded, 2_000);
         let live_after = state.all_active_live_agents();
         assert_eq!(live_after.len(), 1);
@@ -1876,8 +1802,6 @@ mod tests {
             },
             2_000,
         );
-        // Ending the turn while a background task is active enters Phase::Waiting
-        // instead of expiring in 4 seconds as Completed.
         state.apply(
             path,
             Provider::Antigravity,
@@ -1894,7 +1818,6 @@ mod tests {
         state.discard_stale_active(3_000 + 300_000, 180_000);
         assert_eq!(state.selected_presence().unwrap().phase, Phase::Waiting);
 
-        // Background task finishes and wakes agent to Thinking; subsequent turn end completes.
         state.apply(
             path,
             Provider::Antigravity,
@@ -2032,11 +1955,9 @@ mod tests {
             },
             2_000,
         );
-        // Normal RunningTools expires after 180s.
         state.discard_stale_active(200_000, 180_000);
         assert!(state.selected_presence().is_none());
 
-        // Late tool/result arrives while inactive, followed by a new step and tool.
         state.apply(
             path,
             Provider::DeepSeekHarness,
@@ -2090,7 +2011,6 @@ mod tests {
             },
             1_000,
         );
-        // Start pwsh, then approval requested on top of it.
         state.apply(
             path,
             Provider::DeepSeekHarness,
@@ -2123,7 +2043,6 @@ mod tests {
         assert_eq!(snap.phase, Phase::WaitingForInput);
         assert_eq!(snap.activity, "Needs approval");
 
-        // Approval decided -> restores underlying Running command.
         state.apply(
             path,
             Provider::DeepSeekHarness,
@@ -2169,7 +2088,6 @@ mod tests {
         let mut state = ActivityState::default();
         let parent = Path::new("dsh/session-parent/session.v4.jsonl.zstd");
         let child = Path::new("dsh/01b77326-0c11-464e-852a-d3125168702e/session.v4.jsonl.zstd");
-        // Child emits an event before the parent's SubagentSpawned arrives.
         state.apply(
             child,
             Provider::DeepSeekHarness,
@@ -2198,7 +2116,6 @@ mod tests {
             },
             1_500,
         );
-        // Existing child session is pruned without recording a completion, and future events are ignored.
         assert!(state.selected_presence().is_none());
         assert!(state.take_completed_live_agents().is_empty());
 
