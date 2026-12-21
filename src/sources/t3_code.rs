@@ -177,6 +177,30 @@ pub fn databases(root: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// T3 launches ACP children as independent DSH sessions without a subagent
+/// descriptor. The native thread ID is the session directory in the DSH log.
+pub(crate) fn is_delegated_deepseek_session(root: &Path, session_id: &str) -> bool {
+    databases(root).into_iter().any(|db| {
+        let Ok(connection) = open_database(&db) else {
+            return false;
+        };
+        let Ok(mut stmt) = connection.prepare(
+            "SELECT thread_id FROM orchestration_v2_projection_provider_threads
+             WHERE provider = 'acpRegistry_deepseek_harness_dsh'
+               AND CASE WHEN json_valid(payload_json)
+                        THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END = ?1",
+        ) else {
+            return false;
+        };
+        let Ok(rows) = stmt.query_map([session_id], |row| row.get::<_, String>(0)) else {
+            return false;
+        };
+        rows.flatten().any(|id| {
+            is_subagent_thread_id(&id) || load_subagent_threads(&connection).contains(&id)
+        })
+    })
+}
+
 /// Reads the most recent completed T3 Code runs (metadata-only: project basename,
 /// validated model label, start/completion timestamps, duration, and structured steps)
 /// directly from `statev2.sqlite` so Live history includes recent T3 Code runs on cold start.

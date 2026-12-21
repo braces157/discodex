@@ -420,6 +420,7 @@ impl Ingestion {
                         lines,
                         observed,
                         historical.is_some(),
+                        &self.sources,
                     );
                     if source.provider == Provider::Antigravity
                         && count > 0
@@ -592,8 +593,11 @@ fn apply_lines(
     lines: Vec<String>,
     observed: i64,
     historical: bool,
+    sources: &[SessionSource],
 ) -> usize {
     let mut count = 0;
+    let mut check_delegation =
+        provider == Provider::DeepSeekHarness && !activity.is_t3_delegated(path);
     for line in lines {
         let observed = if historical {
             events::line_timestamp_ms(&line).unwrap_or(observed)
@@ -601,6 +605,29 @@ fn apply_lines(
             observed
         };
         for event in sources::parse_log_line_at(provider, path, &line) {
+            // The T3 binding can arrive after turn/start. Retry at step boundaries
+            // and before queuing a completion, even if the parent already stopped.
+            if check_delegation
+                && matches!(
+                    event,
+                    events::ParsedEvent::TaskStarted { .. }
+                        | events::ParsedEvent::Thinking { reasoning: None }
+                        | events::ParsedEvent::Completed
+                )
+            {
+                check_delegation = false;
+                if let Some(id) = path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|id| id.to_str())
+                    && sources.iter().any(|source| {
+                        source.provider == Provider::T3Code
+                            && sources::t3_code::is_delegated_deepseek_session(&source.root, id)
+                    })
+                {
+                    activity.mark_t3_delegated(path);
+                }
+            }
             activity.apply(path, provider, event, observed);
             count += 1;
         }
@@ -616,7 +643,7 @@ pub(crate) fn apply_historical_lines(
     lines: Vec<String>,
     observed: i64,
 ) {
-    apply_lines(activity, path, provider, lines, observed, true);
+    apply_lines(activity, path, provider, lines, observed, true, &[]);
 }
 
 fn system_time_ms(time: SystemTime) -> Option<i64> {
@@ -1291,6 +1318,81 @@ mod tests {
         assert!(activity.take_completed_live_agents().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deepseek_t3_child_is_silent_even_when_binding_arrives_after_start() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!(
+            "discodex-t3-dsh-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let dsh = root.join("dsh");
+        let t3 = root.join("t3");
+        std::fs::create_dir_all(&t3).unwrap();
+        let conn = rusqlite::Connection::open(t3.join("statev2.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_provider_threads (
+                thread_id TEXT, provider TEXT, payload_json TEXT
+            );",
+        )
+        .unwrap();
+        let mut ingestion = Ingestion::new(vec![
+            SessionSource {
+                provider: Provider::DeepSeekHarness,
+                root: dsh.clone(),
+                store: SessionStore::LogFiles,
+            },
+            SessionSource {
+                provider: Provider::T3Code,
+                root: t3,
+                store: SessionStore::Sqlite,
+            },
+        ]);
+        let mut activity = ActivityState::default();
+        let start = format!(
+            "{{\"type\":\"turn/start\",\"time\":{}}}\n",
+            now_ms() - 60_000
+        );
+        let end = r#"{"type":"turn/end","data":{"reason":"interrupted"}}"#;
+        let child = dsh.join("child").join("session.v4.jsonl");
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        std::fs::write(&child, &start).unwrap();
+        ingestion.handle_path(&mut activity, &child);
+        assert_eq!(activity.all_active_live_agents().len(), 1);
+
+        conn.execute_batch(r#"
+            INSERT INTO orchestration_v2_projection_provider_threads VALUES
+              ('thread:delegated-task:1','acpRegistry_deepseek_harness_dsh','{"nativeThreadRef":{"nativeId":"child"}}'),
+              ('thread:main','acpRegistry_deepseek_harness_dsh','{"nativeThreadRef":{"nativeId":"child-other"}}');
+        "#).unwrap();
+        drop(conn);
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&child)
+                .unwrap(),
+            "{end}"
+        )
+        .unwrap();
+        ingestion.handle_path(&mut activity, &child);
+        assert!(activity.all_active_live_agents().is_empty());
+        assert!(activity.take_completed_live_agents().is_empty());
+
+        // A replay of the child stays silent. A non-delegated session still alerts.
+        let other = dsh.join("child-other").join("session.v4.jsonl");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, format!("{start}{end}\n")).unwrap();
+        let mut replay = ActivityState::default();
+        ingestion.bootstrap(&mut replay);
+        let completed = replay.take_completed_live_agents();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(
+            completed[0].id,
+            crate::live_agents::opaque_live_id("deepseek-harness", &other.to_string_lossy())
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
