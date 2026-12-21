@@ -73,6 +73,7 @@ struct SessionState {
     last_activity_ms: i64,
     terminal_deadline_ms: Option<i64>,
     deepseek_subagent_work: bool,
+    t3_delegated: bool,
     agent: Option<String>,
     reasoning: Option<String>,
     active_tools: HashMap<String, ToolActivity>,
@@ -100,6 +101,7 @@ impl Default for SessionState {
             last_activity_ms: 0,
             terminal_deadline_ms: None,
             deepseek_subagent_work: false,
+            t3_delegated: false,
             agent: None,
             reasoning: None,
             active_tools: HashMap::new(),
@@ -210,6 +212,17 @@ fn is_default_project(project: &str, provider: Provider) -> bool {
 }
 
 impl ActivityState {
+    pub(crate) fn is_t3_delegated(&self, path: &Path) -> bool {
+        self.sessions.get(path).is_some_and(|s| s.t3_delegated)
+    }
+
+    pub(crate) fn mark_t3_delegated(&mut self, path: &Path) {
+        self.sessions
+            .entry(path.to_path_buf())
+            .or_default()
+            .t3_delegated = true;
+    }
+
     fn is_suppressed_subagent(&self, provider: Provider, path_lower: &str) -> bool {
         self.suppressed_subagents
             .iter()
@@ -511,13 +524,10 @@ impl ActivityState {
             }
             ParsedEvent::Completed => {
                 let can_complete = session.active || session.stale_expired;
-                let suppress_completion =
-                    provider == Provider::DeepSeekHarness && session.deepseek_subagent_work;
-                let completed = can_complete
-                    .then(|| {
-                        (!suppress_completion).then(|| build_completed_entry(path, session, now_ms))
-                    })
-                    .flatten();
+                let suppress_completion = session.t3_delegated
+                    || (provider == Provider::DeepSeekHarness && session.deepseek_subagent_work);
+                let completed = (can_complete && !suppress_completion)
+                    .then(|| build_completed_entry(path, session, now_ms));
                 session.active_tools.clear();
                 session.background_tasks.clear();
                 session.pending_daemon_tasks = 0;
@@ -677,18 +687,11 @@ impl ActivityState {
     /// Returns all currently active rich sessions across every harness as privacy-safe
     /// live agent entries (using opaque session handles, never raw file paths or reasoning).
     pub fn all_active_live_agents(&self) -> Vec<crate::live_agents::LiveAgentEntry> {
-        // T3 Code owns the activity of an ACP provider it is currently running.
-        // Keep DeepSeek ACP child activity out of the HUD's multi-agent list
-        // while T3 Code is active.
-        let t3_active = self
-            .sessions
-            .values()
-            .any(|session| session.active && session.provider == Provider::T3Code);
         let mut entries: Vec<crate::live_agents::LiveAgentEntry> = self
             .sessions
             .iter()
             .filter(|(_, session)| {
-                session.active && !(t3_active && session.provider == Provider::DeepSeekHarness)
+                session.active && (!session.t3_delegated || session.phase == Phase::WaitingForInput)
             })
             .map(|(path, session)| {
                 let slug = session.provider.logo_slug();
@@ -1295,14 +1298,33 @@ mod tests {
             );
         }
 
+        // Concurrent standalone sessions must not be mistaken for children.
+        assert_eq!(state.all_active_live_agents().len(), 2);
+        state.mark_t3_delegated(child_path);
         let live = state.all_active_live_agents();
         assert_eq!(live.len(), 1);
-        assert!(live.iter().any(|entry| entry.provider_slug == "t3-code"));
-        assert!(
-            !live
-                .iter()
-                .any(|entry| { entry.provider_slug == "deepseek-harness" })
+        assert_eq!(live[0].provider_slug, "t3-code");
+
+        state.apply(
+            child_path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::WaitingForInput {
+                activity: "Needs approval".into(),
+            },
+            2_000,
         );
+        assert_eq!(state.all_active_live_agents().len(), 2);
+        state.apply(t3_path, Provider::T3Code, ParsedEvent::Completed, 3_000);
+        assert_eq!(state.all_active_live_agents().len(), 1);
+        state.apply(
+            child_path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::Completed,
+            35_000,
+        );
+        let completed = state.take_completed_live_agents();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].provider_slug, "t3-code");
     }
 
     #[test]
