@@ -1191,6 +1191,50 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_poll_rechecks_unchanged_t3_db_for_passive_waits() {
+        let root = std::env::temp_dir().join(format!(
+            "discodex-ingestion-t3-passive-wait-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("statev2.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        drop(conn);
+
+        let source = SessionSource {
+            provider: Provider::T3Code,
+            root: root.clone(),
+            store: SessionStore::Sqlite,
+        };
+        let mut ingestion = Ingestion::new(vec![source]);
+        let mut activity = ActivityState::default();
+        ingestion.bootstrap(&mut activity);
+        let first_read_ms = ingestion.observations[&(root.clone(), db.clone())].last_read_ms;
+        let (stamp, _) = ingestion.db_stamps[&db].clone();
+
+        ingestion
+            .databases
+            .get_mut(&db)
+            .unwrap()
+            .insert("passive_wait_active:thread-1:Waiting on subagent".to_string());
+        ingestion
+            .observations
+            .get_mut(&(root.clone(), db.clone()))
+            .unwrap()
+            .last_read_ms = 0;
+        ingestion.db_stamps.insert(
+            db.clone(),
+            (stamp, first_read_ms - SQLITE_ACTIVE_TIMER_POLL_MS - 1),
+        );
+
+        ingestion.poll_stores(&mut activity);
+        assert!(ingestion.observations[&(root.clone(), db)].last_read_ms > 0);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn claude_desktop_released_or_deleted_sessions_are_pruned_immediately() {
         let root = std::env::temp_dir().join(format!(
             "discodex-claude-release-{}-{}",
