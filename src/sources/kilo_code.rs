@@ -36,7 +36,7 @@ use serde_json::Value;
 use super::common::{identifier, sanitize_call_id, sanitize_id};
 #[cfg(test)]
 use super::open_database;
-use super::{StoreEvent, column_text_opt, json_column};
+use super::{StoreEvent, column_json, column_text};
 use crate::events::{
     ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
@@ -291,16 +291,16 @@ fn read_sessions(connection: &Connection) -> HashMap<String, SessionInfo> {
         return sessions;
     };
     while let Some(row) = rows.next().ok().flatten() {
-        let Some(id) = column_text_opt(row, "id") else {
+        let Some(id) = column_text(row, "id") else {
             continue;
         };
-        let directory = column_text_opt(row, "directory")
-            .or_else(|| column_text_opt(row, "cwd"))
+        let directory = column_text(row, "directory")
+            .or_else(|| column_text(row, "cwd"))
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         let model = session_model(row);
-        let is_subagent = column_text_opt(row, "parent_id")
-            .or_else(|| column_text_opt(row, "parent_session_id"))
+        let is_subagent = column_text(row, "parent_id")
+            .or_else(|| column_text(row, "parent_session_id"))
             .is_some_and(|parent| !parent.trim().is_empty());
         sessions.insert(
             id,
@@ -316,12 +316,12 @@ fn read_sessions(connection: &Connection) -> HashMap<String, SessionInfo> {
 
 /// The model column may contain a plain ID or an object with id and providerID.
 fn session_model(row: &rusqlite::Row<'_>) -> Option<String> {
-    if let Some(value) = json_column(row, "model")
+    if let Some(value) = column_json(row, "model")
         && let Some(model) = model_id(&value)
     {
         return Some(model);
     }
-    column_text_opt(row, "model").and_then(|text| {
+    column_text(row, "model").and_then(|text| {
         let trimmed = text.trim();
         if trimmed.starts_with('{') || trimmed.starts_with('[') {
             return None;
@@ -335,19 +335,19 @@ fn read_event_records(connection: &Connection) -> Option<Vec<Record>> {
     let mut rows = statement.query(rusqlite::params![ROW_LIMIT]).ok()?;
     let mut records = Vec::new();
     while let Some(row) = rows.next().ok().flatten() {
-        let data = json_column(row, "data").unwrap_or(Value::Null);
+        let data = column_json(row, "data").unwrap_or(Value::Null);
         let Some(session_id) = row_session_id(row, &data) else {
             continue;
         };
-        let kind = column_text_opt(row, "type").unwrap_or_default();
+        let kind = column_text(row, "type").unwrap_or_default();
         let seq = row_seq(row);
-        let id = column_text_opt(row, "id").unwrap_or_default();
+        let id = column_text(row, "id").unwrap_or_default();
         let key = if id.trim().is_empty() {
             format!("event:{session_id}:{seq}")
         } else {
             format!("event:{}", id.trim())
         };
-        let timestamp_ms = column_text_opt(row, "timestamp")
+        let timestamp_ms = column_text(row, "timestamp")
             .and_then(|text| text.trim().parse::<i64>().ok())
             .and_then(|value| timestamp_ms(&Value::from(value)));
         records.push(Record {
@@ -368,20 +368,20 @@ fn read_message_records(connection: &Connection) -> Option<Vec<Record>> {
     let mut rows = statement.query(rusqlite::params![ROW_LIMIT]).ok()?;
     let mut records = Vec::new();
     while let Some(row) = rows.next().ok().flatten() {
-        let data = json_column(row, "data").unwrap_or(Value::Null);
+        let data = column_json(row, "data").unwrap_or(Value::Null);
         let Some(session_id) = row_session_id(row, &data) else {
             continue;
         };
-        let kind = column_text_opt(row, "type")
+        let kind = column_text(row, "type")
             .or_else(|| data.get("type").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_default();
         let seq = row_seq(row);
-        let id = column_text_opt(row, "id").unwrap_or_default();
+        let id = column_text(row, "id").unwrap_or_default();
         // The assistant row is rewritten in place while it streams, so the
         // key carries the tool states of the row. A changed state is a new
         // key and the row is read again.
         let key = format!("msg:{}:{}", id.trim(), message_signature(&data));
-        let timestamp_ms = column_text_opt(row, "time_created")
+        let timestamp_ms = column_text(row, "time_created")
             .and_then(|text| text.trim().parse::<i64>().ok())
             .and_then(|value| timestamp_ms(&Value::from(value)));
         records.push(Record {
@@ -402,11 +402,11 @@ fn read_part_records(connection: &Connection) -> Option<Vec<Record>> {
     let mut rows = statement.query(rusqlite::params![ROW_LIMIT]).ok()?;
     let mut records = Vec::new();
     while let Some(row) = rows.next().ok().flatten() {
-        let data = json_column(row, "data").unwrap_or(Value::Null);
+        let data = column_json(row, "data").unwrap_or(Value::Null);
         let Some(session_id) = row_session_id(row, &data) else {
             continue;
         };
-        let id = column_text_opt(row, "id").unwrap_or_default();
+        let id = column_text(row, "id").unwrap_or_default();
         // The part row is upserted while the tool runs, so the key carries
         // the state of the tool.
         let status = tool_status(&data);
@@ -803,9 +803,9 @@ fn message_signature(data: &Value) -> String {
 }
 
 fn row_session_id(row: &rusqlite::Row<'_>, data: &Value) -> Option<String> {
-    column_text_opt(row, "aggregate_id")
-        .or_else(|| column_text_opt(row, "session_id"))
-        .or_else(|| column_text_opt(row, "sessionID"))
+    column_text(row, "aggregate_id")
+        .or_else(|| column_text(row, "session_id"))
+        .or_else(|| column_text(row, "sessionID"))
         .or_else(|| {
             data.get("sessionID")
                 .and_then(Value::as_str)
@@ -815,7 +815,7 @@ fn row_session_id(row: &rusqlite::Row<'_>, data: &Value) -> Option<String> {
 }
 
 fn row_seq(row: &rusqlite::Row<'_>) -> i64 {
-    column_text_opt(row, "seq")
+    column_text(row, "seq")
         .and_then(|text| text.trim().parse::<i64>().ok())
         .unwrap_or(0)
 }

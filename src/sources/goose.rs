@@ -20,7 +20,7 @@ use serde_json::Value;
 use super::common::{sanitize_call_id, sanitize_id};
 #[cfg(test)]
 use super::open_database;
-use super::{StoreEvent, column_json, column_text_opt};
+use super::{StoreEvent, column_json, column_text};
 use crate::events::{
     ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
@@ -139,7 +139,7 @@ fn query_split(connection: &Connection) -> Option<Vec<MessageRow>> {
         let mut statement = connection.prepare(SESSIONS_QUERY).ok()?;
         let mut rows = statement.query([]).ok()?;
         while let Some(row) = rows.next().ok()? {
-            if let Some(id) = column_text_opt(row, "id") {
+            if let Some(id) = column_text(row, "id") {
                 sessions.insert(id, session_row(row));
             }
         }
@@ -149,8 +149,8 @@ fn query_split(connection: &Connection) -> Option<Vec<MessageRow>> {
     let mut rows = statement.query(rusqlite::params![ROW_LIMIT]).ok()?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().ok()? {
-        let session = column_text_opt(row, "session_id").and_then(|id| sessions.get(&id).cloned());
-        let content = column_text_opt(row, "content_json")
+        let session = column_text(row, "session_id").and_then(|id| sessions.get(&id).cloned());
+        let content = column_text(row, "content_json")
             .and_then(|text| serde_json::from_str::<Value>(&text).ok());
         if let Some(message) = message_row(row, session, content) {
             out.push(message);
@@ -161,9 +161,9 @@ fn query_split(connection: &Connection) -> Option<Vec<MessageRow>> {
 
 fn session_row(row: &rusqlite::Row<'_>) -> SessionInfo {
     SessionInfo {
-        working_dir: column_text_opt(row, "working_dir"),
-        model_config_json: column_text_opt(row, "model_config_json"),
-        session_type: column_text_opt(row, "session_type"),
+        working_dir: column_text(row, "working_dir"),
+        model_config_json: column_text(row, "model_config_json"),
+        session_type: column_text(row, "session_type"),
     }
 }
 
@@ -172,12 +172,12 @@ fn message_row(
     session: Option<SessionInfo>,
     content: Option<Value>,
 ) -> Option<MessageRow> {
-    let id = column_text_opt(row, "id")?.trim().parse::<i64>().ok()?;
-    let session_id = column_text_opt(row, "session_id")?;
+    let id = column_text(row, "id")?.trim().parse::<i64>().ok()?;
+    let session_id = column_text(row, "session_id")?;
     Some(MessageRow {
         id,
         session_id,
-        role: column_text_opt(row, "role").unwrap_or_default(),
+        role: column_text(row, "role").unwrap_or_default(),
         content,
         started_at_ms: message_timestamp_ms(row),
         session: session.unwrap_or_default(),
@@ -186,10 +186,10 @@ fn message_row(
 
 /// The created_timestamp column uses epoch seconds and timestamp uses SQLite UTC text.
 fn message_timestamp_ms(row: &rusqlite::Row<'_>) -> Option<i64> {
-    column_text_opt(row, "created_timestamp")
+    column_text(row, "created_timestamp")
         .and_then(|text| text.trim().parse::<i64>().ok())
         .and_then(|seconds| timestamp_ms(&Value::from(seconds)))
-        .or_else(|| column_text_opt(row, "timestamp").and_then(|text| sqlite_utc_ms(&text)))
+        .or_else(|| column_text(row, "timestamp").and_then(|text| sqlite_utc_ms(&text)))
 }
 
 fn sqlite_utc_ms(text: &str) -> Option<i64> {

@@ -265,12 +265,6 @@ pub(crate) fn column_json(
     serde_json::from_str(&text).ok()
 }
 
-use column_json as json_column;
-
-fn column_text_opt(row: &rusqlite::Row<'_>, name: &str) -> Option<String> {
-    column_text(row, name)
-}
-
 #[cfg(test)]
 mod live_tests {
     use std::path::{Path, PathBuf};

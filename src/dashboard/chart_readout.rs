@@ -5,7 +5,7 @@ use super::{
     chart_canvas::{PLOT_PAD_BOTTOM, PLOT_PAD_TOP, PlotCanvasSpec, plot_local_y},
     chart_math::{RangeSummary, ValueDelta, format_signed_pct, last_known_index},
     charts::{ChartParams, PLOT_HEIGHT, Y_AXIS_WIDTH},
-    format::{ChartStyle, Metric, compact, compute_chart_avg, format_cost, format_metric_value},
+    format::{ChartStyle, Metric, compact, format_cost, format_metric_value},
     series::ChartPoint,
     theme::{
         ACCENT_AMBER, ACCENT_ERR, ACCENT_POS, BG_ELEVATED, BG_HOVER, BG_RECESSED, BG_TOOLTIP,
@@ -186,10 +186,6 @@ impl ChartSummary {
             summary.known_count += 1;
         }
         summary.has_unknown = summary.known_count < values.len();
-        debug_assert_eq!(
-            (summary.average(), summary.has_unknown),
-            compute_chart_avg(values)
-        );
         summary
     }
 

@@ -40,7 +40,7 @@ use serde_json::Value;
 use super::common::{sanitize_call_id, sanitize_id};
 #[cfg(test)]
 use super::open_database;
-use super::{StoreEvent, column_text_opt, json_column};
+use super::{StoreEvent, column_json, column_text};
 use crate::events::{
     ParsedEvent, ToolActivity, basename, classify_tool, detect_project_root, extract_file_basename,
     project_name, timestamp_ms,
@@ -267,7 +267,7 @@ fn table_columns(connection: &Connection, table: &str) -> Option<HashSet<String>
     };
     let mut columns = HashSet::new();
     while let Ok(Some(row)) = rows.next() {
-        if let Some(name) = column_text_opt(row, "name") {
+        if let Some(name) = column_text(row, "name") {
             columns.insert(name.to_ascii_lowercase());
         }
     }
@@ -279,28 +279,28 @@ fn table_columns(connection: &Connection, table: &str) -> Option<HashSet<String>
 }
 
 fn event_record(row: &rusqlite::Row<'_>) -> Option<EventRecord> {
-    let kind = column_text_opt(row, "type")
-        .or_else(|| column_text_opt(row, "event_type"))?
+    let kind = column_text(row, "type")
+        .or_else(|| column_text(row, "event_type"))?
         .trim()
         .to_string();
     if kind.is_empty() {
         return None;
     }
 
-    let data = json_column(row, "data");
-    let session = column_text_opt(row, "session_id")
-        .or_else(|| column_text_opt(row, "aggregate_id"))
+    let data = column_json(row, "data");
+    let session = column_text(row, "session_id")
+        .or_else(|| column_text(row, "aggregate_id"))
         .or_else(|| data.as_ref().and_then(data_session))
         .map(|session| session.trim().to_string())
         .filter(|session| !session.is_empty())?;
 
     Some(EventRecord {
-        id: column_text_opt(row, "id"),
+        id: column_text(row, "id"),
         session,
         kind,
         data,
         created_ms: row_time_ms(row),
-        seq: column_text_opt(row, "seq"),
+        seq: column_text(row, "seq"),
     })
 }
 
@@ -340,8 +340,8 @@ fn record_key(record: &EventRecord) -> String {
 }
 
 fn row_time_ms(row: &rusqlite::Row<'_>) -> Option<i64> {
-    for name in TIME_COLUMNS {
-        let Some(text) = column_text_opt(row, name) else {
+    for &name in TIME_COLUMNS {
+        let Some(text) = column_text(row, name) else {
             continue;
         };
         let text = text.trim();
@@ -384,10 +384,10 @@ fn query_session_info_by_id(connection: &Connection, session: &str) -> Option<Se
             continue;
         };
         return Some(SessionInfo {
-            directory: column_text_opt(row, "directory"),
-            model: json_column(row, "model"),
-            is_subagent: column_text_opt(row, "parent_id")
-                .or_else(|| column_text_opt(row, "parent_session_id"))
+            directory: column_text(row, "directory"),
+            model: column_json(row, "model"),
+            is_subagent: column_text(row, "parent_id")
+                .or_else(|| column_text(row, "parent_session_id"))
                 .is_some_and(|parent| !parent.trim().is_empty()),
         });
     }
@@ -403,12 +403,12 @@ fn query_session_info_by_scan(connection: &Connection, session: &str) -> Option<
             continue;
         };
         while let Ok(Some(row)) = rows.next() {
-            if column_text_opt(row, "id").as_deref() == Some(session) {
+            if column_text(row, "id").as_deref() == Some(session) {
                 return Some(SessionInfo {
-                    directory: column_text_opt(row, "directory"),
-                    model: json_column(row, "model"),
-                    is_subagent: column_text_opt(row, "parent_id")
-                        .or_else(|| column_text_opt(row, "parent_session_id"))
+                    directory: column_text(row, "directory"),
+                    model: column_json(row, "model"),
+                    is_subagent: column_text(row, "parent_id")
+                        .or_else(|| column_text(row, "parent_session_id"))
                         .is_some_and(|parent| !parent.trim().is_empty()),
                 });
             }
@@ -685,12 +685,12 @@ fn legacy_file_basename(input: &Value) -> Option<String> {
 }
 
 fn message_record(row: &rusqlite::Row<'_>) -> Option<MessageRecord> {
-    let id = column_text_opt(row, "id")?.trim().to_string();
+    let id = column_text(row, "id")?.trim().to_string();
     if id.is_empty() {
         return None;
     }
-    let session = column_text_opt(row, "session_id")
-        .or_else(|| column_text_opt(row, "sessionID"))?
+    let session = column_text(row, "session_id")
+        .or_else(|| column_text(row, "sessionID"))?
         .trim()
         .to_string();
     if session.is_empty() {
@@ -699,10 +699,10 @@ fn message_record(row: &rusqlite::Row<'_>) -> Option<MessageRecord> {
     Some(MessageRecord {
         id,
         session,
-        kind: column_text_opt(row, "type").unwrap_or_default(),
-        data: json_column(row, "data"),
+        kind: column_text(row, "type").unwrap_or_default(),
+        data: column_json(row, "data"),
         created_ms: row_time_ms(row),
-        updated_ms: column_text_opt(row, "time_updated")
+        updated_ms: column_text(row, "time_updated")
             .and_then(|text| text.trim().parse::<i64>().ok()),
     })
 }

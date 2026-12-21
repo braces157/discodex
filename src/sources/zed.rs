@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 use super::common::sanitize_id;
 #[cfg(test)]
 use super::open_database;
-use super::{StoreEvent, column_text_opt};
+use super::{StoreEvent, column_text};
 use crate::events::{
     ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
@@ -114,15 +114,15 @@ fn read_rows(connection: &Connection) -> Option<Vec<ThreadRow>> {
 }
 
 fn thread_row(row: &rusqlite::Row<'_>) -> Option<ThreadRow> {
-    let id = column_text_opt(row, "id")?;
+    let id = column_text(row, "id")?;
     let data = column_bytes(row, "data")?;
     Some(ThreadRow {
         id,
-        parent_id: column_text_opt(row, "parent_id").filter(|s| !s.trim().is_empty()),
-        folder_paths: column_text_opt(row, "folder_paths"),
-        updated_at: column_text_opt(row, "updated_at"),
-        created_at: column_text_opt(row, "created_at"),
-        data_type: column_text_opt(row, "data_type"),
+        parent_id: column_text(row, "parent_id").filter(|s| !s.trim().is_empty()),
+        folder_paths: column_text(row, "folder_paths"),
+        updated_at: column_text(row, "updated_at"),
+        created_at: column_text(row, "created_at"),
+        data_type: column_text(row, "data_type"),
         data,
     })
 }

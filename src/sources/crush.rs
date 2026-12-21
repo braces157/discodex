@@ -28,7 +28,7 @@ use serde_json::Value;
 use super::common::sanitize_id;
 #[cfg(test)]
 use super::open_database;
-use super::{StoreEvent, column_json, column_text_opt};
+use super::{StoreEvent, column_json, column_text};
 use crate::events::{
     ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
@@ -181,27 +181,27 @@ fn read_messages(connection: &Connection) -> Option<Vec<MessageRow>> {
 }
 
 fn message_row(row: &rusqlite::Row<'_>) -> Option<MessageRow> {
-    let id = column_text_opt(row, "id")?.trim().to_string();
+    let id = column_text(row, "id")?.trim().to_string();
     if id.is_empty() {
         return None;
     }
-    let session_id = column_text_opt(row, "session_id")?.trim().to_string();
+    let session_id = column_text(row, "session_id")?.trim().to_string();
     if session_id.is_empty() {
         return None;
     }
-    let role = column_text_opt(row, "role")
+    let role = column_text(row, "role")
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let model = column_text_opt(row, "model");
-    let created_at_ms = epoch_ms(column_text_opt(row, "created_at"));
-    let updated_at = epoch_ms(column_text_opt(row, "updated_at"));
+    let model = column_text(row, "model");
+    let created_at_ms = epoch_ms(column_text(row, "created_at"));
+    let updated_at = epoch_ms(column_text(row, "updated_at"));
     let parts_index = row.as_ref().column_index("parts").ok();
     let parts = parts_index.and_then(|index| parts_column(row, index));
     // The length of the column changes when a part is flushed, so it detects
     // an updated row even when the timestamp was not bumped.
     let parts_len = parts_index
-        .and_then(|_| column_text_opt(row, "parts"))
+        .and_then(|_| column_text(row, "parts"))
         .map(|text| text.len())
         .unwrap_or_default();
     Some(MessageRow {
@@ -243,10 +243,10 @@ fn read_parents(connection: &Connection) -> HashMap<String, String> {
         return parents;
     };
     while let Ok(Some(row)) = rows.next() {
-        let Some(id) = column_text_opt(row, "id") else {
+        let Some(id) = column_text(row, "id") else {
             continue;
         };
-        let Some(parent) = column_text_opt(row, "parent_session_id") else {
+        let Some(parent) = column_text(row, "parent_session_id") else {
             continue;
         };
         let parent = parent.trim();
