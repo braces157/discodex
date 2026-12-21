@@ -5015,6 +5015,14 @@ mod tests {
             completed_count, 1,
             "final wake run-2 must emit Completed even while sub-1 is still claimed (and run-1 must stay suppressed): {p1:?}"
         );
+        let history_claimed = recent_completed_runs(&tmp.dir, 10);
+        assert_eq!(
+            history_claimed.len(),
+            1,
+            "claimed delivery must retain the final continuation in history: {history_claimed:?}"
+        );
+        assert_eq!(history_claimed[0].started_at_ms, t0);
+        assert_eq!(history_claimed[0].completed_at_ms, t3);
 
         // Settle sub-1, then start Chain 2 (new user turn run-3 with startedAt = t4, no workStartedAt)
         // which spawns sub-2 and completes run-3 while sub-2 is still running.
