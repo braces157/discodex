@@ -310,7 +310,11 @@ fn collect_recent_completed_from_db(
             }
             let chain_key = run_chain_key(&payload, run_id);
             if active_subagent_waits.get(&thread_id).is_some_and(|wait| {
-                wait.active_chain_keys.is_empty() || wait.active_chain_keys.contains(&chain_key)
+                if wait.suppresses_all_completions {
+                    wait.active_chain_keys.is_empty() || wait.active_chain_keys.contains(&chain_key)
+                } else {
+                    wait.claimed_owning_run_ids.contains(run_id)
+                }
             }) {
                 continue;
             }
@@ -381,11 +385,15 @@ struct PollSnapshot {
     active_run_chains: HashMap<String, HashSet<String>>,
 }
 
+type WakeIndex = HashMap<(String, String), Vec<(String, i64)>>;
+
 struct PollContext<'a> {
     connection: &'a Connection,
     seen: &'a mut HashSet<String>,
     subagent_threads: HashSet<String>,
     suppressed_completed_threads: HashSet<String>,
+    running_state_threads: HashSet<String>,
+    wake_index: WakeIndex,
     snapshot: PollSnapshot,
     thread_cache: HashMap<String, ThreadContext>,
     project_cache: HashMap<String, Option<String>>,
@@ -414,7 +422,6 @@ impl<'a> PollContext<'a> {
         // Pre-scan batch for subagent thread declarations so child events in the
         // same poll are suppressed even if they precede `subagent.updated` or the
         // projection table write.
-        let mut max_wake_seq_by_chain: HashMap<(String, String), i64> = HashMap::new();
         let mut max_active_subagent_seq_by_thread: HashMap<String, i64> = HashMap::new();
         for row in &rows {
             let Some(payload) = row.payload.as_ref() else {
@@ -435,19 +442,7 @@ impl<'a> PollContext<'a> {
             {
                 self.mark_subagent(&tid);
             }
-            if matches!(row.event_type.as_str(), "run.created" | "run.updated")
-                && payload
-                    .get("workStartedAt")
-                    .is_some_and(|value| !value.is_null())
-                && let Some(tid) = resolve_thread_id(row, payload)
-            {
-                let run_id = payload.get("id").and_then(Value::as_str).unwrap_or("");
-                let chain_key = run_chain_key(payload, run_id);
-                max_wake_seq_by_chain
-                    .entry((tid, chain_key))
-                    .and_modify(|seq| *seq = (*seq).max(row.sequence))
-                    .or_insert(row.sequence);
-            } else if row.event_type == "subagent.updated"
+            if row.event_type == "subagent.updated"
                 && subagent_payload_suppresses_completion(payload)
                 && let Some(tid) = resolve_thread_id(row, payload)
             {
@@ -536,9 +531,13 @@ impl<'a> PollContext<'a> {
             let row_run_id = resolve_run_id(&row.event_type, payload);
             let row_chain_key = row_run_id.map(|rid| run_chain_key(payload, rid));
             let has_later_wake = row_chain_key.as_ref().is_some_and(|chain_key| {
-                max_wake_seq_by_chain
+                self.wake_index
                     .get(&(thread_id.clone(), chain_key.clone()))
-                    .is_some_and(|seq| *seq > row.sequence)
+                    .is_some_and(|wakes| {
+                        wakes.iter().any(|(wake_id, seq)| {
+                            *seq > row.sequence && Some(wake_id.as_str()) != row_run_id
+                        })
+                    })
             });
             let has_active_continuation = row_chain_key.as_ref().is_some_and(|chain_key| {
                 self.snapshot
@@ -563,6 +562,17 @@ impl<'a> PollContext<'a> {
                 || has_active_continuation
                 || has_later_active_subagent
             {
+                if translated.iter().any(|event| {
+                    matches!(
+                        event,
+                        ParsedEvent::TaskStarted { .. }
+                            | ParsedEvent::Thinking { .. }
+                            | ParsedEvent::ToolStarted { .. }
+                            | ParsedEvent::TrackedToolStarted { .. }
+                    )
+                }) {
+                    self.running_state_threads.insert(thread_id.clone());
+                }
                 let before = translated.len();
                 translated.retain(|event| {
                     !matches!(
@@ -577,6 +587,20 @@ impl<'a> PollContext<'a> {
             let emitted_completed = translated
                 .iter()
                 .any(|event| matches!(event, ParsedEvent::Completed));
+            if emitted_completed
+                && let Some(chain_key) = row_chain_key.as_ref()
+                && self
+                    .snapshot
+                    .active_subagent_waits
+                    .get(&thread_id)
+                    .is_some_and(|wait| {
+                        !wait.suppresses_all_completions
+                            && wait.active_chain_keys.contains(chain_key)
+                    })
+            {
+                self.seen
+                    .insert(format!("passive_wait_claimed_consumed:{thread_id}"));
+            }
             let emitted_steps = translated
                 .iter()
                 .any(|event| matches!(event, ParsedEvent::StepsUpdated { .. }));
@@ -641,6 +665,8 @@ fn poll_connection_at(
         seen,
         subagent_threads,
         suppressed_completed_threads: HashSet::new(),
+        running_state_threads: HashSet::new(),
+        wake_index: WakeIndex::new(),
         snapshot: PollSnapshot {
             active_pr_watches,
             active_subagent_waits,
@@ -658,6 +684,7 @@ fn poll_connection_at(
                 return Vec::new();
             };
             rows.reverse();
+            ctx.wake_index = collect_wake_index(std::slice::from_ref(&rows));
             let mut max_seq = -1_i64;
             ctx.process_rows(rows, initial_poll, now_ms, &mut max_seq);
             store_cursor(ctx.seen, table, max_seq);
@@ -678,19 +705,26 @@ fn poll_connection_at(
                 table = active_table;
                 store_cursor(ctx.seen, table, cursor_seq);
             }
+            let mut batches: Vec<Vec<EventRow>> = Vec::new();
+            let mut read_cursor = cursor_seq;
             for _ in 0..MAX_BATCHES_PER_POLL {
-                let Some(rows) = read_event_batch(ctx.connection, table, cursor_seq) else {
+                let Some(rows) = read_event_batch(ctx.connection, table, read_cursor) else {
                     break;
                 };
                 if rows.is_empty() {
                     break;
                 }
-                let batch_len = rows.len() as i64;
-                ctx.process_rows(rows, false, now_ms, &mut cursor_seq);
-                store_cursor(ctx.seen, table, cursor_seq);
-                if batch_len < ROW_LIMIT {
+                read_cursor = rows.last().map_or(read_cursor, |row| row.sequence);
+                let batch_len = rows.len();
+                batches.push(rows);
+                if batch_len < ROW_LIMIT as usize {
                     break;
                 }
+            }
+            ctx.wake_index = collect_wake_index(&batches);
+            for rows in batches {
+                ctx.process_rows(rows, false, now_ms, &mut cursor_seq);
+                store_cursor(ctx.seen, table, cursor_seq);
             }
         }
     }
@@ -859,6 +893,15 @@ impl<'a> PollContext<'a> {
     }
 
     fn poll_passive_waits(&mut self, now_ms: i64) {
+        let active_waits = &self.snapshot.active_subagent_waits;
+        self.seen.retain(|key| {
+            key.strip_prefix("passive_wait_claimed_consumed:")
+                .is_none_or(|thread_id| {
+                    active_waits.get(thread_id).is_some_and(|wait| {
+                        !wait.suppresses_all_completions && !wait.claimed_owning_run_ids.is_empty()
+                    })
+                })
+        });
         let mut threads: Vec<String> = Vec::new();
         threads.extend(self.snapshot.active_subagent_waits.keys().cloned());
         threads.extend(self.snapshot.active_pr_watches.keys().cloned());
@@ -872,6 +915,14 @@ impl<'a> PollContext<'a> {
 
         for thread_id in threads {
             if self.has_active_run(&thread_id) || self.has_pending_request(&thread_id) {
+                clear_passive_wait_keys(self.seen, &thread_id);
+                continue;
+            }
+
+            if self
+                .seen
+                .contains(&format!("passive_wait_claimed_consumed:{thread_id}"))
+            {
                 clear_passive_wait_keys(self.seen, &thread_id);
                 continue;
             }
@@ -901,7 +952,8 @@ impl<'a> PollContext<'a> {
                 });
                 let heartbeat_due = !already_active
                     || last_hb_ms
-                        .is_none_or(|ts| now_ms.saturating_sub(ts) >= PASSIVE_WAIT_HEARTBEAT_MS);
+                        .is_none_or(|ts| now_ms.saturating_sub(ts) >= PASSIVE_WAIT_HEARTBEAT_MS)
+                    || self.running_state_threads.contains(&thread_id);
                 if heartbeat_due {
                     let ctx = resolve_thread_context(
                         self.connection,
@@ -954,6 +1006,39 @@ fn clear_passive_wait_keys(seen: &mut HashSet<String>, thread_id: &str) {
     seen.retain(|key| {
         !key.starts_with(&active_prefix) && !key.starts_with(&hb_prefix) && key != &tracked_key
     });
+}
+
+fn collect_wake_index(batches: &[Vec<EventRow>]) -> WakeIndex {
+    let mut index = WakeIndex::new();
+    for rows in batches {
+        for row in rows {
+            if !matches!(row.event_type.as_str(), "run.created" | "run.updated") {
+                continue;
+            }
+            let Some(payload) = row.payload.as_ref() else {
+                continue;
+            };
+            if !payload
+                .get("workStartedAt")
+                .is_some_and(|value| !value.is_null())
+            {
+                continue;
+            }
+            let Some(thread_id) = resolve_thread_id(row, payload) else {
+                continue;
+            };
+            let run_id = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let chain_key = run_chain_key(payload, run_id);
+            index
+                .entry((thread_id, chain_key))
+                .or_default()
+                .push((run_id.to_string(), row.sequence));
+        }
+    }
+    index
 }
 
 fn load_active_run_threads(connection: &Connection) -> Option<HashSet<String>> {
@@ -3136,6 +3221,130 @@ mod tests {
             &mut seen,
         );
         assert!(done_dup.is_empty());
+    }
+
+    #[test]
+    fn duplicate_terminal_updates_with_work_started_at_emit_one_completion() {
+        let tmp = TempDb::new("duplicate-terminal-work-start");
+        let conn = tmp.conn();
+        let t0 = "2026-11-25T10:00:00.000Z";
+        insert_event(
+            &conn,
+            "evt-start",
+            "thread-1",
+            "run.created",
+            t0,
+            r#"{"id":"run-1","threadId":"thread-1","status":"running","workStartedAt":"2026-11-25T10:00:00.000Z","startedAt":"2026-11-25T10:00:00.000Z"}"#,
+        );
+        let mut seen = HashSet::new();
+        let _ = poll_at(
+            &tmp.path,
+            &mut seen,
+            parse_timestamp_str(t0).unwrap() + 1_000,
+        );
+
+        let done = r#"{"id":"run-1","threadId":"thread-1","status":"completed","workStartedAt":"2026-11-25T10:00:00.000Z","startedAt":"2026-11-25T10:00:00.000Z","completedAt":"2026-11-25T10:00:05.000Z"}"#;
+        insert_event(
+            &conn,
+            "evt-done-1",
+            "thread-1",
+            "run.updated",
+            "2026-11-25T10:00:05.000Z",
+            done,
+        );
+        insert_event(
+            &conn,
+            "evt-done-2",
+            "thread-1",
+            "run.updated",
+            "2026-11-25T10:00:05.020Z",
+            done,
+        );
+
+        let polled = poll_at(
+            &tmp.path,
+            &mut seen,
+            parse_timestamp_str("2026-11-25T10:00:06.000Z").unwrap(),
+        );
+        assert_eq!(
+            polled
+                .iter()
+                .filter(|event| event.session == "thread-1"
+                    && matches!(event.event, ParsedEvent::Completed))
+                .count(),
+            1,
+            "duplicate terminal updates must preserve one completion: {polled:?}"
+        );
+    }
+
+    #[test]
+    fn wake_completion_across_batches_suppresses_intermediate_completion() {
+        let tmp = TempDb::new("wake-across-batches");
+        let conn = tmp.conn();
+        insert_event(
+            &conn,
+            "evt-start",
+            "thread-1",
+            "run.created",
+            "2026-11-25T10:00:00.000Z",
+            r#"{"id":"run-1","threadId":"thread-1","status":"running","workStartedAt":"2026-11-25T10:00:00.000Z","startedAt":"2026-11-25T10:00:00.000Z"}"#,
+        );
+        let mut seen = HashSet::new();
+        let _ = poll_at(
+            &tmp.path,
+            &mut seen,
+            parse_timestamp_str("2026-11-25T10:00:01.000Z").unwrap(),
+        );
+
+        for idx in 0..199 {
+            insert_event(
+                &conn,
+                &format!("evt-filler-{idx}"),
+                "thread-1",
+                "unknown",
+                "2026-11-25T10:00:02.000Z",
+                &format!(r#"{{"id":"filler-{idx}","threadId":"thread-1"}}"#),
+            );
+        }
+        insert_event(
+            &conn,
+            "evt-run1-done",
+            "thread-1",
+            "run.updated",
+            "2026-11-25T10:00:03.000Z",
+            r#"{"id":"run-1","threadId":"thread-1","status":"completed","workStartedAt":"2026-11-25T10:00:00.000Z","startedAt":"2026-11-25T10:00:00.000Z","completedAt":"2026-11-25T10:00:03.000Z"}"#,
+        );
+        insert_event(
+            &conn,
+            "evt-run2-start",
+            "thread-1",
+            "run.created",
+            "2026-11-25T10:00:04.000Z",
+            r#"{"id":"run-2","threadId":"thread-1","status":"running","workStartedAt":"2026-11-25T10:00:00.000Z","startedAt":"2026-11-25T10:00:04.000Z"}"#,
+        );
+        insert_event(
+            &conn,
+            "evt-run2-done",
+            "thread-1",
+            "run.updated",
+            "2026-11-25T10:00:05.000Z",
+            r#"{"id":"run-2","threadId":"thread-1","status":"completed","workStartedAt":"2026-11-25T10:00:00.000Z","startedAt":"2026-11-25T10:00:04.000Z","completedAt":"2026-11-25T10:00:05.000Z"}"#,
+        );
+
+        let polled = poll_at(
+            &tmp.path,
+            &mut seen,
+            parse_timestamp_str("2026-11-25T10:00:06.000Z").unwrap(),
+        );
+        assert_eq!(
+            polled
+                .iter()
+                .filter(|event| event.session == "thread-1"
+                    && matches!(event.event, ParsedEvent::Completed))
+                .count(),
+            1,
+            "only the final wake completion should be emitted: {polled:?}"
+        );
     }
 
     #[test]

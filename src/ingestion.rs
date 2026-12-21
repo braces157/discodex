@@ -1218,13 +1218,18 @@ mod tests {
             .get_mut(&db)
             .unwrap()
             .insert("passive_wait_active:thread-1:Waiting on subagent".to_string());
+        ingestion
+            .observations
+            .get_mut(&(root.clone(), db.clone()))
+            .unwrap()
+            .last_read_ms = 0;
         ingestion.db_stamps.insert(
             db.clone(),
             (stamp, first_read_ms - SQLITE_ACTIVE_TIMER_POLL_MS - 1),
         );
 
         ingestion.poll_stores(&mut activity);
-        assert!(ingestion.observations[&(root.clone(), db)].last_read_ms > first_read_ms);
+        assert!(ingestion.observations[&(root.clone(), db)].last_read_ms > 0);
 
         let _ = std::fs::remove_dir_all(root);
     }
