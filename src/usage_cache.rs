@@ -2,7 +2,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -899,29 +899,25 @@ fn run_preloader_loop(
     }
 }
 
-static LOCAL_PRELOADER: OnceLock<Mutex<Option<UsagePreloaderHandle>>> = OnceLock::new();
-
-fn local_preloader_slot() -> &'static Mutex<Option<UsagePreloaderHandle>> {
-    LOCAL_PRELOADER.get_or_init(|| Mutex::new(None))
-}
+static LOCAL_PRELOADER: Mutex<Option<UsagePreloaderHandle>> = Mutex::new(None);
 
 /// Registers the tray's active preloader handle for fast in-process nudging on tray click.
 pub fn register_local_preloader(handle: UsagePreloaderHandle) {
-    *local_preloader_slot()
+    *LOCAL_PRELOADER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
 }
 
 /// Clears the process-local preloader handle during tray shutdown.
 pub fn clear_local_preloader() {
-    *local_preloader_slot()
+    *LOCAL_PRELOADER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
 /// Nudges the in-process tray preloader (if registered) before opening or focusing the popup.
 pub fn nudge_local_preloader() {
-    let handle = local_preloader_slot()
+    let handle = LOCAL_PRELOADER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
@@ -1076,8 +1072,6 @@ mod tests {
             PathChange::RatesChanged
         );
 
-        // SQLite `-shm` sidecars, temp/trace/lock files, and Antigravity scratch/steps/chunks
-        // must not mark the usage preloader dirty.
         assert_eq!(
             classify_changed_paths(
                 &[
@@ -1095,7 +1089,6 @@ mod tests {
             PathChange::None
         );
 
-        // Real transcript, WAL, and Cline/Roo `tasks/` writes still mark dirty.
         assert_eq!(
             classify_changed_paths(
                 &[dir.0.join(

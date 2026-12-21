@@ -402,8 +402,6 @@ mod tests {
         let mut scanner2 = UsageScanner::new(sources.clone(), rates_path.clone());
         let _updated_in_db_only = scanner2.scan_all_periods();
 
-        // Even though `discodex.db` now matches disk, `old_cached` is bound to the old source
-        // fingerprint and MUST be rejected so CLI rescans cleanly.
         assert!(!is_cache_fresh_for_cli(
             &old_cached,
             &sources,

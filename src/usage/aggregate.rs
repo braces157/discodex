@@ -94,8 +94,7 @@ pub(crate) fn collect_sorted_sessions<'a>(
         live_keys.insert(("claude-code".to_owned(), sess_id.clone()));
     }
 
-    // Reconciled Claude records span both live and archived sources, so deduplicated
-    // `(message_id, request_id)` pairs are never double-counted across rotation/resume.
+    // Determine live keys before adding Claude records reconciled across both sources.
     for record in claude_records {
         records
             .entry(("claude-code".to_owned(), record.session.clone()))
@@ -419,7 +418,6 @@ impl<'a> SessionAccum<'a> {
 
 #[derive(Default)]
 struct ProjectAccum {
-    project: String,
     providers: BTreeSet<String>,
     model_weights: BTreeMap<String, (u64, u64)>,
     sessions: usize,
@@ -472,7 +470,7 @@ impl ProjectAccum {
         }
     }
 
-    fn finish(self) -> ProjectSummary {
+    fn finish(self, project: String) -> ProjectSummary {
         let top_model = self
             .model_weights
             .into_iter()
@@ -480,7 +478,7 @@ impl ProjectAccum {
             .map(|(m, _)| m)
             .unwrap_or_default();
         ProjectSummary {
-            project: self.project,
+            project,
             providers: self.providers.into_iter().collect(),
             top_model,
             sessions: self.sessions,
@@ -506,17 +504,17 @@ pub fn projects_from_sessions(sessions: &[SessionSummary]) -> Vec<ProjectSummary
     for s in sessions {
         projects
             .entry(s.project.clone())
-            .or_insert_with(|| ProjectAccum {
-                project: s.project.clone(),
-                ..ProjectAccum::default()
-            })
+            .or_default()
             .absorb(s, None);
     }
     finish_projects(projects)
 }
 
 fn finish_projects(projects: BTreeMap<String, ProjectAccum>) -> Vec<ProjectSummary> {
-    let mut out: Vec<ProjectSummary> = projects.into_values().map(ProjectAccum::finish).collect();
+    let mut out: Vec<ProjectSummary> = projects
+        .into_iter()
+        .map(|(name, totals)| totals.finish(name))
+        .collect();
     out.sort_by(|a, b| {
         let a_cost = a.estimated_cost_usd.unwrap_or(-1.0);
         let b_cost = b.estimated_cost_usd.unwrap_or(-1.0);
@@ -684,10 +682,7 @@ fn aggregate_session(
         totals
             .projects
             .entry(summary.project.clone())
-            .or_insert_with(|| ProjectAccum {
-                project: summary.project.clone(),
-                ..ProjectAccum::default()
-            })
+            .or_default()
             .absorb(&summary, Some(&model_weights));
         totals.sessions.push(summary);
     }
@@ -804,9 +799,9 @@ impl Totals<'_> {
     ) {
         if record.time <= 0 {
             warnings.insert(
-            "Usage without a reliable timestamp is excluded from bounded periods and daily charts."
-                .to_owned(),
-        );
+                "Usage without a reliable timestamp is excluded from bounded periods and daily charts."
+                    .to_owned(),
+            );
             if self.since.is_some() {
                 return;
             }

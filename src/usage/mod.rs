@@ -511,9 +511,7 @@ impl UsageScanner {
             base_warnings.insert(format!("Coverage capped at {MAX_FILES} most recent files."));
         }
 
-        // Hydrate matching sources lazily in newest-first candidate order after byte/cancellation
-        // checks so scan limits and cancellation stop SQLite decoding immediately without starving
-        // recent sessions or later providers.
+        // Defer SQLite decoding until each candidate passes the byte and cancellation checks.
         let candidates: Vec<_> = ordered_candidates(files)
             .into_iter()
             .take(MAX_FILES)

@@ -2150,7 +2150,6 @@ fn sqlite_store_hydrates_without_disk_reparse_and_never_stores_raw_paths() {
     assert_eq!(bundle1.all.sessions[0].project, "Discodex");
     assert!(!bundle1.all.sessions[0].archived);
 
-    // Cold-start a brand-new scanner pointed at the same rates/db directory.
     let mut second = fixture.scanner(Provider::Codex);
     let bundle2 = second.scan_all_periods();
     assert_eq!(
@@ -2245,7 +2244,6 @@ fn save_snapshot_retains_deleted_logs_without_double_counting_live_and_purge_cle
     assert_eq!(live.all.rows[0].input_tokens, Some(1_000));
     assert_eq!(live.all.archive.saved_sessions, 0);
 
-    // Save snapshot while live: totals MUST NOT double-count!
     let saved = scanner.save_snapshot().expect("save snapshot");
     assert_eq!(saved.all.rows[0].input_tokens, Some(1_000));
     assert_eq!(saved.all.sessions.len(), 1);
@@ -2253,7 +2251,6 @@ fn save_snapshot_retains_deleted_logs_without_double_counting_live_and_purge_cle
     assert_eq!(saved.all.archive.saved_sessions, 1);
     assert_eq!(saved.all.archive.saved_only_sessions, 0);
 
-    // Delete the upstream log file: archived session survives!
     fs::remove_file(fixture.0.join("rollout-a.jsonl")).unwrap();
     let after_delete = scanner.scan_all_periods();
     assert_eq!(after_delete.all.rows.len(), 1);
@@ -2264,7 +2261,6 @@ fn save_snapshot_retains_deleted_logs_without_double_counting_live_and_purge_cle
     assert_eq!(after_delete.all.archive.saved_only_sessions, 1);
     assert_eq!(after_delete.all.projects[0].project, "MyApp");
 
-    // Purge archive: deleted log disappears completely.
     let purged = scanner.purge_archive().expect("purge archive");
     assert!(purged.all.rows.is_empty());
     assert!(purged.all.sessions.is_empty());
