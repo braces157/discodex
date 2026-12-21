@@ -7,12 +7,11 @@ use gpui::{
 
 use super::{
     Action, Dashboard,
-    chart_canvas::{
-        AreaLayerData, BarColumnData, PLOT_PAD_BOTTOM, PLOT_PAD_TOP, PlotCanvasSpec,
-        paint_plot_canvas, plot_local_y,
+    chart_canvas::{AreaLayerData, BarColumnData, PlotCanvasSpec, paint_plot_canvas, plot_local_y},
+    chart_math::compute_nice_scale,
+    chart_readout::{
+        ChartSummary, render_crosshair_pill, render_editorial_header, render_y_axis_rail,
     },
-    chart_math::{compute_nice_scale, last_known_index, staggered_bar_reveal},
-    chart_readout::{render_crosshair_pill, render_editorial_header, render_y_axis_rail},
     format::{
         ChartStyle, Metric, StackBreakdown, compute_chart_avg, effective_stack_breakdown,
         format_metric_value,
@@ -210,43 +209,11 @@ pub fn render_chart_card(
 ) -> impl IntoElement + use<> {
     let points = params.points;
     let point_count = points.len();
-    let values: Vec<Option<f64>> = points.iter().map(|p| p.value(params.metric)).collect();
-    let area_layers = build_area_layers(points, &params);
-    // Keep one aggregate scale across plot curves, readouts, Y-axis rail, and cursor spring
-    let max_raw = values.iter().flatten().copied().fold(0.0_f64, f64::max);
-    let max_scale = compute_nice_scale(max_raw);
-    let total: f64 = values.iter().flatten().sum();
-    let has_unknown = values.iter().any(Option::is_none);
-    let (avg_val, avg_partial) = compute_chart_avg(&values);
-    let metric_color = params.metric.accent(params.accent);
-
-    let pinned_idx = params
-        .pinned_idx
-        .filter(|&idx| idx < point_count && values[idx].is_some());
-    let hovered_idx = params.hovered_idx.filter(|&idx| idx < point_count);
-    let selected_range = params
-        .selected_range
-        .filter(|&(a, b)| a < point_count && b < point_count && a != b);
-    let latest_val = last_known_index(&values).and_then(|i| values[i]);
-
-    let editorial_header = (!points.is_empty()).then(|| {
-        render_editorial_header(
-            points,
-            &values,
-            hovered_idx,
-            pinned_idx,
-            selected_range,
-            &params,
-            total,
-            max_raw,
-            avg_val,
-            avg_partial,
-            has_unknown,
-            metric_color,
-            cx,
-        )
-    });
-
+    let (canvas_spec, summary) = prepare_chart(&params);
+    let has_unknown = summary.has_unknown;
+    let hovered_idx = canvas_spec.hovered_idx;
+    let editorial_header =
+        (!points.is_empty()).then(|| render_editorial_header(&params, &canvas_spec, summary, cx));
     let show_provider_stack = params.metric == Metric::Tokens
         && (params.chart_style == ChartStyle::StackedBar
             || params.chart_style == ChartStyle::AreaLine)
@@ -263,103 +230,6 @@ pub fn render_chart_card(
         params.provider_filter,
         params.provider_count,
     );
-
-    let live_bucket_idx = if params.is_hourly || !params.truncated {
-        point_count.checked_sub(1)
-    } else {
-        None
-    };
-
-    let bars = build_bar_columns(points, &values, &params);
-    let canvas_spec = PlotCanvasSpec {
-        values: values.clone(),
-        bars,
-        area_layers,
-        max_scale,
-        avg_val,
-        metric_color,
-        style: params.chart_style,
-        hovered_idx,
-        pinned_idx,
-        selected_range,
-        cursor_norm_x: params.cursor_norm_x,
-        cursor_norm_y: params.cursor_norm_y,
-        reveal_t: params.reveal_t,
-        live_bucket_idx,
-    };
-
-    let active_bar_local_y = if params.chart_style == ChartStyle::StackedBar && max_scale > 0.0 {
-        let active_idx = hovered_idx.or_else(|| last_known_index(&values));
-        active_idx.and_then(|idx| {
-            let v = values.get(idx).copied().flatten()?;
-            if v > 0.0 {
-                let usable_h = (PLOT_HEIGHT - PLOT_PAD_TOP - PLOT_PAD_BOTTOM).max(1.0);
-                let wave = staggered_bar_reveal(params.reveal_t, idx, point_count).max(0.02);
-                let bar_h = (((v * f64::from(wave)) / max_scale) * usable_h as f64)
-                    .clamp(3.0, usable_h as f64) as f32;
-                Some((PLOT_HEIGHT - PLOT_PAD_BOTTOM).round() - bar_h)
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    };
-
-    let y_axis_rail = render_y_axis_rail(
-        params.metric,
-        max_scale,
-        hovered_idx.and_then(|i| values[i]),
-        latest_val,
-        pinned_idx.and_then(|i| values[i]),
-        hovered_idx == pinned_idx,
-        params.cursor_norm_y,
-        active_bar_local_y,
-        metric_color,
-    );
-
-    let avg_tag = avg_val
-        .filter(|&a| a > 0.0 && max_scale > 0.0 && pinned_idx.is_none())
-        .map(|avg| {
-            let y =
-                (plot_local_y(PLOT_HEIGHT, avg, max_scale) - 13.0).clamp(4.0, PLOT_HEIGHT - 22.0);
-            div()
-                .absolute()
-                .left(px(6.))
-                .top(px(y))
-                .px(px(5.))
-                .py(px(1.))
-                .rounded(px(3.5))
-                .bg(rgba((BG_RECESSED << 8) | 0xE6))
-                .border_1()
-                .border_color(rgba(with_alpha(metric_color, 0x44)))
-                .font_family(FONT_MONO)
-                .text_size(px(9.))
-                .text_color(rgba(with_alpha(metric_color, 0xE8)))
-                .child(format!("AVG {}", format_metric_value(params.metric, avg)))
-        });
-
-    let crosshair_pill = hovered_idx
-        .filter(|_| selected_range.is_none())
-        .map(|h_idx| {
-            let norm_x = params
-                .cursor_norm_x
-                .unwrap_or_else(|| (h_idx as f32 + 0.5) / point_count.max(1) as f32);
-            render_crosshair_pill(
-                &points[h_idx],
-                values[h_idx],
-                params.metric,
-                norm_x,
-                metric_color,
-            )
-        });
-
-    let bounds_paint = params.plot_bounds.clone();
-    let bounds_move = params.plot_bounds.clone();
-    let bounds_down = params.plot_bounds.clone();
-    let bounds_up = params.plot_bounds.clone();
-    let known_mask: Vec<bool> = values.iter().map(Option::is_some).collect();
-    let known_up = known_mask.clone();
 
     div()
         .bg(rgb(BG_SURFACE))
@@ -387,126 +257,7 @@ pub fn render_chart_card(
                 .text_color(rgb(TEXT_MUTED))
                 .child("No timestamped usage in this period")
         } else {
-            div()
-                .h(px(PLOT_HEIGHT))
-                .flex()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .id("chart-plot-stage")
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .relative()
-                        .cursor_pointer()
-                        .rounded(px(9.))
-                        .bg(rgb(BG_RECESSED))
-                        .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
-                        .overflow_hidden()
-                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            if !*hovered
-                                && this.drag_anchor_idx.is_none()
-                                && this.hovered_chart_idx.is_some()
-                            {
-                                this.hovered_chart_idx = None;
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                            let Some(b) = bounds_move.get() else {
-                                return;
-                            };
-                            let Some(idx) = index_from_x(b, event.position.x, point_count) else {
-                                return;
-                            };
-                            let mut dirty = false;
-                            if this.hovered_chart_idx != Some(idx) {
-                                this.hovered_chart_idx = Some(idx);
-                                dirty = true;
-                            }
-                            if let Some(anchor) = this.drag_anchor_idx {
-                                let next_range = (anchor != idx).then_some((anchor, idx));
-                                if this.selected_range != next_range {
-                                    this.selected_range = next_range;
-                                    dirty = true;
-                                }
-                            }
-                            if dirty {
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                let Some(b) = bounds_down.get() else {
-                                    return;
-                                };
-                                if let Some(idx) = index_from_x(b, event.position.x, point_count) {
-                                    this.drag_anchor_idx = Some(idx);
-                                    this.hovered_chart_idx = Some(idx);
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |this, event: &MouseUpEvent, _, cx| {
-                                let Some(anchor) = this.drag_anchor_idx.take() else {
-                                    return;
-                                };
-                                let end_idx = bounds_up
-                                    .get()
-                                    .and_then(|b| index_from_x(b, event.position.x, point_count))
-                                    .unwrap_or(anchor);
-                                if end_idx != anchor {
-                                    this.selected_range = Some((anchor, end_idx));
-                                    this.pinned_baseline_idx = None;
-                                } else {
-                                    if this.selected_range.take().is_none()
-                                        && known_up.get(anchor).copied().unwrap_or(false)
-                                    {
-                                        let next = if this.pinned_baseline_idx == Some(anchor) {
-                                            None
-                                        } else {
-                                            Some(anchor)
-                                        };
-                                        this.pinned_baseline_idx = next;
-                                    }
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_up_out(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                if this.drag_anchor_idx.take().is_some() {
-                                    if this.selected_range.is_some() {
-                                        this.pinned_baseline_idx = None;
-                                    }
-                                    this.hovered_chart_idx = None;
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .child(
-                            canvas(
-                                move |bounds, _, _| {
-                                    bounds_paint.set(Some(bounds));
-                                    bounds
-                                },
-                                move |_, bounds, window, _| {
-                                    paint_plot_canvas(bounds, window, &canvas_spec);
-                                },
-                            )
-                            .size_full()
-                            .absolute()
-                            .inset_0(),
-                        )
-                        .children(avg_tag)
-                        .children(crosshair_pill),
-                )
-                .child(y_axis_rail)
+            render_plot(&params, canvas_spec, cx)
         })
         .when(!x_labels.is_empty(), |this| {
             let edge_flush = point_count > 7;
@@ -607,6 +358,247 @@ pub fn render_chart_card(
                     .child("Hatched amber markers indicate incomplete daily records."),
             )
         })
+}
+
+fn prepare_chart(params: &ChartParams<'_>) -> (PlotCanvasSpec, ChartSummary) {
+    let points = params.points;
+    let point_count = points.len();
+    let values: Vec<Option<f64>> = points.iter().map(|p| p.value(params.metric)).collect();
+    let area_layers = build_area_layers(points, params);
+    // Keep one aggregate scale across plot curves, readouts, Y-axis rail, and cursor spring
+    let max_raw = values.iter().flatten().copied().fold(0.0_f64, f64::max);
+    let max_scale = compute_nice_scale(max_raw);
+    let total: f64 = values.iter().flatten().sum();
+    let has_unknown = values.iter().any(Option::is_none);
+    let (avg_val, avg_partial) = compute_chart_avg(&values);
+    let metric_color = params.metric.accent(params.accent);
+
+    let pinned_idx = params
+        .pinned_idx
+        .filter(|&idx| idx < point_count && values[idx].is_some());
+    let hovered_idx = params.hovered_idx.filter(|&idx| idx < point_count);
+    let selected_range = params
+        .selected_range
+        .filter(|&(a, b)| a < point_count && b < point_count && a != b);
+    let live_bucket_idx = if params.is_hourly || !params.truncated {
+        point_count.checked_sub(1)
+    } else {
+        None
+    };
+
+    let bars = build_bar_columns(points, &values, params);
+    let canvas_spec = PlotCanvasSpec {
+        values,
+        bars,
+        area_layers,
+        max_scale,
+        avg_val,
+        metric_color,
+        style: params.chart_style,
+        hovered_idx,
+        pinned_idx,
+        selected_range,
+        cursor_norm_x: params.cursor_norm_x,
+        cursor_norm_y: params.cursor_norm_y,
+        reveal_t: params.reveal_t,
+        live_bucket_idx,
+    };
+
+    (
+        canvas_spec,
+        ChartSummary {
+            total,
+            max_raw,
+            avg_partial,
+            has_unknown,
+        },
+    )
+}
+
+fn render_plot(
+    params: &ChartParams<'_>,
+    canvas_spec: PlotCanvasSpec,
+    cx: &mut Context<Dashboard>,
+) -> gpui::Div {
+    let points = params.points;
+    let point_count = points.len();
+    let PlotCanvasSpec {
+        avg_val,
+        max_scale,
+        metric_color,
+        hovered_idx,
+        pinned_idx,
+        selected_range,
+        ..
+    } = canvas_spec;
+    let values = &canvas_spec.values;
+    let y_axis_rail = render_y_axis_rail(params.metric, &canvas_spec);
+    let avg_tag = avg_val
+        .filter(|&a| a > 0.0 && max_scale > 0.0 && pinned_idx.is_none())
+        .map(|avg| {
+            let y =
+                (plot_local_y(PLOT_HEIGHT, avg, max_scale) - 13.0).clamp(4.0, PLOT_HEIGHT - 22.0);
+            div()
+                .absolute()
+                .left(px(6.))
+                .top(px(y))
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(3.5))
+                .bg(rgba((BG_RECESSED << 8) | 0xE6))
+                .border_1()
+                .border_color(rgba(with_alpha(metric_color, 0x44)))
+                .font_family(FONT_MONO)
+                .text_size(px(9.))
+                .text_color(rgba(with_alpha(metric_color, 0xE8)))
+                .child(format!("AVG {}", format_metric_value(params.metric, avg)))
+        });
+
+    let crosshair_pill = hovered_idx
+        .filter(|_| selected_range.is_none())
+        .map(|h_idx| {
+            let norm_x = params
+                .cursor_norm_x
+                .unwrap_or_else(|| (h_idx as f32 + 0.5) / point_count.max(1) as f32);
+            render_crosshair_pill(
+                &points[h_idx],
+                values[h_idx],
+                params.metric,
+                norm_x,
+                metric_color,
+            )
+        });
+
+    div()
+        .h(px(PLOT_HEIGHT))
+        .flex()
+        .gap(px(6.))
+        .child(
+            render_plot_stage(params.plot_bounds.clone(), canvas_spec, cx)
+                .children(avg_tag)
+                .children(crosshair_pill),
+        )
+        .child(y_axis_rail)
+}
+
+fn render_plot_stage(
+    bounds_paint: Rc<Cell<Option<Bounds<Pixels>>>>,
+    canvas_spec: PlotCanvasSpec,
+    cx: &mut Context<Dashboard>,
+) -> gpui::Stateful<gpui::Div> {
+    let point_count = canvas_spec.values.len();
+    let bounds_move = bounds_paint.clone();
+    let bounds_down = bounds_paint.clone();
+    let bounds_up = bounds_paint.clone();
+    let known_mask: Vec<bool> = canvas_spec.values.iter().map(Option::is_some).collect();
+    div()
+        .id("chart-plot-stage")
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .relative()
+        .cursor_pointer()
+        .rounded(px(9.))
+        .bg(rgb(BG_RECESSED))
+        .border_1()
+        .border_color(rgba(BORDER_SUBTLE))
+        .overflow_hidden()
+        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            if !*hovered && this.drag_anchor_idx.is_none() && this.hovered_chart_idx.is_some() {
+                this.hovered_chart_idx = None;
+                cx.notify();
+            }
+        }))
+        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+            let Some(b) = bounds_move.get() else {
+                return;
+            };
+            let Some(idx) = index_from_x(b, event.position.x, point_count) else {
+                return;
+            };
+            let mut dirty = false;
+            if this.hovered_chart_idx != Some(idx) {
+                this.hovered_chart_idx = Some(idx);
+                dirty = true;
+            }
+            if let Some(anchor) = this.drag_anchor_idx {
+                let next_range = (anchor != idx).then_some((anchor, idx));
+                if this.selected_range != next_range {
+                    this.selected_range = next_range;
+                    dirty = true;
+                }
+            }
+            if dirty {
+                cx.notify();
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                let Some(b) = bounds_down.get() else {
+                    return;
+                };
+                if let Some(idx) = index_from_x(b, event.position.x, point_count) {
+                    this.drag_anchor_idx = Some(idx);
+                    this.hovered_chart_idx = Some(idx);
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseUpEvent, _, cx| {
+                let Some(anchor) = this.drag_anchor_idx.take() else {
+                    return;
+                };
+                let end_idx = bounds_up
+                    .get()
+                    .and_then(|b| index_from_x(b, event.position.x, point_count))
+                    .unwrap_or(anchor);
+                if end_idx != anchor {
+                    this.selected_range = Some((anchor, end_idx));
+                    this.pinned_baseline_idx = None;
+                } else {
+                    if this.selected_range.take().is_none()
+                        && known_mask.get(anchor).copied().unwrap_or(false)
+                    {
+                        let next = if this.pinned_baseline_idx == Some(anchor) {
+                            None
+                        } else {
+                            Some(anchor)
+                        };
+                        this.pinned_baseline_idx = next;
+                    }
+                }
+                cx.notify();
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                if this.drag_anchor_idx.take().is_some() {
+                    if this.selected_range.is_some() {
+                        this.pinned_baseline_idx = None;
+                    }
+                    this.hovered_chart_idx = None;
+                    cx.notify();
+                }
+            }),
+        )
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    bounds_paint.set(Some(bounds));
+                    bounds
+                },
+                move |_, bounds, window, _| {
+                    paint_plot_canvas(bounds, window, &canvas_spec);
+                },
+            )
+            .size_full()
+            .absolute()
+            .inset_0(),
+        )
 }
 
 fn render_chart_controls(

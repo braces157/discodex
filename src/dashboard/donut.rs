@@ -5,7 +5,7 @@ use gpui::{
     prelude::*, px, rgb, rgba,
 };
 
-use super::theme::{FONT_MONO, TEXT_MUTED, TEXT_PRIMARY, TRACK_BG};
+use super::theme::{FONT_MONO, TEXT_MUTED, TRACK_BG};
 
 /// A single weighted slice in the GPU-rendered Token Mix donut ring.
 #[derive(Clone, Copy, Debug)]
@@ -14,8 +14,6 @@ pub struct DonutSlice {
     pub color: u32,
 }
 
-/// Renders a 4× MSAA GPU-accelerated segmented Donut Ring chart (`gpui-kit` PieChart/Donut motif)
-/// with crisp angular gaps, outer ambient glow pass, and centered tabular KPI readout.
 pub fn render_donut_ring(
     slices: Vec<DonutSlice>,
     center_value: String,
@@ -70,8 +68,14 @@ fn paint_donut_ring(bounds: Bounds<Pixels>, slices: &[DonutSlice], window: &mut 
     let cx = f32::from(bounds.origin.x) + w * 0.5;
     let cy = f32::from(bounds.origin.y) + h * 0.5;
 
+    let ring = Annulus {
+        cx,
+        cy,
+        r_inner,
+        r_outer,
+    };
     window.paint_layer(bounds, |window| {
-        paint_annulus_arc(cx, cy, r_inner, r_outer, 0.0, TAU, rgba(TRACK_BG), window);
+        ring.paint(0.0..TAU, rgba(TRACK_BG), window);
     });
 
     let active: Vec<DonutSlice> = slices
@@ -93,56 +97,60 @@ fn paint_donut_ring(bounds: Bounds<Pixels>, slices: &[DonutSlice], window: &mut 
         let draw_end = (angle + sweep - gap * 0.5).max(draw_start + 0.015);
 
         window.paint_layer(bounds, |window| {
-            paint_annulus_arc(
-                cx,
-                cy,
-                r_inner,
-                r_outer,
-                draw_start,
-                draw_end,
-                rgb(slice.color),
-                window,
-            );
+            ring.paint(draw_start..draw_end, rgb(slice.color), window);
         });
 
         angle += sweep;
     }
-    let _ = TEXT_PRIMARY;
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_annulus_arc(
+struct Annulus {
     cx: f32,
     cy: f32,
     r_inner: f32,
     r_outer: f32,
-    start_rad: f32,
-    end_rad: f32,
-    color: impl Into<gpui::Background>,
-    window: &mut Window,
-) {
-    let span = (end_rad - start_rad).abs();
-    if span < 0.005 {
-        return;
-    }
-    let steps = ((span / TAU) * 64.0).ceil().clamp(6.0, 64.0) as usize;
-    let mut path = PathBuilder::fill();
+}
 
-    let pt =
-        |r: f32, a: f32| -> Point<Pixels> { point(px(cx + r * a.cos()), px(cy + r * a.sin())) };
+impl Annulus {
+    fn paint(
+        &self,
+        angles: std::ops::Range<f32>,
+        color: impl Into<gpui::Background>,
+        window: &mut Window,
+    ) {
+        let Self {
+            cx,
+            cy,
+            r_inner,
+            r_outer,
+        } = *self;
+        let std::ops::Range {
+            start: start_rad,
+            end: end_rad,
+        } = angles;
+        let span = (end_rad - start_rad).abs();
+        if span < 0.005 {
+            return;
+        }
+        let steps = ((span / TAU) * 64.0).ceil().clamp(6.0, 64.0) as usize;
+        let mut path = PathBuilder::fill();
 
-    path.move_to(pt(r_outer, start_rad));
-    for i in 1..=steps {
-        let t = i as f32 / steps as f32;
-        path.line_to(pt(r_outer, start_rad + span * t));
-    }
-    for i in (0..=steps).rev() {
-        let t = i as f32 / steps as f32;
-        path.line_to(pt(r_inner, start_rad + span * t));
-    }
-    path.close();
+        let pt =
+            |r: f32, a: f32| -> Point<Pixels> { point(px(cx + r * a.cos()), px(cy + r * a.sin())) };
 
-    if let Ok(built) = path.build() {
-        window.paint_path(built, color);
+        path.move_to(pt(r_outer, start_rad));
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            path.line_to(pt(r_outer, start_rad + span * t));
+        }
+        for i in (0..=steps).rev() {
+            let t = i as f32 / steps as f32;
+            path.line_to(pt(r_inner, start_rad + span * t));
+        }
+        path.close();
+
+        if let Ok(built) = path.build() {
+            window.paint_path(built, color);
+        }
     }
 }

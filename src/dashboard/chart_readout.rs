@@ -2,10 +2,10 @@ use gpui::{Context, FontWeight, div, prelude::*, px, rgb, rgba};
 
 use super::{
     Action, Dashboard,
-    chart_canvas::{PLOT_PAD_BOTTOM, PLOT_PAD_TOP, plot_local_y},
+    chart_canvas::{PLOT_PAD_BOTTOM, PLOT_PAD_TOP, PlotCanvasSpec, plot_local_y},
     chart_math::{RangeSummary, ValueDelta, format_signed_pct, last_known_index},
     charts::{ChartParams, PLOT_HEIGHT, Y_AXIS_WIDTH},
-    format::{Metric, compact, format_metric_value, money},
+    format::{ChartStyle, Metric, compact, format_metric_value, money},
     series::ChartPoint,
     theme::{
         ACCENT_AMBER, ACCENT_ERR, ACCENT_POS, BG_ELEVATED, BG_HOVER, BG_RECESSED, BG_TOOLTIP,
@@ -22,19 +22,31 @@ fn format_axis_tick(metric: Metric, v: f64) -> String {
     }
 }
 
-/// Right-side Y-axis rail with Liveline-style gliding hover pill, live latest badge, and pin tag.
-#[allow(clippy::too_many_arguments)]
-pub fn render_y_axis_rail(
-    metric: Metric,
-    max_scale: f64,
-    hovered_val: Option<f64>,
-    latest_val: Option<f64>,
-    pinned_val: Option<f64>,
-    same_as_pin: bool,
-    cursor_norm_y: Option<f32>,
-    active_override_local_y: Option<f32>,
-    metric_color: u32,
-) -> gpui::Div {
+pub fn render_y_axis_rail(metric: Metric, spec: &PlotCanvasSpec) -> gpui::Div {
+    let PlotCanvasSpec {
+        max_scale,
+        metric_color,
+        hovered_idx,
+        pinned_idx,
+        cursor_norm_y,
+        ..
+    } = *spec;
+    let values = &spec.values;
+    let hovered_val = hovered_idx.and_then(|i| values[i]);
+    let latest_idx = last_known_index(values);
+    let latest_val = latest_idx.and_then(|i| values[i]);
+    let pinned_val = pinned_idx.and_then(|i| values[i]);
+    let same_as_pin = hovered_idx == pinned_idx;
+    let active_override_local_y = if spec.style == ChartStyle::StackedBar && max_scale > 0.0 {
+        hovered_idx.or(latest_idx).and_then(|idx| {
+            let value = values[idx].filter(|v| *v > 0.0)?;
+            let usable_h = (PLOT_HEIGHT - PLOT_PAD_TOP - PLOT_PAD_BOTTOM).max(1.0);
+            let bar_h = spec.bar_height(value, idx, values.len(), usable_h);
+            Some((PLOT_HEIGHT - PLOT_PAD_BOTTOM).round() - bar_h)
+        })
+    } else {
+        None
+    };
     let active_data = hovered_val
         .map(|v| (v, true))
         .or_else(|| latest_val.map(|v| (v, false)))
@@ -159,23 +171,35 @@ pub fn render_y_axis_rail(
         .children(active_pill)
 }
 
-/// Editorial Detent-style hero readout positioned prominently above the plot.
-#[allow(clippy::too_many_arguments)]
+pub struct ChartSummary {
+    pub total: f64,
+    pub max_raw: f64,
+    pub avg_partial: bool,
+    pub has_unknown: bool,
+}
+
 pub fn render_editorial_header(
-    points: &[ChartPoint],
-    values: &[Option<f64>],
-    hovered_idx: Option<usize>,
-    pinned_idx: Option<usize>,
-    selected_range: Option<(usize, usize)>,
     params: &ChartParams<'_>,
-    total: f64,
-    max_raw: f64,
-    avg_val: Option<f64>,
-    avg_partial: bool,
-    has_unknown: bool,
-    metric_color: u32,
+    spec: &PlotCanvasSpec,
+    summary: ChartSummary,
     cx: &mut Context<Dashboard>,
 ) -> gpui::Div {
+    let ChartSummary {
+        total,
+        max_raw,
+        avg_partial,
+        has_unknown,
+    } = summary;
+    let PlotCanvasSpec {
+        hovered_idx,
+        pinned_idx,
+        selected_range,
+        avg_val,
+        metric_color,
+        ..
+    } = *spec;
+    let points = params.points;
+    let values = &spec.values;
     let mut delta_badge: Option<(String, u32)> = None;
     let mut clear_action: Option<(&'static str, Action)> = None;
 
