@@ -10,12 +10,10 @@ use super::{
     chart_canvas::{AreaLayerData, BarColumnData, PlotCanvasSpec, paint_plot_canvas, plot_local_y},
     chart_math::compute_nice_scale,
     chart_readout::{
-        ChartSummary, render_crosshair_pill, render_editorial_header, render_y_axis_rail,
+        ChartSummary, EditorialHeaderModel, render_crosshair_pill, render_editorial_header,
+        render_y_axis_rail,
     },
-    format::{
-        ChartStyle, Metric, StackBreakdown, compute_chart_avg, effective_stack_breakdown,
-        format_metric_value,
-    },
+    format::{ChartStyle, Metric, StackBreakdown, effective_stack_breakdown, format_metric_value},
     series::ChartPoint,
     sparkline::{build_legend_items, build_x_axis_labels},
     theme::{
@@ -209,10 +207,11 @@ pub fn render_chart_card(
 ) -> impl IntoElement + use<> {
     let points = params.points;
     let (canvas_spec, summary) = prepare_chart(&params);
-    let has_unknown = summary.has_unknown;
     let hovered_idx = canvas_spec.hovered_idx;
-    let editorial_header =
-        (!points.is_empty()).then(|| render_editorial_header(&params, &canvas_spec, summary, cx));
+    let editorial_header = (!points.is_empty()).then(|| {
+        let model = EditorialHeaderModel::build(&params, &canvas_spec, &summary);
+        render_editorial_header(model, cx)
+    });
     let show_provider_stack = params.metric == Metric::Tokens
         && (params.chart_style == ChartStyle::StackedBar
             || params.chart_style == ChartStyle::AreaLine)
@@ -250,7 +249,7 @@ pub fn render_chart_card(
         })
         .children(render_x_axis(&params, hovered_idx))
         .children(render_legend(&params))
-        .when(has_unknown, |this| {
+        .when(summary.has_unknown, |this| {
             this.child(
                 div()
                     .text_size(px(10.))
@@ -367,16 +366,12 @@ fn render_legend(params: &ChartParams<'_>) -> Option<gpui::Div> {
     )
 }
 
-fn prepare_chart(params: &ChartParams<'_>) -> (PlotCanvasSpec, ChartSummary) {
+pub(super) fn prepare_chart(params: &ChartParams<'_>) -> (PlotCanvasSpec, ChartSummary) {
     let points = params.points;
     let point_count = points.len();
     let values: Vec<Option<f64>> = points.iter().map(|p| p.value(params.metric)).collect();
     let area_layers = build_area_layers(points, params);
-    let max_raw = values.iter().flatten().copied().fold(0.0_f64, f64::max);
-    let max_scale = compute_nice_scale(max_raw);
-    let total: f64 = values.iter().flatten().sum();
-    let has_unknown = values.iter().any(Option::is_none);
-    let (avg_val, avg_partial) = compute_chart_avg(&values);
+    let summary = ChartSummary::compute(&values);
     let metric_color = params.metric.accent(params.accent);
 
     let pinned_idx = params
@@ -397,8 +392,8 @@ fn prepare_chart(params: &ChartParams<'_>) -> (PlotCanvasSpec, ChartSummary) {
         values,
         bars,
         area_layers,
-        max_scale,
-        avg_val,
+        max_scale: compute_nice_scale(summary.max_raw),
+        avg_val: summary.average(),
         metric_color,
         style: params.chart_style,
         hovered_idx,
@@ -410,15 +405,7 @@ fn prepare_chart(params: &ChartParams<'_>) -> (PlotCanvasSpec, ChartSummary) {
         live_bucket_idx,
     };
 
-    (
-        canvas_spec,
-        ChartSummary {
-            total,
-            max_raw,
-            avg_partial,
-            has_unknown,
-        },
-    )
+    (canvas_spec, summary)
 }
 
 fn render_plot(

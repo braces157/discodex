@@ -5,7 +5,7 @@ use super::{
     chart_canvas::{PLOT_PAD_BOTTOM, PLOT_PAD_TOP, PlotCanvasSpec, plot_local_y},
     chart_math::{RangeSummary, ValueDelta, format_signed_pct, last_known_index},
     charts::{ChartParams, PLOT_HEIGHT, Y_AXIS_WIDTH},
-    format::{ChartStyle, Metric, compact, format_metric_value, money},
+    format::{ChartStyle, Metric, compact, compute_chart_avg, format_cost, format_metric_value},
     series::ChartPoint,
     theme::{
         ACCENT_AMBER, ACCENT_ERR, ACCENT_POS, BG_ELEVATED, BG_HOVER, BG_RECESSED, BG_TOOLTIP,
@@ -169,143 +169,152 @@ pub fn render_y_axis_rail(metric: Metric, spec: &PlotCanvasSpec) -> gpui::Div {
         .children(active_pill)
 }
 
-pub struct ChartSummary {
-    pub total: f64,
+#[derive(Default)]
+pub(super) struct ChartSummary {
+    total: f64,
     pub max_raw: f64,
-    pub avg_partial: bool,
+    known_count: usize,
     pub has_unknown: bool,
 }
 
-pub fn render_editorial_header(
-    params: &ChartParams<'_>,
-    spec: &PlotCanvasSpec,
-    summary: ChartSummary,
-    cx: &mut Context<Dashboard>,
-) -> gpui::Div {
-    let ChartSummary {
-        total,
-        max_raw,
-        avg_partial,
-        has_unknown,
-    } = summary;
-    let PlotCanvasSpec {
-        hovered_idx,
-        pinned_idx,
-        selected_range,
-        avg_val,
-        metric_color,
-        ..
-    } = *spec;
-    let points = params.points;
-    let values = &spec.values;
-    let mut delta_badge: Option<(String, u32)> = None;
-    let mut clear_action: Option<(&'static str, Action)> = None;
+impl ChartSummary {
+    pub fn compute(values: &[Option<f64>]) -> Self {
+        let mut summary = Self::default();
+        for &value in values.iter().flatten() {
+            summary.total += value;
+            summary.max_raw = summary.max_raw.max(value);
+            summary.known_count += 1;
+        }
+        summary.has_unknown = summary.known_count < values.len();
+        debug_assert_eq!(
+            (summary.average(), summary.has_unknown),
+            compute_chart_avg(values)
+        );
+        summary
+    }
 
-    let (eyebrow, hero_num, hero_color, sub_left, sub_right) = if let Some((a, b)) = selected_range
-    {
-        let costs: Vec<Option<f64>> = points.iter().map(|p| p.cost).collect();
-        let calls: Vec<u64> = points.iter().map(|p| p.requests).collect();
-        let summary = RangeSummary::compute(values, &costs, &calls, a, b);
-        clear_action = Some(("× Clear range", Action::ClearChartSelection));
-        if let Some(r) = summary {
-            let unit = if params.is_hourly { "h" } else { "d" };
-            let eyebrow = format!(
+    pub fn average(&self) -> Option<f64> {
+        (self.known_count > 0).then(|| self.total / self.known_count as f64)
+    }
+}
+
+pub(super) struct EditorialHeaderModel {
+    label: String,
+    value: String,
+    color: u32,
+    delta_badge: Option<(String, u32)>,
+    clear_action: Option<(&'static str, Action)>,
+    subline: String,
+    context: String,
+}
+
+fn delta_color(delta: ValueDelta) -> u32 {
+    if delta.is_positive() {
+        ACCENT_POS
+    } else if delta.is_negative() {
+        ACCENT_ERR
+    } else {
+        TEXT_SECONDARY
+    }
+}
+
+fn delta_badge(delta: ValueDelta, suffix: &str) -> Option<(String, u32)> {
+    let pct = format_signed_pct(delta.pct?);
+    Some((format!("{pct}{suffix}"), delta_color(delta)))
+}
+
+fn call_count(calls: u64) -> String {
+    let unit = if calls == 1 { "call" } else { "calls" };
+    format!("{} {unit}", compact(calls))
+}
+
+fn marked_value(metric: Metric, value: f64, partial: bool) -> String {
+    let mut text = format_metric_value(metric, value);
+    if partial {
+        text.push('*');
+    }
+    text
+}
+
+fn point_value(metric: Metric, value: Option<f64>, point: &ChartPoint) -> String {
+    value
+        .map(|v| marked_value(metric, v, metric == Metric::Cost && point.cost_partial))
+        .unwrap_or_else(|| "Unknown".into())
+}
+
+impl EditorialHeaderModel {
+    pub fn build(params: &ChartParams<'_>, spec: &PlotCanvasSpec, summary: &ChartSummary) -> Self {
+        if let Some((a, b)) = spec.selected_range {
+            Self::range(params, spec, a, b)
+        } else if let Some(pin) = spec.pinned_idx {
+            Self::pinned(params, spec, pin)
+        } else if let Some(hover) = spec.hovered_idx {
+            Self::hover(
+                params.metric,
+                &params.points[hover],
+                spec.values[hover],
+                summary.average(),
+            )
+        } else {
+            Self::period(params, summary)
+        }
+    }
+
+    fn range(params: &ChartParams<'_>, spec: &PlotCanvasSpec, a: usize, b: usize) -> Self {
+        let points = params.points;
+        let costs: Vec<_> = points.iter().map(|p| p.cost).collect();
+        let calls: Vec<_> = points.iter().map(|p| p.requests).collect();
+        let r = RangeSummary::compute(&spec.values, &costs, &calls, a, b)
+            .expect("a selected range has two valid endpoints");
+        let unit = if params.is_hourly { "h" } else { "d" };
+        let partial_cost = points[r.start..=r.end].iter().any(|p| p.cost_partial);
+        let partial = r.known_count < r.count || (params.metric == Metric::Cost && partial_cost);
+        let cost = format_cost((r.cost_usd, partial_cost));
+        let avg = r
+            .avg
+            .map(|v| marked_value(params.metric, v, partial))
+            .unwrap_or_else(|| "—".into());
+        Self {
+            label: format!(
                 "SELECTED RANGE · {} → {} ({}{})",
                 points[r.start].label, points[r.end].label, r.count, unit
-            );
-            if let Some(d) = r.delta
-                && let Some(pct) = d.pct
-            {
-                let col = if d.is_positive() {
-                    ACCENT_POS
-                } else if d.is_negative() {
-                    ACCENT_ERR
-                } else {
-                    TEXT_SECONDARY
-                };
-                delta_badge = Some((format_signed_pct(pct), col));
-            }
-            let range_cost_partial = points[r.start..=r.end].iter().any(|p| p.cost_partial);
-            let range_metric_partial =
-                r.known_count < r.count || (params.metric == Metric::Cost && range_cost_partial);
-            let (hero_val_str, hero_col) = if r.known_count == 0 {
-                ("Unknown".into(), ACCENT_AMBER)
+            ),
+            value: if r.known_count == 0 {
+                "Unknown".into()
             } else {
-                let mut s = format_metric_value(params.metric, r.total);
-                if range_metric_partial {
-                    s.push('*');
-                }
-                (s, metric_color)
-            };
-            let avg_str = r
-                .avg
-                .map(|v| {
-                    format!(
-                        "Avg {}{}",
-                        format_metric_value(params.metric, v),
-                        if range_metric_partial { "*" } else { "" }
-                    )
-                })
-                .unwrap_or_else(|| "Avg —".into());
-            let cost_str = r
-                .cost_usd
-                .map(|c| {
-                    if range_cost_partial {
-                        format!("{}*", money(c))
-                    } else {
-                        money(c)
-                    }
-                })
-                .unwrap_or_else(|| "Unpriced".into());
-            let calls_word = if r.calls == 1 { "call" } else { "calls" };
-            (
-                eyebrow,
-                hero_val_str,
-                hero_col,
-                format!("{avg_str} · {cost_str}"),
-                format!("{} {calls_word}", compact(r.calls)),
-            )
-        } else {
-            (
-                "SELECTED RANGE".into(),
-                "—".into(),
-                TEXT_MUTED,
-                "".into(),
-                "".into(),
-            )
+                marked_value(params.metric, r.total, partial)
+            },
+            color: if r.known_count == 0 {
+                ACCENT_AMBER
+            } else {
+                spec.metric_color
+            },
+            delta_badge: r.delta.and_then(|delta| delta_badge(delta, "")),
+            clear_action: Some(("× Clear range", Action::ClearChartSelection)),
+            subline: format!("Avg {avg} · {cost}"),
+            context: call_count(r.calls),
         }
-    } else if let Some(pin_i) = pinned_idx {
-        let pin_pt = &points[pin_i];
-        let pin_val = values[pin_i].unwrap_or(0.0);
-        let target_i = hovered_idx
-            .or_else(|| last_known_index(values))
-            .unwrap_or(pin_i);
-        let target_pt = &points[target_i];
-        let target_val = values[target_i];
-        clear_action = Some(("× Unpin", Action::PinBaseline(None)));
+    }
 
-        let eyebrow = if target_i == pin_i {
-            format!("BASELINE PINNED · {}", pin_pt.hover_title.to_uppercase())
-        } else {
-            format!(
-                "SINCE {} → {}",
-                pin_pt.label.to_uppercase(),
-                target_pt.label.to_uppercase()
-            )
+    fn pinned(params: &ChartParams<'_>, spec: &PlotCanvasSpec, pin: usize) -> Self {
+        let baseline = &params.points[pin];
+        let pin_value = spec.values[pin].expect("only known values can be pinned");
+        let target = spec
+            .hovered_idx
+            .or_else(|| last_known_index(&spec.values))
+            .unwrap_or(pin);
+        let point = &params.points[target];
+        let value = spec.values[target];
+        let delta = value
+            .filter(|_| target != pin)
+            .map(|v| ValueDelta::between(v, pin_value));
+        let target_text = || {
+            value
+                .map(|v| format_metric_value(params.metric, v))
+                .unwrap_or_else(|| "Unknown".into())
         };
-        let (hero_str, hero_col) = match target_val {
-            Some(tv) if target_i != pin_i => {
-                let d = ValueDelta::between(tv, pin_val);
-                let col = if d.is_positive() {
-                    ACCENT_POS
-                } else if d.is_negative() {
-                    ACCENT_ERR
-                } else {
-                    TEXT_SECONDARY
-                };
-                if let Some(pct) = d.pct {
-                    delta_badge = Some((format_signed_pct(pct), col));
-                }
+        let (text, color) = match delta {
+            Some(d) => {
                 let sign = if d.diff > 0.0 {
                     "+"
                 } else if d.diff < 0.0 {
@@ -315,136 +324,109 @@ pub fn render_editorial_header(
                 };
                 (
                     format!("{sign}{}", format_metric_value(params.metric, d.diff.abs())),
-                    col,
+                    delta_color(d),
                 )
             }
-            Some(tv) => (format_metric_value(params.metric, tv), TEXT_PRIMARY),
-            None => ("Unknown".into(), ACCENT_AMBER),
+            None if value.is_none() => ("Unknown".into(), ACCENT_AMBER),
+            None => (target_text(), TEXT_PRIMARY),
         };
-        let sub_left = if target_i == pin_i {
-            "Move across the plot to measure delta vs baseline".into()
-        } else {
-            format!(
-                "{} → {}",
-                format_metric_value(params.metric, pin_val),
-                target_val
-                    .map(|v| format_metric_value(params.metric, v))
-                    .unwrap_or_else(|| "Unknown".into())
-            )
-        };
-        let calls_word = if target_pt.requests == 1 {
-            "call"
-        } else {
-            "calls"
-        };
-        (
-            eyebrow,
-            hero_str,
-            hero_col,
-            sub_left,
-            format!("{} {calls_word}", compact(target_pt.requests)),
-        )
-    } else if let Some(h_idx) = hovered_idx {
-        let pt = &points[h_idx];
-        let val = values[h_idx];
-        let hero_str = val
-            .map(|v| {
-                let mut s = format_metric_value(params.metric, v);
-                if params.metric == Metric::Cost && pt.cost_partial {
-                    s.push('*');
-                }
-                s
-            })
-            .unwrap_or_else(|| "Unknown".into());
-        if let (Some(v), Some(avg)) = (val, avg_val)
-            && avg > 0.0
-        {
-            let d = ValueDelta::between(v, avg);
-            if let Some(pct) = d.pct {
-                let col = if d.is_positive() {
-                    ACCENT_POS
-                } else if d.is_negative() {
-                    ACCENT_ERR
-                } else {
-                    TEXT_SECONDARY
-                };
-                delta_badge = Some((format!("{} vs avg", format_signed_pct(pct)), col));
-            }
+        Self {
+            label: if target == pin {
+                format!("BASELINE PINNED · {}", baseline.hover_title.to_uppercase())
+            } else {
+                format!(
+                    "SINCE {} → {}",
+                    baseline.label.to_uppercase(),
+                    point.label.to_uppercase()
+                )
+            },
+            value: text,
+            color,
+            delta_badge: delta.and_then(|d| delta_badge(d, "")),
+            clear_action: Some(("× Unpin", Action::PinBaseline(None))),
+            subline: if target == pin {
+                "Move across the plot to measure delta vs baseline".into()
+            } else {
+                format!(
+                    "{} → {}",
+                    format_metric_value(params.metric, pin_value),
+                    target_text()
+                )
+            },
+            context: call_count(point.requests),
         }
+    }
+
+    fn hover(metric: Metric, pt: &ChartPoint, value: Option<f64>, average: Option<f64>) -> Self {
+        let delta = value
+            .zip(average.filter(|avg| *avg > 0.0))
+            .map(|(v, avg)| ValueDelta::between(v, avg));
         let cache_pct = if pt.input > 0 {
             (pt.cached_read as f64 / pt.input as f64 * 100.0).round() as u64
         } else {
             0
         };
-        let cost_str = pt
-            .cost
-            .map(|c| {
-                if pt.cost_partial {
-                    format!("{}*", money(c))
-                } else {
-                    money(c)
-                }
-            })
-            .unwrap_or_else(|| "Unpriced".into());
-        (
-            pt.hover_title.to_uppercase(),
-            hero_str,
-            TEXT_PRIMARY,
-            format!(
+        let cost = format_cost((pt.cost, pt.cost_partial));
+        Self {
+            label: pt.hover_title.to_uppercase(),
+            value: point_value(metric, value, pt),
+            color: TEXT_PRIMARY,
+            delta_badge: delta.and_then(|d| delta_badge(d, " vs avg")),
+            clear_action: None,
+            subline: format!(
                 "Fresh {} · Cache {} · Out {}",
                 compact(pt.fresh_input),
                 compact(pt.cached_read),
                 compact(pt.output)
             ),
-            format!(
-                "{cost_str} · {} calls · {cache_pct}% cached",
+            context: format!(
+                "{cost} · {} calls · {cache_pct}% cached",
                 compact(pt.requests)
             ),
-        )
-    } else {
-        let any_partial_cost =
-            params.metric == Metric::Cost && points.iter().any(|p| p.cost_partial);
-        let mut total_str = if values.is_empty() || values.iter().all(Option::is_none) {
-            "—".into()
-        } else {
-            format_metric_value(params.metric, total)
-        };
-        if (has_unknown || any_partial_cost) && values.iter().any(Option::is_some) {
-            total_str.push('*');
         }
-        let summary_left = match avg_val {
-            Some(avg) if max_raw > 0.0 => format!(
-                "Peak {} · Avg {}{}",
-                format_metric_value(params.metric, max_raw),
-                format_metric_value(params.metric, avg),
-                if avg_partial || any_partial_cost {
-                    "*"
-                } else {
-                    ""
-                }
-            ),
-            None if has_unknown => "Average unavailable".into(),
-            _ => "No activity in period".into(),
-        };
-        let metric_title = match params.metric {
+    }
+
+    fn period(params: &ChartParams<'_>, summary: &ChartSummary) -> Self {
+        let metric = params.metric;
+        let partial = summary.has_unknown
+            || (metric == Metric::Cost && params.points.iter().any(|p| p.cost_partial));
+        let title = match metric {
             Metric::Tokens => "TOKENS",
             Metric::Cost => "EST. COST",
             Metric::Calls => "API CALLS",
         };
-        let scope = if params.is_hourly {
-            format!("{metric_title} · LAST 24 HOURS")
-        } else {
-            format!("TOTAL {metric_title}")
-        };
-        (
-            scope,
-            total_str,
-            TEXT_PRIMARY,
-            summary_left,
-            "Hover to inspect · Drag to compare".into(),
-        )
-    };
+        Self {
+            label: if params.is_hourly {
+                format!("{title} · LAST 24 HOURS")
+            } else {
+                format!("TOTAL {title}")
+            },
+            value: if summary.known_count == 0 {
+                "—".into()
+            } else {
+                marked_value(metric, summary.total, partial)
+            },
+            color: TEXT_PRIMARY,
+            delta_badge: None,
+            clear_action: None,
+            subline: match summary.average() {
+                Some(avg) if summary.max_raw > 0.0 => format!(
+                    "Peak {} · Avg {}",
+                    format_metric_value(metric, summary.max_raw),
+                    marked_value(metric, avg, partial),
+                ),
+                None if summary.has_unknown => "Average unavailable".into(),
+                _ => "No activity in period".into(),
+            },
+            context: "Hover to inspect · Drag to compare".into(),
+        }
+    }
+}
 
+pub(super) fn render_editorial_header(
+    model: EditorialHeaderModel,
+    cx: &mut Context<Dashboard>,
+) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -466,9 +448,9 @@ pub fn render_editorial_header(
                         .text_size(px(9.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(TEXT_MUTED))
-                        .child(eyebrow),
+                        .child(model.label),
                 )
-                .when_some(clear_action, |row, (label, act)| {
+                .when_some(model.clear_action, |row, (label, act)| {
                     row.child(
                         div()
                             .id("clear-chart-mode")
@@ -509,11 +491,11 @@ pub fn render_editorial_header(
                                 .font_family(FONT_MONO)
                                 .text_size(px(22.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(hero_color))
+                                .text_color(rgb(model.color))
                                 .whitespace_nowrap()
-                                .child(hero_num),
+                                .child(model.value),
                         )
-                        .when_some(delta_badge, |row, (text, col)| {
+                        .when_some(model.delta_badge, |row, (text, col)| {
                             row.child(
                                 div()
                                     .px(px(6.))
@@ -539,7 +521,7 @@ pub fn render_editorial_header(
                             .font_family(FONT_MONO)
                             .text_size(px(9.5))
                             .text_color(rgb(TEXT_SECONDARY))
-                            .child(sub_right),
+                            .child(model.context),
                     ),
                 ),
         )
@@ -550,7 +532,7 @@ pub fn render_editorial_header(
                 .text_size(px(10.))
                 .text_color(rgb(TEXT_MUTED))
                 .truncate()
-                .child(sub_left),
+                .child(model.subline),
         )
 }
 
@@ -561,15 +543,7 @@ pub fn render_crosshair_pill(
     cursor_norm_x: f32,
     _metric_color: u32,
 ) -> gpui::Div {
-    let val_str = value
-        .map(|v| {
-            let mut s = format_metric_value(metric, v);
-            if metric == Metric::Cost && pt.cost_partial {
-                s.push('*');
-            }
-            s
-        })
-        .unwrap_or_else(|| "Unknown".into());
+    let val_str = point_value(metric, value, pt);
     let place_on_left = cursor_norm_x > 0.55;
     div()
         .absolute()
@@ -602,4 +576,140 @@ pub fn render_crosshair_pill(
                 .whitespace_nowrap()
                 .child(val_str),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dashboard::{charts::prepare_chart, format::StackBreakdown};
+
+    fn point(label: &str, cost: Option<f64>) -> ChartPoint {
+        ChartPoint {
+            label: label.into(),
+            hover_title: format!("{label} details"),
+            input: 0,
+            cached_read: 0,
+            fresh_input: 0,
+            output: 0,
+            cost,
+            cost_partial: false,
+            requests: 1,
+            by_provider: Vec::new(),
+            is_incomplete: false,
+        }
+    }
+
+    fn chart(points: &[ChartPoint]) -> ChartParams<'_> {
+        ChartParams {
+            points,
+            accent: 0,
+            truncated: false,
+            is_hourly: false,
+            metric: Metric::Cost,
+            chart_style: ChartStyle::AreaLine,
+            stack_by: StackBreakdown::TokenMix,
+            provider_filter: None,
+            provider_count: 1,
+            hovered_idx: None,
+            pinned_idx: None,
+            selected_range: None,
+            cursor_norm_x: None,
+            cursor_norm_y: None,
+            reveal_t: 1.0,
+            plot_bounds: Default::default(),
+        }
+    }
+
+    fn header(params: &ChartParams<'_>) -> EditorialHeaderModel {
+        let (spec, summary) = prepare_chart(params);
+        EditorialHeaderModel::build(params, &spec, &summary)
+    }
+
+    #[test]
+    fn all_unknown_has_no_total_or_average() {
+        let points = [point("Mon", None), point("Tue", None)];
+        let model = header(&chart(&points));
+        assert_eq!(model.value, "—");
+        assert_eq!(model.subline, "Average unavailable");
+    }
+
+    #[test]
+    fn known_zero_counts_towards_the_average() {
+        let points = [
+            point("Mon", Some(0.0)),
+            point("Tue", None),
+            point("Wed", Some(4.0)),
+        ];
+        let zero = header(&chart(&points[..1]));
+        assert_eq!(zero.value, "$0.00");
+        assert_eq!(zero.subline, "No activity in period");
+        let mixed = header(&chart(&points));
+        assert_eq!(mixed.value, "$4.00*");
+        assert_eq!(mixed.subline, "Peak $4.00 · Avg $2.00*");
+    }
+
+    #[test]
+    fn partial_cost_marks_known_amounts_without_a_missing_record() {
+        let mut points = [point("Mon", Some(3.0)), point("Tue", Some(1.0))];
+        points[0].cost_partial = true;
+        let mut params = chart(&points);
+        let (spec, summary) = prepare_chart(&params);
+        assert!(!summary.has_unknown);
+        let period = EditorialHeaderModel::build(&params, &spec, &summary);
+        assert_eq!(period.value, "$4.00*");
+        assert_eq!(period.subline, "Peak $3.00 · Avg $2.00*");
+        params.hovered_idx = Some(0);
+        let hover = header(&params);
+        assert_eq!(hover.value, "$3.00*");
+        assert_eq!(hover.context, "$3.00* · 1 calls · 0% cached");
+        assert_eq!(
+            hover.delta_badge,
+            Some(("+50.0% vs avg".into(), ACCENT_POS))
+        );
+        params.metric = Metric::Calls;
+        assert_eq!(header(&params).value, "1");
+    }
+
+    #[test]
+    fn zero_baseline_shows_absolute_change_without_a_percentage() {
+        let points = [point("Mon", Some(0.0)), point("Tue", Some(2.0))];
+        let mut params = chart(&points);
+        params.pinned_idx = Some(0);
+        let model = header(&params);
+        assert_eq!(model.value, "+$2.00");
+        assert_eq!(model.color, ACCENT_POS);
+        assert!(model.delta_badge.is_none());
+    }
+
+    #[test]
+    fn pin_uses_hover_as_target_and_range_takes_precedence_over_both() {
+        let points = [
+            point("Mon", Some(4.0)),
+            point("Tue", Some(2.0)),
+            point("Wed", Some(8.0)),
+        ];
+        let mut params = chart(&points);
+        params.pinned_idx = Some(0);
+        params.hovered_idx = Some(1);
+        let pin = header(&params);
+        assert_eq!(pin.label, "SINCE MON → TUE");
+        assert_eq!(pin.value, "-$2.00");
+        assert_eq!(pin.color, ACCENT_ERR);
+        assert_eq!(pin.delta_badge, Some(("-50.0%".into(), ACCENT_ERR)));
+        assert_eq!(pin.context, "1 call");
+        assert!(matches!(
+            pin.clear_action,
+            Some(("× Unpin", Action::PinBaseline(None)))
+        ));
+
+        params.selected_range = Some((2, 0));
+        let range = header(&params);
+        assert_eq!(range.label, "SELECTED RANGE · Mon → Wed (3d)");
+        assert_eq!(range.value, "$14.00");
+        assert_eq!(range.delta_badge, Some(("+100%".into(), ACCENT_POS)));
+        assert!(matches!(
+            range.clear_action,
+            Some(("× Clear range", Action::ClearChartSelection))
+        ));
+    }
 }
