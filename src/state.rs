@@ -72,6 +72,7 @@ struct SessionState {
     started_at_ms: i64,
     last_activity_ms: i64,
     terminal_deadline_ms: Option<i64>,
+    deepseek_subagent_work: bool,
     agent: Option<String>,
     reasoning: Option<String>,
     active_tools: HashMap<String, ToolActivity>,
@@ -98,6 +99,7 @@ impl Default for SessionState {
             started_at_ms: 0,
             last_activity_ms: 0,
             terminal_deadline_ms: None,
+            deepseek_subagent_work: false,
             agent: None,
             reasoning: None,
             active_tools: HashMap::new(),
@@ -247,6 +249,9 @@ impl ActivityState {
                 if session.active {
                     session.last_activity_ms = now_ms;
                 }
+                if provider == Provider::DeepSeekHarness {
+                    session.deepseek_subagent_work = true;
+                }
                 let id_lower = conversation_id.trim().to_ascii_lowercase();
                 if !id_lower.is_empty() && !path_lower.contains(&id_lower) {
                     self.suppressed_subagents
@@ -289,6 +294,7 @@ impl ActivityState {
                 session.started_at_ms = started_at_ms;
                 session.last_activity_ms = now_ms;
                 session.terminal_deadline_ms = None;
+                session.deepseek_subagent_work = false;
             }
             ParsedEvent::Thinking { reasoning } => {
                 session.active = true;
@@ -505,7 +511,13 @@ impl ActivityState {
             }
             ParsedEvent::Completed => {
                 let can_complete = session.active || session.stale_expired;
-                let completed = can_complete.then(|| build_completed_entry(path, session, now_ms));
+                let suppress_completion =
+                    provider == Provider::DeepSeekHarness && session.deepseek_subagent_work;
+                let completed = can_complete
+                    .then(|| {
+                        (!suppress_completion).then(|| build_completed_entry(path, session, now_ms))
+                    })
+                    .flatten();
                 session.active_tools.clear();
                 session.background_tasks.clear();
                 session.pending_daemon_tasks = 0;
@@ -515,6 +527,7 @@ impl ActivityState {
                 session.terminal_deadline_ms = None;
                 session.last_activity_ms = now_ms;
                 session.reasoning = None;
+                session.deepseek_subagent_work = false;
                 if let Some(entry) = completed {
                     self.completed_runs.push(entry);
                 }
@@ -2127,6 +2140,55 @@ mod tests {
         );
         assert!(state.selected_presence().is_none());
         assert!(state.take_completed_live_agents().is_empty());
+    }
+
+    #[test]
+    fn deepseek_parent_after_subagent_work_is_silent_but_normal_parent_completion_alerts() {
+        let normal_path = Path::new("dsh/session-normal/session.v4.jsonl.zstd");
+        let subagent_path = Path::new("dsh/session-with-subagent/session.v4.jsonl.zstd");
+
+        let mut normal = ActivityState::default();
+        normal.apply(
+            normal_path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 1_000,
+            },
+            1_000,
+        );
+        normal.apply(
+            normal_path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::Completed,
+            35_000,
+        );
+        assert_eq!(normal.take_completed_live_agents().len(), 1);
+
+        let mut with_subagent = ActivityState::default();
+        with_subagent.apply(
+            subagent_path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TaskStarted {
+                started_at_ms: 1_000,
+            },
+            1_000,
+        );
+        with_subagent.apply(
+            subagent_path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::SubagentSpawned {
+                conversation_id: "child-session".to_string(),
+                agent: String::new(),
+            },
+            2_000,
+        );
+        with_subagent.apply(
+            subagent_path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::Completed,
+            35_000,
+        );
+        assert!(with_subagent.take_completed_live_agents().is_empty());
     }
 
     #[test]
