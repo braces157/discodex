@@ -65,50 +65,39 @@ fn poll_connection_at(
     seen: &mut HashSet<String>,
     now_ms: i64,
 ) -> Vec<StoreEvent> {
-    let initial_poll = !seen.contains(BOOTSTRAP_MARKER);
     let (sessions, subagent_sessions) = load_sessions(connection);
-    let mut start_events = Vec::new();
-    let mut completion_events = Vec::new();
-    let mut turn_statuses = HashMap::<String, SessionTurnStatus>::new();
+    let mut poll = Poll {
+        initial_poll: !seen.contains(BOOTSTRAP_MARKER),
+        now_ms,
+        seen,
+        sessions,
+        subagent_sessions,
+        turn_statuses: HashMap::new(),
+        events: Vec::new(),
+        completions: Vec::new(),
+    };
 
-    let turns_ok = poll_turns(
-        connection,
-        &sessions,
-        &subagent_sessions,
-        seen,
-        initial_poll,
-        now_ms,
-        &mut turn_statuses,
-        &mut start_events,
-        &mut completion_events,
-    );
-    let models_ok = poll_models(
-        connection,
-        &sessions,
-        &subagent_sessions,
-        &turn_statuses,
-        seen,
-        initial_poll,
-        now_ms,
-        &mut start_events,
-    );
-    let parts_ok = poll_tool_parts(
-        connection,
-        &sessions,
-        &subagent_sessions,
-        &turn_statuses,
-        seen,
-        initial_poll,
-        now_ms,
-        &mut start_events,
-    );
-
-    if initial_poll && turns_ok && models_ok && parts_ok {
-        seen.insert(BOOTSTRAP_MARKER.to_string());
+    // A missing table must not prevent the other tables from being polled.
+    let turns_ok = poll.poll_turns(connection);
+    let models_ok = poll.poll_models(connection);
+    let parts_ok = poll.poll_tool_parts(connection);
+    if poll.initial_poll && turns_ok && models_ok && parts_ok {
+        poll.seen.insert(BOOTSTRAP_MARKER.to_string());
     }
 
-    start_events.extend(completion_events);
-    start_events
+    poll.events.extend(poll.completions);
+    poll.events
+}
+
+struct Poll<'a> {
+    initial_poll: bool,
+    now_ms: i64,
+    seen: &'a mut HashSet<String>,
+    sessions: HashMap<String, String>,
+    subagent_sessions: HashSet<String>,
+    turn_statuses: HashMap<String, SessionTurnStatus>,
+    events: Vec<StoreEvent>,
+    completions: Vec<StoreEvent>,
 }
 
 fn load_sessions(connection: &Connection) -> (HashMap<String, String>, HashSet<String>) {
@@ -144,257 +133,303 @@ fn load_sessions(connection: &Connection) -> (HashMap<String, String>, HashSet<S
     (map, subagents)
 }
 
-fn emit_session_metadata(
-    session_id: &str,
-    sessions: &HashMap<String, String>,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<StoreEvent>,
-) {
-    let Some(cwd) = sessions.get(session_id) else {
-        return;
-    };
-    let Some(project) = project_name(cwd) else {
-        return;
-    };
-    let key = format!("meta:{session_id}:{project}");
-    if seen.insert(key) {
-        out.push(StoreEvent {
-            session: session_id.to_string(),
-            event: ParsedEvent::SessionMetadata {
-                project,
-                cwd: cwd.clone(),
-            },
-        });
-    }
-}
-
-fn is_fresh_for_bootstrap(ts_ms: i64, now_ms: i64) -> bool {
-    ts_ms > 0 && now_ms.saturating_sub(ts_ms) <= STALE_BOOTSTRAP_MS
-}
-
-fn session_turn_is_closed(
-    turn_statuses: &HashMap<String, SessionTurnStatus>,
-    session_id: &str,
-    event_ms: i64,
-) -> bool {
-    turn_statuses.get(session_id).is_some_and(|status| {
-        !status.has_running
-            && status.latest_terminal_ms > 0
-            && event_ms <= status.latest_terminal_ms
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn poll_turns(
-    connection: &Connection,
-    sessions: &HashMap<String, String>,
-    subagent_sessions: &HashSet<String>,
-    seen: &mut HashSet<String>,
-    initial_poll: bool,
-    now_ms: i64,
-    turn_statuses: &mut HashMap<String, SessionTurnStatus>,
-    start_out: &mut Vec<StoreEvent>,
-    completed_out: &mut Vec<StoreEvent>,
-) -> bool {
-    let Ok(mut stmt) = connection.prepare(
-        "SELECT session_id, turn_id, status, started_at, completed_at \
-         FROM turn_usage ORDER BY started_at DESC LIMIT ?1",
-    ) else {
-        return false;
-    };
-    let Ok(mut rows) = stmt.query([ROW_LIMIT]) else {
-        return false;
-    };
+// Skip malformed records, but discard the whole batch on a SQLite read error
+// so a later poll can retry it without partially advancing the seen keys.
+fn read_records<T>(
+    stmt: &mut rusqlite::Statement<'_>,
+    parse: impl Fn(&rusqlite::Row<'_>) -> Option<T>,
+) -> Option<Vec<T>> {
+    let mut rows = stmt.query([ROW_LIMIT]).ok()?;
     let mut records = Vec::new();
-    loop {
-        match rows.next() {
-            Ok(Some(row)) => {
-                let Some(session_id) = column_text_opt(row, "session_id").filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let Some(turn_id) = column_text_opt(row, "turn_id").filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let Some(status) = column_text_opt(row, "status") else {
-                    continue;
-                };
-                let started_at = column_text_opt(row, "started_at")
-                    .and_then(|s| parse_ms(&s))
-                    .unwrap_or(0);
-                let completed_at = column_text_opt(row, "completed_at").and_then(|s| parse_ms(&s));
-                records.push((session_id, turn_id, status, started_at, completed_at));
-            }
-            Ok(None) => break,
-            Err(_) => return false,
+    while let Some(row) = rows.next().ok()? {
+        if let Some(record) = parse(row) {
+            records.push(record);
         }
     }
     records.reverse();
-
-    for (session_id, _, status, started_at, completed_at) in &records {
-        let status_lower = status.trim().to_ascii_lowercase();
-        let entry = turn_statuses.entry(session_id.clone()).or_default();
-        if status_lower == "running" {
-            entry.has_running = true;
-        } else if matches!(status_lower.as_str(), "completed" | "error" | "cancelled") {
-            let terminal_ms = completed_at.unwrap_or(*started_at);
-            entry.latest_terminal_ms = entry.latest_terminal_ms.max(terminal_ms);
-        }
-    }
-
-    for (session_id, turn_id, status, started_at, _) in records {
-        if subagent_sessions.contains(&session_id) {
-            continue;
-        }
-        let status_lower = status.trim().to_ascii_lowercase();
-        let key = format!("turn:{session_id}:{turn_id}:{status_lower}");
-        if !seen.insert(key) {
-            continue;
-        }
-        if initial_poll {
-            if status_lower == "running" && is_fresh_for_bootstrap(started_at, now_ms) {
-                emit_session_metadata(&session_id, sessions, seen, start_out);
-                start_out.push(StoreEvent {
-                    session: session_id,
-                    event: ParsedEvent::TaskStarted {
-                        started_at_ms: started_at,
-                    },
-                });
-            }
-            continue;
-        }
-        match status_lower.as_str() {
-            "running" => {
-                emit_session_metadata(&session_id, sessions, seen, start_out);
-                start_out.push(StoreEvent {
-                    session: session_id,
-                    event: ParsedEvent::TaskStarted {
-                        started_at_ms: if started_at > 0 { started_at } else { now_ms },
-                    },
-                });
-            }
-            "completed" | "error" | "cancelled"
-                if !turn_statuses
-                    .get(&session_id)
-                    .is_some_and(|session| session.has_running) =>
-            {
-                completed_out.push(StoreEvent {
-                    session: session_id,
-                    event: ParsedEvent::Completed,
-                });
-            }
-            _ => {}
-        }
-    }
-    true
+    Some(records)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn poll_models(
-    connection: &Connection,
-    sessions: &HashMap<String, String>,
-    subagent_sessions: &HashSet<String>,
-    turn_statuses: &HashMap<String, SessionTurnStatus>,
-    seen: &mut HashSet<String>,
-    initial_poll: bool,
-    now_ms: i64,
-    out: &mut Vec<StoreEvent>,
-) -> bool {
-    let Ok(mut stmt) = connection.prepare(
-        "SELECT id, session_id, model_id, variant, status, started_at \
-         FROM model_usage ORDER BY started_at DESC LIMIT ?1",
-    ) else {
-        return false;
-    };
-    let Ok(mut rows) = stmt.query([ROW_LIMIT]) else {
-        return false;
-    };
-    let mut records = Vec::new();
-    loop {
-        match rows.next() {
-            Ok(Some(row)) => {
-                let Some(id) = column_text_opt(row, "id").filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let Some(session_id) = column_text_opt(row, "session_id").filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let model_id = column_text_opt(row, "model_id").unwrap_or_default();
-                let variant = column_text_opt(row, "variant").unwrap_or_default();
-                let status = column_text_opt(row, "status").unwrap_or_default();
-                let started_at = column_text_opt(row, "started_at")
-                    .and_then(|s| parse_ms(&s))
-                    .unwrap_or(0);
-                records.push((id, session_id, model_id, variant, status, started_at));
-            }
-            Ok(None) => break,
-            Err(_) => return false,
-        }
-    }
-    records.reverse();
-
-    for (id, session_id, model_id, variant, status, started_at) in records {
-        if subagent_sessions.contains(&session_id) {
-            continue;
-        }
-        let status_lower = status.trim().to_ascii_lowercase();
-        let key = format!("model:{id}:{status_lower}");
-        if !seen.insert(key) {
-            continue;
-        }
-        let agent = format_model_label(&model_id, &variant);
-        if initial_poll {
-            if status_lower == "running"
-                && is_fresh_for_bootstrap(started_at, now_ms)
-                && !session_turn_is_closed(turn_statuses, &session_id, started_at)
-            {
-                emit_session_metadata(&session_id, sessions, seen, out);
-                if let Some(agent) = agent {
-                    emit_agent(&session_id, agent, seen, out);
-                }
-                out.push(StoreEvent {
-                    session: session_id,
-                    event: ParsedEvent::Thinking { reasoning: None },
-                });
-            } else if let Some(agent) = agent {
-                // Record the session's model label without activating historical sessions.
-                emit_agent(&session_id, agent, seen, out);
-            }
-            continue;
-        }
-        if let Some(agent) = agent {
-            emit_agent(&session_id, agent, seen, out);
-        }
-        if status_lower == "running"
-            && !session_turn_is_closed(turn_statuses, &session_id, started_at)
-        {
-            emit_session_metadata(&session_id, sessions, seen, out);
-            out.push(StoreEvent {
-                session: session_id,
-                event: ParsedEvent::Thinking { reasoning: None },
+impl Poll<'_> {
+    fn emit_session_metadata(&mut self, session_id: &str) {
+        let Some(cwd) = self.sessions.get(session_id) else {
+            return;
+        };
+        let Some(project) = project_name(cwd) else {
+            return;
+        };
+        let key = format!("meta:{session_id}:{project}");
+        if self.seen.insert(key) {
+            self.events.push(StoreEvent {
+                session: session_id.to_string(),
+                event: ParsedEvent::SessionMetadata {
+                    project,
+                    cwd: cwd.clone(),
+                },
             });
         }
     }
-    true
-}
 
-fn emit_agent(
-    session_id: &str,
-    agent: String,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<StoreEvent>,
-) {
-    let prefix = format!("agent:{session_id}:");
-    let key = format!("{prefix}{agent}");
-    if !seen.contains(&key) {
-        seen.retain(|existing| !existing.starts_with(&prefix));
-        seen.insert(key);
-        out.push(StoreEvent {
-            session: session_id.to_string(),
-            event: ParsedEvent::AgentDetected { agent },
-        });
+    fn is_fresh_for_bootstrap(&self, ts_ms: i64) -> bool {
+        ts_ms > 0 && self.now_ms.saturating_sub(ts_ms) <= STALE_BOOTSTRAP_MS
+    }
+
+    fn session_turn_is_closed(&self, session_id: &str, event_ms: i64) -> bool {
+        self.turn_statuses.get(session_id).is_some_and(|status| {
+            !status.has_running
+                && status.latest_terminal_ms > 0
+                && event_ms <= status.latest_terminal_ms
+        })
+    }
+
+    fn poll_turns(&mut self, connection: &Connection) -> bool {
+        let Ok(mut stmt) = connection.prepare(
+            "SELECT session_id, turn_id, status, started_at, completed_at \
+         FROM turn_usage ORDER BY started_at DESC LIMIT ?1",
+        ) else {
+            return false;
+        };
+        let Some(records) = read_records(&mut stmt, |row| {
+            let session_id = column_text_opt(row, "session_id").filter(|s| !s.is_empty())?;
+            let turn_id = column_text_opt(row, "turn_id").filter(|s| !s.is_empty())?;
+            let status = column_text_opt(row, "status")?;
+            let started_at = column_text_opt(row, "started_at")
+                .and_then(|s| parse_ms(&s))
+                .unwrap_or(0);
+            let completed_at = column_text_opt(row, "completed_at").and_then(|s| parse_ms(&s));
+            Some((session_id, turn_id, status, started_at, completed_at))
+        }) else {
+            return false;
+        };
+
+        for (session_id, _, status, started_at, completed_at) in &records {
+            let status_lower = status.trim().to_ascii_lowercase();
+            let entry = self.turn_statuses.entry(session_id.clone()).or_default();
+            if status_lower == "running" {
+                entry.has_running = true;
+            } else if matches!(status_lower.as_str(), "completed" | "error" | "cancelled") {
+                let terminal_ms = completed_at.unwrap_or(*started_at);
+                entry.latest_terminal_ms = entry.latest_terminal_ms.max(terminal_ms);
+            }
+        }
+
+        for (session_id, turn_id, status, started_at, _) in records {
+            if self.subagent_sessions.contains(&session_id) {
+                continue;
+            }
+            let status_lower = status.trim().to_ascii_lowercase();
+            let key = format!("turn:{session_id}:{turn_id}:{status_lower}");
+            if !self.seen.insert(key) {
+                continue;
+            }
+            match status_lower.as_str() {
+                "running" if !self.initial_poll || self.is_fresh_for_bootstrap(started_at) => {
+                    self.emit_session_metadata(&session_id);
+                    self.events.push(StoreEvent {
+                        session: session_id,
+                        event: ParsedEvent::TaskStarted {
+                            started_at_ms: if started_at > 0 {
+                                started_at
+                            } else {
+                                self.now_ms
+                            },
+                        },
+                    });
+                }
+                "completed" | "error" | "cancelled"
+                    if !self.initial_poll
+                        && !self
+                            .turn_statuses
+                            .get(&session_id)
+                            .is_some_and(|session| session.has_running) =>
+                {
+                    self.completions.push(StoreEvent {
+                        session: session_id,
+                        event: ParsedEvent::Completed,
+                    });
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn poll_models(&mut self, connection: &Connection) -> bool {
+        let Ok(mut stmt) = connection.prepare(
+            "SELECT id, session_id, model_id, variant, status, started_at \
+         FROM model_usage ORDER BY started_at DESC LIMIT ?1",
+        ) else {
+            return false;
+        };
+        let Some(records) = read_records(&mut stmt, |row| {
+            let id = column_text_opt(row, "id").filter(|s| !s.is_empty())?;
+            let session_id = column_text_opt(row, "session_id").filter(|s| !s.is_empty())?;
+            let model_id = column_text_opt(row, "model_id").unwrap_or_default();
+            let variant = column_text_opt(row, "variant").unwrap_or_default();
+            let status = column_text_opt(row, "status").unwrap_or_default();
+            let started_at = column_text_opt(row, "started_at")
+                .and_then(|s| parse_ms(&s))
+                .unwrap_or(0);
+            Some((id, session_id, model_id, variant, status, started_at))
+        }) else {
+            return false;
+        };
+
+        for (id, session_id, model_id, variant, status, started_at) in records {
+            if self.subagent_sessions.contains(&session_id) {
+                continue;
+            }
+            let status_lower = status.trim().to_ascii_lowercase();
+            let key = format!("model:{id}:{status_lower}");
+            if !self.seen.insert(key) {
+                continue;
+            }
+            let agent = format_model_label(&model_id, &variant);
+            let thinking = status_lower == "running"
+                && (!self.initial_poll || self.is_fresh_for_bootstrap(started_at))
+                && !self.session_turn_is_closed(&session_id, started_at);
+            // Bootstrap emits metadata before the model. Live updates reverse that order.
+            if thinking && self.initial_poll {
+                self.emit_session_metadata(&session_id);
+            }
+            if let Some(agent) = agent {
+                self.emit_agent(&session_id, agent);
+            }
+            if thinking {
+                if !self.initial_poll {
+                    self.emit_session_metadata(&session_id);
+                }
+                self.events.push(StoreEvent {
+                    session: session_id,
+                    event: ParsedEvent::Thinking { reasoning: None },
+                });
+            }
+        }
+        true
+    }
+
+    fn emit_agent(&mut self, session_id: &str, agent: String) {
+        let prefix = format!("agent:{session_id}:");
+        let key = format!("{prefix}{agent}");
+        if !self.seen.contains(&key) {
+            self.seen.retain(|existing| !existing.starts_with(&prefix));
+            self.seen.insert(key);
+            self.events.push(StoreEvent {
+                session: session_id.to_string(),
+                event: ParsedEvent::AgentDetected { agent },
+            });
+        }
+    }
+
+    fn poll_tool_parts(&mut self, connection: &Connection) -> bool {
+        // `part` has no index on `time_updated`; scanning by `rowid DESC` uses the
+        // primary B-tree in O(LIMIT) (~0.2ms instead of a full multi-MB table scan)
+        // while falling back to `time_updated DESC` only for `WITHOUT ROWID` schemas.
+        let mut stmt = match connection.prepare(
+            "SELECT id, session_id, time_updated, data \
+         FROM part ORDER BY rowid DESC LIMIT ?1",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => {
+                let Ok(stmt) = connection.prepare(
+                    "SELECT id, session_id, time_updated, data \
+                 FROM part ORDER BY time_updated DESC LIMIT ?1",
+                ) else {
+                    return false;
+                };
+                stmt
+            }
+        };
+        let Some(mut records) = read_records(&mut stmt, |row| {
+            let id = column_text_opt(row, "id").filter(|s| !s.is_empty())?;
+            let session_id = column_text_opt(row, "session_id").filter(|s| !s.is_empty())?;
+            let updated_ms = column_text_opt(row, "time_updated")
+                .and_then(|s| parse_ms(&s))
+                .unwrap_or(0);
+            let data = column_json(row, 3)?;
+            Some((id, session_id, updated_ms, data))
+        }) else {
+            return false;
+        };
+        records.sort_by_key(|(_, _, updated_ms, _)| *updated_ms);
+
+        for (id, session_id, updated_ms, data) in records {
+            if self.subagent_sessions.contains(&session_id) {
+                continue;
+            }
+            let Some(part_type) = data.get("type").and_then(Value::as_str) else {
+                continue;
+            };
+            match part_type {
+                "tool" => {
+                    let Some(tool_name) = data.get("tool").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let state = data.get("state").and_then(Value::as_object);
+                    let status = state
+                        .and_then(|s| s.get("status"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let key = format!("part:{id}:{status}");
+                    if !self.seen.insert(key) {
+                        continue;
+                    }
+                    if self.initial_poll
+                        && (status != "running" || !self.is_fresh_for_bootstrap(updated_ms))
+                    {
+                        continue;
+                    }
+                    let call_id = data
+                        .get("callID")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&id)
+                        .to_string();
+                    match status.as_str() {
+                        "running" | "pending" => {
+                            if self.session_turn_is_closed(&session_id, updated_ms) {
+                                continue;
+                            }
+                            self.emit_session_metadata(&session_id);
+                            let input = state.and_then(|s| s.get("input"));
+                            let file = input.and_then(extract_file_basename);
+                            let label = classify_tool(tool_name, "");
+                            self.events.push(StoreEvent {
+                                session: session_id,
+                                event: ParsedEvent::TrackedToolStarted {
+                                    call_id,
+                                    activity: ToolActivity::with_file(label, file),
+                                },
+                            });
+                        }
+                        "completed" | "error" => {
+                            self.events.push(StoreEvent {
+                                session: session_id,
+                                event: ParsedEvent::TrackedToolFinished { call_id },
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                "step-start" => {
+                    let key = format!("part:{id}:step-start");
+                    if !self.seen.insert(key) || self.initial_poll {
+                        continue;
+                    }
+                    if self.session_turn_is_closed(&session_id, updated_ms) {
+                        continue;
+                    }
+                    self.emit_session_metadata(&session_id);
+                    self.events.push(StoreEvent {
+                        session: session_id,
+                        event: ParsedEvent::Thinking { reasoning: None },
+                    });
+                }
+                _ => {}
+            }
+        }
+        true
     }
 }
 
@@ -419,143 +454,6 @@ fn sanitize_short_label(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_string())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn poll_tool_parts(
-    connection: &Connection,
-    sessions: &HashMap<String, String>,
-    subagent_sessions: &HashSet<String>,
-    turn_statuses: &HashMap<String, SessionTurnStatus>,
-    seen: &mut HashSet<String>,
-    initial_poll: bool,
-    now_ms: i64,
-    out: &mut Vec<StoreEvent>,
-) -> bool {
-    // `part` has no index on `time_updated`; scanning by `rowid DESC` uses the
-    // primary B-tree in O(LIMIT) (~0.2ms instead of a full multi-MB table scan)
-    // while falling back to `time_updated DESC` only for `WITHOUT ROWID` schemas.
-    let mut stmt = match connection.prepare(
-        "SELECT id, session_id, time_updated, data \
-         FROM part ORDER BY rowid DESC LIMIT ?1",
-    ) {
-        Ok(stmt) => stmt,
-        Err(_) => {
-            let Ok(stmt) = connection.prepare(
-                "SELECT id, session_id, time_updated, data \
-                 FROM part ORDER BY time_updated DESC LIMIT ?1",
-            ) else {
-                return false;
-            };
-            stmt
-        }
-    };
-    let Ok(mut rows) = stmt.query([ROW_LIMIT]) else {
-        return false;
-    };
-    let mut records = Vec::new();
-    loop {
-        match rows.next() {
-            Ok(Some(row)) => {
-                let Some(id) = column_text_opt(row, "id").filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let Some(session_id) = column_text_opt(row, "session_id").filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let updated_ms = column_text_opt(row, "time_updated")
-                    .and_then(|s| parse_ms(&s))
-                    .unwrap_or(0);
-                let Some(data) = column_json(row, 3) else {
-                    continue;
-                };
-                records.push((id, session_id, updated_ms, data));
-            }
-            Ok(None) => break,
-            Err(_) => return false,
-        }
-    }
-    records.reverse();
-    records.sort_by_key(|(_, _, updated_ms, _)| *updated_ms);
-
-    for (id, session_id, updated_ms, data) in records {
-        if subagent_sessions.contains(&session_id) {
-            continue;
-        }
-        let Some(part_type) = data.get("type").and_then(Value::as_str) else {
-            continue;
-        };
-        match part_type {
-            "tool" => {
-                let Some(tool_name) = data.get("tool").and_then(Value::as_str) else {
-                    continue;
-                };
-                let state = data.get("state").and_then(Value::as_object);
-                let status = state
-                    .and_then(|s| s.get("status"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let key = format!("part:{id}:{status}");
-                if !seen.insert(key) {
-                    continue;
-                }
-                if initial_poll
-                    && (status != "running" || !is_fresh_for_bootstrap(updated_ms, now_ms))
-                {
-                    continue;
-                }
-                let call_id = data
-                    .get("callID")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&id)
-                    .to_string();
-                match status.as_str() {
-                    "running" | "pending" => {
-                        if session_turn_is_closed(turn_statuses, &session_id, updated_ms) {
-                            continue;
-                        }
-                        emit_session_metadata(&session_id, sessions, seen, out);
-                        let input = state.and_then(|s| s.get("input"));
-                        let file = input.and_then(extract_file_basename);
-                        let label = classify_tool(tool_name, "");
-                        out.push(StoreEvent {
-                            session: session_id,
-                            event: ParsedEvent::TrackedToolStarted {
-                                call_id,
-                                activity: ToolActivity::with_file(label, file),
-                            },
-                        });
-                    }
-                    "completed" | "error" => {
-                        out.push(StoreEvent {
-                            session: session_id,
-                            event: ParsedEvent::TrackedToolFinished { call_id },
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            "step-start" => {
-                let key = format!("part:{id}:step-start");
-                if !seen.insert(key) || initial_poll {
-                    continue;
-                }
-                if session_turn_is_closed(turn_statuses, &session_id, updated_ms) {
-                    continue;
-                }
-                emit_session_metadata(&session_id, sessions, seen, out);
-                out.push(StoreEvent {
-                    session: session_id,
-                    event: ParsedEvent::Thinking { reasoning: None },
-                });
-            }
-            _ => {}
-        }
-    }
-    true
 }
 
 fn parse_ms(raw: &str) -> Option<i64> {
