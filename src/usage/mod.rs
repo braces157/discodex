@@ -384,16 +384,7 @@ impl UsageScanner {
             last_saved_at_ms,
             archive_revision,
         };
-        aggregate_period(
-            &sessions,
-            period,
-            refreshed_at_ms,
-            prepared.scanned_files,
-            &prepared.pricing_checked_at,
-            &prepared.rates,
-            prepared.base_warnings,
-            archive,
-        )
+        aggregate_period(&sessions, period, refreshed_at_ms, &prepared, archive)
     }
 
     fn scan_all_periods_at(
@@ -657,34 +648,15 @@ fn build_bundle(
     archive: &ArchiveStatus,
     cancel: Option<&AtomicBool>,
 ) -> Option<UsageBundle> {
-    let periods = [
-        UsagePeriod::Last24h,
-        UsagePeriod::Week,
-        UsagePeriod::Month,
-        UsagePeriod::All,
-    ];
-    let mut snapshots = Vec::with_capacity(periods.len());
-    for period in periods {
-        if is_cancelled(cancel) {
-            return None;
-        }
-        snapshots.push(aggregate_period(
-            sessions,
-            period,
-            refreshed_at_ms,
-            prepared.scanned_files,
-            &prepared.pricing_checked_at,
-            &prepared.rates,
-            prepared.base_warnings.clone(),
-            archive.clone(),
-        ));
-    }
-    let mut iter = snapshots.into_iter();
+    let snapshot = |period| {
+        (!is_cancelled(cancel))
+            .then(|| aggregate_period(sessions, period, refreshed_at_ms, prepared, archive.clone()))
+    };
     Some(UsageBundle {
-        last_24h: iter.next().unwrap_or_default(),
-        week: iter.next().unwrap_or_default(),
-        month: iter.next().unwrap_or_default(),
-        all: iter.next().unwrap_or_default(),
+        last_24h: snapshot(UsagePeriod::Last24h)?,
+        week: snapshot(UsagePeriod::Week)?,
+        month: snapshot(UsagePeriod::Month)?,
+        all: snapshot(UsagePeriod::All)?,
         sources_fingerprint: prepared.sources_fingerprint.clone(),
     })
 }
