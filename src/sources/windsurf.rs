@@ -27,15 +27,17 @@ use crate::events::{
     ParsedEvent, ToolActivity, classify_tool, extract_file_basename, timestamp_ms,
 };
 
+enum PathKind {
+    File,
+    NoFile,
+}
+
 enum Step {
     UserTurn,
     Planner,
-    /// `file` marks the steps that work on a single file: only those may
-    /// publish the basename of a path. The path of a search or a directory
-    /// step names a folder, and a folder name is not published as a file.
     Tool {
         label: &'static str,
-        file: bool,
+        path_kind: PathKind,
     },
 }
 
@@ -77,11 +79,10 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
             events.push(ParsedEvent::TaskStarted { started_at_ms });
         }
         Step::Planner => events.push(ParsedEvent::Thinking { reasoning: None }),
-        Step::Tool { label, file } => {
-            let file = if file {
-                step_file_basename(record)
-            } else {
-                None
+        Step::Tool { label, path_kind } => {
+            let file = match path_kind {
+                PathKind::File => step_file_basename(record),
+                PathKind::NoFile => None,
             };
             events.push(ParsedEvent::ToolStarted {
                 activity: ToolActivity::with_file(label, file),
@@ -103,35 +104,35 @@ fn classify_step(step_type: &str) -> Option<Step> {
         "planner_response" => Some(Step::Planner),
         "run_command" => Some(Step::Tool {
             label: classify_tool("run_command", ""),
-            file: false,
+            path_kind: PathKind::NoFile,
         }),
         "code_action" | "write_to_file" => Some(Step::Tool {
             label: "Editing files",
-            file: true,
+            path_kind: PathKind::File,
         }),
         "view_file" | "view_content_chunk" => Some(Step::Tool {
             label: classify_tool("view_file", ""),
-            file: true,
+            path_kind: PathKind::File,
         }),
         "list_directory" => Some(Step::Tool {
             label: classify_tool("list_directory", ""),
-            file: false,
+            path_kind: PathKind::NoFile,
         }),
         "grep_search" | "grep_search_v2" | "find" => Some(Step::Tool {
             label: "Searching project",
-            file: false,
+            path_kind: PathKind::NoFile,
         }),
         "todo_list" => Some(Step::Tool {
             label: "Planning changes",
-            file: false,
+            path_kind: PathKind::NoFile,
         }),
         "mcp_tool" => Some(Step::Tool {
             label: "Using MCP tool",
-            file: false,
+            path_kind: PathKind::NoFile,
         }),
         "read_url_content" | "search_web" => Some(Step::Tool {
             label: "Browsing documentation",
-            file: false,
+            path_kind: PathKind::NoFile,
         }),
         _ => None,
     }

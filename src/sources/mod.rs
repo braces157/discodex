@@ -6,14 +6,17 @@
 //! activity label, a model id and timing. Prompts, assistant responses, tool
 //! arguments, tool output and full paths are never forwarded.
 //!
-//! Harnesses expose their activity in three different shapes, and each shape
-//! needs its own ingestion path:
+//! Each session store has its own ingestion path.
 //!
-//! - [`SessionStore::LogFiles`]: append-only, newline-delimited files that the
-//!   worker tails incrementally.
-//! - [`SessionStore::JsonFiles`]: a JSON document that is rewritten in place;
-//!   the worker re-reads it and reports only records it has not seen before.
-//! - [`SessionStore::Sqlite`]: a database that the worker polls for new rows.
+//! - [`LogFiles`](crate::provider::SessionStore::LogFiles) are append-only logs
+//!   that the worker tails one line at a time.
+//! - [`JsonFiles`](crate::provider::SessionStore::JsonFiles) are rewritten in place.
+//!   The worker reads each document again and reports new records.
+//! - [`JsonLineSnapshot`](crate::provider::SessionStore::JsonLineSnapshot) files
+//!   can contain a full conversation per line. The worker checks each snapshot
+//!   for new records.
+//! - [`Sqlite`](crate::provider::SessionStore::Sqlite) stores are databases
+//!   that the worker polls for new rows.
 
 pub mod aider;
 pub mod amp;
@@ -236,7 +239,10 @@ pub(crate) fn open_database(db: &Path) -> rusqlite::Result<rusqlite::Connection>
 }
 
 /// Read a column as text, regardless of the declared column type.
-pub(crate) fn column_text(row: &rusqlite::Row<'_>, index: usize) -> Option<String> {
+pub(crate) fn column_text(
+    row: &rusqlite::Row<'_>,
+    index: impl rusqlite::RowIndex,
+) -> Option<String> {
     match row.get_ref(index) {
         Ok(rusqlite::types::ValueRef::Text(bytes)) => {
             Some(String::from_utf8_lossy(bytes).to_string())
@@ -251,19 +257,18 @@ pub(crate) fn column_text(row: &rusqlite::Row<'_>, index: usize) -> Option<Strin
     }
 }
 
-pub(crate) fn column_text_opt(row: &rusqlite::Row<'_>, name: &str) -> Option<String> {
-    let index = row.as_ref().column_index(name).ok()?;
-    column_text(row, index)
-}
-
-pub(crate) fn column_json(row: &rusqlite::Row<'_>, index: usize) -> Option<Value> {
+pub(crate) fn column_json(
+    row: &rusqlite::Row<'_>,
+    index: impl rusqlite::RowIndex,
+) -> Option<Value> {
     let text = column_text(row, index)?;
     serde_json::from_str(&text).ok()
 }
 
-fn json_column(row: &rusqlite::Row<'_>, name: &str) -> Option<Value> {
-    let index = row.as_ref().column_index(name).ok()?;
-    column_json(row, index)
+use column_json as json_column;
+
+fn column_text_opt(row: &rusqlite::Row<'_>, name: &str) -> Option<String> {
+    column_text(row, name)
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ use serde_json::Value;
 
 #[cfg(test)]
 use super::open_database;
-use super::{StoreEvent, column_json, column_text_opt};
+use super::{StoreEvent, column_json, column_text};
 use crate::events::{
     ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
@@ -111,18 +111,18 @@ fn load_sessions(connection: &Connection) -> (HashMap<String, String>, HashSet<S
         return (map, subagents);
     };
     while let Ok(Some(row)) = rows.next() {
-        let Some(id) = column_text_opt(row, "id").filter(|s| !s.trim().is_empty()) else {
+        let Some(id) = column_text(row, "id").filter(|s| !s.trim().is_empty()) else {
             continue;
         };
-        if column_text_opt(row, "parent_id")
-            .or_else(|| column_text_opt(row, "parent_session_id"))
+        if column_text(row, "parent_id")
+            .or_else(|| column_text(row, "parent_session_id"))
             .is_some_and(|parent| !parent.trim().is_empty())
         {
             subagents.insert(id);
             continue;
         }
-        let cwd = column_text_opt(row, "directory")
-            .or_else(|| column_text_opt(row, "path"))
+        let cwd = column_text(row, "directory")
+            .or_else(|| column_text(row, "path"))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         if let Some(cwd) = cwd {
@@ -187,13 +187,13 @@ impl Poll<'_> {
             return false;
         };
         let Some(records) = read_records(&mut stmt, |row| {
-            let session_id = column_text_opt(row, "session_id").filter(|s| !s.is_empty())?;
-            let turn_id = column_text_opt(row, "turn_id").filter(|s| !s.is_empty())?;
-            let status = column_text_opt(row, "status")?;
-            let started_at = column_text_opt(row, "started_at")
+            let session_id = column_text(row, "session_id").filter(|s| !s.is_empty())?;
+            let turn_id = column_text(row, "turn_id").filter(|s| !s.is_empty())?;
+            let status = column_text(row, "status")?;
+            let started_at = column_text(row, "started_at")
                 .and_then(|s| parse_ms(&s))
                 .unwrap_or(0);
-            let completed_at = column_text_opt(row, "completed_at").and_then(|s| parse_ms(&s));
+            let completed_at = column_text(row, "completed_at").and_then(|s| parse_ms(&s));
             Some((session_id, turn_id, status, started_at, completed_at))
         }) else {
             return false;
@@ -259,12 +259,12 @@ impl Poll<'_> {
             return false;
         };
         let Some(records) = read_records(&mut stmt, |row| {
-            let id = column_text_opt(row, "id").filter(|s| !s.is_empty())?;
-            let session_id = column_text_opt(row, "session_id").filter(|s| !s.is_empty())?;
-            let model_id = column_text_opt(row, "model_id").unwrap_or_default();
-            let variant = column_text_opt(row, "variant").unwrap_or_default();
-            let status = column_text_opt(row, "status").unwrap_or_default();
-            let started_at = column_text_opt(row, "started_at")
+            let id = column_text(row, "id").filter(|s| !s.is_empty())?;
+            let session_id = column_text(row, "session_id").filter(|s| !s.is_empty())?;
+            let model_id = column_text(row, "model_id").unwrap_or_default();
+            let variant = column_text(row, "variant").unwrap_or_default();
+            let status = column_text(row, "status").unwrap_or_default();
+            let started_at = column_text(row, "started_at")
                 .and_then(|s| parse_ms(&s))
                 .unwrap_or(0);
             Some((id, session_id, model_id, variant, status, started_at))
@@ -285,26 +285,28 @@ impl Poll<'_> {
             let thinking = status_lower == "running"
                 && (!self.initial_poll || self.is_fresh_for_bootstrap(started_at))
                 && !self.session_turn_is_closed(&session_id, started_at);
-            if thinking && self.initial_poll {
+            if !thinking {
+                self.emit_agent(&session_id, agent);
+                continue;
+            }
+
+            if self.initial_poll {
+                self.emit_session_metadata(&session_id);
+                self.emit_agent(&session_id, agent);
+            } else {
+                self.emit_agent(&session_id, agent);
                 self.emit_session_metadata(&session_id);
             }
-            if let Some(agent) = agent {
-                self.emit_agent(&session_id, agent);
-            }
-            if thinking {
-                if !self.initial_poll {
-                    self.emit_session_metadata(&session_id);
-                }
-                self.events.push(StoreEvent {
-                    session: session_id,
-                    event: ParsedEvent::Thinking { reasoning: None },
-                });
-            }
+            self.events.push(StoreEvent {
+                session: session_id,
+                event: ParsedEvent::Thinking { reasoning: None },
+            });
         }
         true
     }
 
-    fn emit_agent(&mut self, session_id: &str, agent: String) {
+    fn emit_agent(&mut self, session_id: &str, agent: Option<String>) {
+        let Some(agent) = agent else { return };
         let prefix = format!("agent:{session_id}:");
         let key = format!("{prefix}{agent}");
         if !self.seen.contains(&key) {
@@ -337,9 +339,9 @@ impl Poll<'_> {
             }
         };
         let Some(mut records) = read_records(&mut stmt, |row| {
-            let id = column_text_opt(row, "id").filter(|s| !s.is_empty())?;
-            let session_id = column_text_opt(row, "session_id").filter(|s| !s.is_empty())?;
-            let updated_ms = column_text_opt(row, "time_updated")
+            let id = column_text(row, "id").filter(|s| !s.is_empty())?;
+            let session_id = column_text(row, "session_id").filter(|s| !s.is_empty())?;
+            let updated_ms = column_text(row, "time_updated")
                 .and_then(|s| parse_ms(&s))
                 .unwrap_or(0);
             let data = column_json(row, 3)?;

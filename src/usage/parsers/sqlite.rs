@@ -11,7 +11,7 @@ use super::{
     extract_project_from_fields, identity, label, number, parse_flexible_timestamp, push_record,
     resolve_project_from_path, timestamp_ms, usage_with_cache,
 };
-use crate::sources::column_text_opt;
+use crate::sources::{column_json, column_text};
 use crate::usage::{
     project::ProjectResolver,
     types::{Context, MAX_ZED_BLOB_BYTES, ParsedFile, Record, RecordKind, TokenUsage},
@@ -26,17 +26,17 @@ fn row_read_error(_: rusqlite::Error) -> io::Error {
 }
 
 fn column_id(row: &Row<'_>, name: &str) -> Option<String> {
-    let raw = column_text_opt(row, name)?;
+    let raw = column_text(row, name)?;
     let id = raw.trim();
     (!id.is_empty() && id.len() <= 256).then(|| id.to_owned())
 }
 
 fn column_u64(row: &Row<'_>, name: &str) -> Option<u64> {
-    column_text_opt(row, name)?.trim().parse().ok()
+    column_text(row, name)?.trim().parse().ok()
 }
 
 fn column_timestamp(row: &Row<'_>, name: &str) -> Option<i64> {
-    parse_flexible_timestamp(&column_text_opt(row, name)?)
+    parse_flexible_timestamp(&column_text(row, name)?)
 }
 
 fn append_record(
@@ -72,10 +72,10 @@ fn load_projects(conn: &Connection, parsed: &mut ParsedFile, queries: &[&str]) {
             continue;
         };
         while let Ok(Some(row)) = rows.next() {
-            if let Some(sid) = column_text_opt(row, "id")
-                && let Some(dir) = column_text_opt(row, "directory")
-                    .or_else(|| column_text_opt(row, "cwd"))
-                    .or_else(|| column_text_opt(row, "workspace_path"))
+            if let Some(sid) = column_text(row, "id")
+                && let Some(dir) = column_text(row, "directory")
+                    .or_else(|| column_text(row, "cwd"))
+                    .or_else(|| column_text(row, "workspace_path"))
             {
                 parsed.record_project_label(sid.trim(), resolver.resolve(&dir));
             }
@@ -117,18 +117,15 @@ pub(super) fn parse_opencode_db(path: &Path, provider: &str) -> io::Result<Parse
             if seen_ids.contains(&msg_id) {
                 continue;
             }
-            let Some(data_str) = column_text_opt(row, "data") else {
-                continue;
-            };
-            let Ok(data) = serde_json::from_str::<Value>(&data_str) else {
+            let Some(data) = column_json(row, "data") else {
                 continue;
             };
             if !is_v2 && data["role"].as_str() != Some("assistant") {
                 continue;
             }
-            let session_id = column_text_opt(row, "session_id")
-                .or_else(|| column_text_opt(row, "aggregate_id"))
-                .or_else(|| column_text_opt(row, "sessionID"))
+            let session_id = column_text(row, "session_id")
+                .or_else(|| column_text(row, "aggregate_id"))
+                .or_else(|| column_text(row, "sessionID"))
                 .or_else(|| data["sessionID"].as_str().map(str::to_owned))
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty() && s.len() <= 256);
@@ -281,7 +278,7 @@ pub(super) fn parse_zed_db(path: &Path) -> io::Result<ParsedFile> {
             Ok(rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b)) => b,
             _ => continue,
         };
-        let data_type = column_text_opt(row, "data_type");
+        let data_type = column_text(row, "data_type");
         let Some(snapshot) = zed_decode_snapshot(data_type.as_deref(), data) else {
             continue;
         };
@@ -373,8 +370,8 @@ pub(super) fn parse_crush_db(path: &Path) -> io::Result<ParsedFile> {
     {
         while let Some(row) = rows.next().map_err(row_read_error)?
         {
-            if let Some(sid) = column_text_opt(row, "session_id")
-                && let Some(model) = column_text_opt(row, "model")
+            if let Some(sid) = column_text(row, "session_id")
+                && let Some(model) = column_text(row, "model")
             {
                 let m = label(&Value::String(model), 128);
                 if !m.is_empty() {
@@ -409,9 +406,9 @@ pub(super) fn parse_crush_db(path: &Path) -> io::Result<ParsedFile> {
         let Some(session) = column_id(row, "id") else {
             continue;
         };
-        let proj = column_text_opt(row, "working_dir")
-            .or_else(|| column_text_opt(row, "directory"))
-            .or_else(|| column_text_opt(row, "cwd"))
+        let proj = column_text(row, "working_dir")
+            .or_else(|| column_text(row, "directory"))
+            .or_else(|| column_text(row, "cwd"))
             .and_then(|raw| resolver.resolve(&raw))
             .or_else(|| fallback_crush_project.clone());
         parsed.record_project_label(&session, proj);
@@ -420,8 +417,8 @@ pub(super) fn parse_crush_db(path: &Path) -> io::Result<ParsedFile> {
         if prompt.unwrap_or(0) == 0 && completion.unwrap_or(0) == 0 {
             continue;
         }
-        let time = column_text_opt(row, "updated_at")
-            .or_else(|| column_text_opt(row, "created_at"))
+        let time = column_text(row, "updated_at")
+            .or_else(|| column_text(row, "created_at"))
             .and_then(|s| parse_flexible_timestamp(&s))
             .unwrap_or(0);
         let model = session_models
@@ -456,7 +453,7 @@ pub(super) fn parse_crush_db(path: &Path) -> io::Result<ParsedFile> {
 }
 
 fn lowercase_label(row: &Row<'_>, column: &str, max: usize) -> String {
-    let raw = column_text_opt(row, column).unwrap_or_default();
+    let raw = column_text(row, column).unwrap_or_default();
     label(&Value::String(raw.to_ascii_lowercase()), max)
 }
 
