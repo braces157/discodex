@@ -1,7 +1,8 @@
 use super::{
     HUD_BAR_H, HUD_BAR_TOP, HUD_COMPACT_H, HUD_COMPACT_WIN_H, HUD_EXPANDED_W, HUD_MAX_EXPANDED_H,
-    HUD_MAX_VISIBLE_AGENTS, HUD_RESTING_WIN_H, HUD_TOP_HIDDEN_Y, HUD_TOP_REST_Y, HUD_WINDOW_W,
-    HudAgentRow, HudKind, HudMode, HudMonitor, HudView,
+    HUD_MAX_RECENT_ITEMS, HUD_MAX_VISIBLE_AGENTS, HUD_RESTING_WIN_H, HUD_TOP_HIDDEN_Y,
+    HUD_TOP_REST_Y, HUD_WINDOW_W, HudAgentRow, HudHeader, HudMode, HudMonitor, HudRecentItem,
+    HudView,
 };
 use crate::dashboard::window::position_hud_window;
 use gpui::Context;
@@ -10,20 +11,6 @@ use std::collections::BTreeSet;
 impl HudView {
     pub(super) fn compact_target_width(&self) -> f32 {
         estimate_compact_width(&self.rows, self.today_cost_usd)
-    }
-
-    fn expanded_target_height(&self) -> f32 {
-        if self.rows.is_empty() && !self.recent_history.is_empty() {
-            let count = self.recent_history.len().min(3) as f32;
-            let header_h = 54.0;
-            let list_pad = 8.0;
-            let row_h = 51.0;
-            let gaps = (count - 1.0).max(0.0) * 2.0;
-            let footer_h = 35.0;
-            return (header_h + list_pad + count * row_h + gaps + footer_h)
-                .clamp(146.0, HUD_MAX_EXPANDED_H);
-        }
-        estimate_expanded_height(&self.rows, &self.expanded_steps)
     }
 
     pub(super) fn sync_targets(&mut self, cx: &mut Context<Self>) {
@@ -41,7 +28,11 @@ impl HudView {
                 self.ensure_window_state(HUD_COMPACT_WIN_H, false, cx);
             }
             HudMode::Expanded => {
-                let target_h = self.expanded_target_height();
+                let target_h = estimate_expanded_height(
+                    &self.rows,
+                    &self.recent_history,
+                    &self.expanded_steps,
+                );
                 self.slide_y.set_target(HUD_TOP_REST_Y);
                 self.island_w.set_target(HUD_EXPANDED_W);
                 self.island_h.set_target(target_h);
@@ -103,13 +94,24 @@ pub(super) fn estimate_compact_width(rows: &[HudAgentRow], today_cost_usd: Optio
 
 pub(super) fn estimate_expanded_height(
     rows: &[HudAgentRow],
+    history: &[HudRecentItem],
     expanded_steps: &BTreeSet<String>,
 ) -> f32 {
-    let has_sub = rows.iter().any(|r| r.kind == HudKind::Input)
-        || (rows.iter().any(|r| {
-            r.kind != HudKind::Done && r.kind != HudKind::Idle && r.kind != HudKind::Waiting
-        }) && rows.iter().any(|r| r.kind == HudKind::Waiting));
-    let header_h: f32 = if has_sub { 54.0 } else { 46.0 };
+    let header = HudHeader::new(rows, history);
+    let header_h: f32 = if header.subtitle.is_some() {
+        54.0
+    } else {
+        46.0
+    };
+    if rows.is_empty() && !history.is_empty() {
+        let count = history.len().min(HUD_MAX_RECENT_ITEMS) as f32;
+        let list_pad = 8.0;
+        let row_h = 51.0;
+        let gaps = (count - 1.0).max(0.0) * 2.0;
+        let footer_h = 35.0;
+        return (header_h + list_pad + count * row_h + gaps + footer_h)
+            .clamp(146.0, HUD_MAX_EXPANDED_H);
+    }
     if rows.is_empty() {
         return (header_h + 158.0).clamp(196.0, HUD_MAX_EXPANDED_H);
     }

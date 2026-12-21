@@ -1,7 +1,7 @@
 use super::{
-    COLOR_INPUT, COLOR_INPUT_TEXT, COLOR_RUN, COLOR_WAITING, HUD_BG, HUD_DIVIDER,
+    COLOR_INPUT, COLOR_INPUT_TEXT, COLOR_RUN, HUD_BG, HUD_DIVIDER, HUD_MAX_RECENT_ITEMS,
     HUD_MAX_VISIBLE_AGENTS, HUD_PILL_BG, HUD_PILL_HOVER, HUD_STEPS_BG, HUD_TEXT_MUTED,
-    HUD_TEXT_PRIMARY, HUD_TEXT_SECONDARY, HudAgentRow, HudKind, HudView,
+    HUD_TEXT_PRIMARY, HUD_TEXT_SECONDARY, HudAgentRow, HudHeader, HudKind, HudView,
     indicators::{render_state_indicator, render_step_progress_ring},
 };
 use crate::dashboard::{
@@ -66,48 +66,8 @@ impl HudView {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let working_count = self
-            .rows
-            .iter()
-            .filter(|r| {
-                r.kind != HudKind::Done && r.kind != HudKind::Idle && r.kind != HudKind::Waiting
-            })
-            .count();
-        let passive_waiting_count = self
-            .rows
-            .iter()
-            .filter(|r| r.kind == HudKind::Waiting)
-            .count();
-        let waiting_count = self
-            .rows
-            .iter()
-            .filter(|r| r.kind == HudKind::Input)
-            .count();
-        let header_title = if working_count == 1 {
-            "1 agent working".to_string()
-        } else if working_count > 1 {
-            format!("{working_count} agents working")
-        } else if passive_waiting_count == 1 {
-            "1 agent waiting".to_string()
-        } else if passive_waiting_count > 1 {
-            format!("{passive_waiting_count} agents waiting")
-        } else if !self.rows.is_empty() {
-            "Recently finished".to_string()
-        } else if !self.recent_history.is_empty() {
-            "Recent history".to_string()
-        } else {
-            "No active agents".to_string()
-        };
-
-        let header_sub: Option<(String, u32)> = if waiting_count > 0 {
-            Some((format!("{waiting_count} waiting on you"), COLOR_INPUT_TEXT))
-        } else if working_count > 0 && passive_waiting_count > 0 {
-            Some((format!("{passive_waiting_count} waiting"), COLOR_WAITING))
-        } else if self.rows.is_empty() && !self.recent_history.is_empty() {
-            Some(("No active runs".to_string(), HUD_TEXT_MUTED))
-        } else {
-            None
-        };
+        let header = HudHeader::new(&self.rows, &self.recent_history);
+        let sub_color = header.subtitle_color;
 
         div()
             .w_full()
@@ -137,9 +97,9 @@ impl HudView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(HUD_TEXT_PRIMARY))
                             .truncate()
-                            .child(header_title),
+                            .child(header.title),
                     )
-                    .when_some(header_sub, |d, (sub_text, sub_color)| {
+                    .when_some(header.subtitle, |d, sub_text| {
                         d.child(
                             div()
                                 .text_size(px(12.))
@@ -224,7 +184,12 @@ impl HudView {
     fn render_recent(&self, cx: &mut Context<Self>) -> AnyElement {
         let now_ms = crate::now_ms();
         let mut hist_col = row_list();
-        for (idx, item) in self.recent_history.iter().take(3).enumerate() {
+        for (idx, item) in self
+            .recent_history
+            .iter()
+            .take(HUD_MAX_RECENT_ITEMS)
+            .enumerate()
+        {
             let rel = format_relative_time(item.last_seen_ms, now_ms);
             let meta_line = if item.subline.is_empty() {
                 item.provider_name.clone()

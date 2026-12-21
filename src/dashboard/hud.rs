@@ -68,6 +68,7 @@ const HUD_SUPPRESS_ONSET_MS: i64 = 200;
 const HUD_RESTING_TICK_MS: u64 = 100;
 const HUD_RESTING_PULSE_MS: u64 = 200;
 const HUD_MAX_VISIBLE_AGENTS: usize = 6;
+const HUD_MAX_RECENT_ITEMS: usize = 3;
 const HUD_MAX_EXPANDED_H: f32 = 540.0;
 
 const HUD_BG: u32 = 0x0E0E11;
@@ -147,6 +148,62 @@ struct HudRecentItem {
     project: String,
     subline: String,
     last_seen_ms: i64,
+}
+
+struct HudHeader {
+    title: String,
+    subtitle: Option<String>,
+    subtitle_color: u32,
+}
+
+impl HudHeader {
+    fn new(rows: &[HudAgentRow], history: &[HudRecentItem]) -> Self {
+        let mut working = 0;
+        let mut waiting = 0;
+        let mut needs_input = 0;
+        for row in rows {
+            match row.kind {
+                HudKind::Input => {
+                    working += 1;
+                    needs_input += 1;
+                }
+                HudKind::Run | HudKind::Plan => working += 1,
+                HudKind::Waiting => waiting += 1,
+                HudKind::Done | HudKind::Idle => {}
+            }
+        }
+        let recent = rows.is_empty() && !history.is_empty();
+        let title = if working == 1 {
+            "1 agent working".into()
+        } else if working > 1 {
+            format!("{working} agents working")
+        } else if waiting == 1 {
+            "1 agent waiting".into()
+        } else if waiting > 1 {
+            format!("{waiting} agents waiting")
+        } else if !rows.is_empty() {
+            "Recently finished".into()
+        } else if recent {
+            "Recent history".into()
+        } else {
+            "No active agents".into()
+        };
+        let (subtitle, subtitle_color) = if needs_input > 0 {
+            (
+                Some(format!("{needs_input} waiting on you")),
+                COLOR_INPUT_TEXT,
+            )
+        } else if working > 0 && waiting > 0 {
+            (Some(format!("{waiting} waiting")), COLOR_WAITING)
+        } else {
+            (recent.then(|| "No active runs".into()), HUD_TEXT_MUTED)
+        };
+        Self {
+            title,
+            subtitle,
+            subtitle_color,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -541,13 +598,7 @@ impl HudView {
         self.rows.retain(|row| row.kind != HudKind::Done);
         self.dwell_progress = 0.0;
         self.lip_w.snap_to(HUD_BAR_W);
-        self.dwell.tick(
-            false,
-            false,
-            true,
-            crate::now_ms(),
-            self.hud_settings.hover_delay_ms,
-        );
+        self.dwell.disarm_until_exit();
         self.sync_targets(cx);
     }
 
@@ -710,7 +761,6 @@ impl HudView {
         let triggered = self.dwell.tick(
             in_zone,
             dwell_suppressed,
-            false,
             now_ms,
             self.hud_settings.hover_delay_ms,
         );
@@ -914,6 +964,75 @@ mod tests {
     }
 
     #[test]
+    fn expanded_header_tracks_input_and_passive_waiting() {
+        let snap = LiveAgentSnapshot {
+            updated_at_ms: 10_000,
+            active: vec![
+                sample_entry("wait", "Waiting", vec![]),
+                sample_entry("run", "Running tools", vec![]),
+                sample_entry("input", "Needs input", vec![]),
+            ],
+            recent_completed: vec![],
+        };
+        let rows = build_hud_rows(&snap, 10_000, false);
+        let header = HudHeader::new(&rows, &[]);
+        assert_eq!(header.title, "2 agents working");
+        assert_eq!(header.subtitle.as_deref(), Some("1 waiting on you"));
+        assert_eq!(header.subtitle_color, COLOR_INPUT_TEXT);
+
+        let active = &rows[1..];
+        let header = HudHeader::new(active, &[]);
+        assert_eq!(header.title, "1 agent working");
+        assert_eq!(header.subtitle.as_deref(), Some("1 waiting"));
+        assert_eq!(header.subtitle_color, COLOR_WAITING);
+        assert_eq!(
+            estimate_expanded_height(active, &[], &BTreeSet::new()),
+            168.0
+        );
+
+        let waiting = &rows[2..];
+        let header = HudHeader::new(waiting, &[]);
+        assert_eq!(header.title, "1 agent waiting");
+        assert!(header.subtitle.is_none());
+        assert_eq!(
+            estimate_expanded_height(waiting, &[], &BTreeSet::new()),
+            107.0
+        );
+    }
+
+    #[test]
+    fn recent_history_keeps_the_latest_per_provider_project_within_one_minute() {
+        let item = |provider: &str, project: &str, last_seen_ms| HudRecentItem {
+            provider_slug: provider.into(),
+            provider_name: provider.into(),
+            project: project.into(),
+            subline: String::new(),
+            last_seen_ms,
+        };
+        let recent = merge_recent_history(
+            None,
+            &[
+                item("t3", "api", 60_001),
+                item("t3", "api", 120_000),
+                item("codex", "api", 119_000),
+                item("t3", "api", 60_000),
+            ],
+        );
+        assert_eq!(
+            recent.iter().map(|i| i.last_seen_ms).collect::<Vec<_>>(),
+            [120_000, 119_000, 60_000]
+        );
+        let header = HudHeader::new(&[], &recent);
+        assert_eq!(header.title, "Recent history");
+        assert_eq!(header.subtitle.as_deref(), Some("No active runs"));
+        assert_eq!(header.subtitle_color, HUD_TEXT_MUTED);
+        assert_eq!(
+            estimate_expanded_height(&[], &recent, &BTreeSet::new()),
+            254.0
+        );
+    }
+
+    #[test]
     fn expanded_height_grows_when_steps_checklist_opens() {
         let steps = vec![
             StepItem {
@@ -931,10 +1050,10 @@ mod tests {
             recent_completed: vec![],
         };
         let rows = build_hud_rows(&snap, 10_000, false);
-        let collapsed_h = estimate_expanded_height(&rows, &BTreeSet::new());
+        let collapsed_h = estimate_expanded_height(&rows, &[], &BTreeSet::new());
         let mut expanded = BTreeSet::new();
         expanded.insert("run-1".to_string());
-        let open_h = estimate_expanded_height(&rows, &expanded);
+        let open_h = estimate_expanded_height(&rows, &[], &expanded);
         assert!(open_h > collapsed_h + 40.0);
     }
 }

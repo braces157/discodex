@@ -1,6 +1,6 @@
 use super::{
-    HUD_MAX_VISIBLE_AGENTS, HUD_RECENT_DONE_WINDOW_MS, HudAgentRow, HudKind, HudMode,
-    HudRecentItem, HudView,
+    HUD_MAX_RECENT_ITEMS, HUD_MAX_VISIBLE_AGENTS, HUD_RECENT_DONE_WINDOW_MS, HudAgentRow, HudKind,
+    HudMode, HudRecentItem, HudView,
 };
 use crate::dashboard::{format::format_cost, theme::provider_display};
 use crate::{
@@ -224,6 +224,14 @@ pub(super) fn extract_usage_cost_and_recent(
     (cost, recent)
 }
 
+impl HudRecentItem {
+    fn same_provider_project_within_minute(&self, other: &Self) -> bool {
+        self.provider_slug == other.provider_slug
+            && self.project == other.project
+            && self.last_seen_ms.abs_diff(other.last_seen_ms) < 60_000
+    }
+}
+
 pub(super) fn merge_recent_history(
     live_snap: Option<&LiveAgentSnapshot>,
     usage_recent: &[HudRecentItem],
@@ -255,16 +263,15 @@ pub(super) fn merge_recent_history(
     recent.sort_by_key(|b| std::cmp::Reverse(b.last_seen_ms));
     let mut deduped: Vec<HudRecentItem> = Vec::new();
     for item in recent {
-        let dup = deduped.iter().any(|existing| {
-            existing.provider_slug == item.provider_slug
-                && existing.project == item.project
-                && existing.last_seen_ms.abs_diff(item.last_seen_ms) < 60_000
-        });
-        if !dup {
-            deduped.push(item);
-            if deduped.len() >= 3 {
-                break;
-            }
+        if deduped
+            .iter()
+            .any(|existing| existing.same_provider_project_within_minute(&item))
+        {
+            continue;
+        }
+        deduped.push(item);
+        if deduped.len() >= HUD_MAX_RECENT_ITEMS {
+            break;
         }
     }
 

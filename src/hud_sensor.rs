@@ -45,7 +45,7 @@ impl SharedHudConfig {
     }
 }
 
-/// Handle to the background HUD supervisor owned by `worker_loop`.
+/// Handle to the background HUD supervisor owned by `Worker`.
 pub struct HudSensor {
     shared: Arc<SharedHudConfig>,
     thread: Option<JoinHandle<()>>,
@@ -252,19 +252,18 @@ impl EdgeDwellTracker {
         (now_ms.saturating_sub(start).max(0) as f32 / threshold).clamp(0.0, 1.0)
     }
 
+    pub(crate) fn disarm_until_exit(&mut self) {
+        self.dwell_start_ms = None;
+        self.armed = false;
+    }
+
     pub(crate) fn tick(
         &mut self,
         in_hot_zone: bool,
         suppressed: bool,
-        hud_open: bool,
         now_ms: i64,
         delay_ms: u64,
     ) -> bool {
-        if hud_open {
-            self.dwell_start_ms = None;
-            self.armed = false;
-            return false;
-        }
         if suppressed {
             self.dwell_start_ms = None;
             return false;
@@ -282,8 +281,7 @@ impl EdgeDwellTracker {
         if now_ms.saturating_sub(start) >= threshold
             && now_ms.saturating_sub(self.last_trigger_ms) >= RETRIGGER_COOLDOWN_MS
         {
-            self.armed = false;
-            self.dwell_start_ms = None;
+            self.disarm_until_exit();
             self.last_trigger_ms = now_ms;
             return true;
         }
@@ -329,35 +327,42 @@ mod tests {
     #[test]
     fn dwell_ignores_flybys_and_requires_exit_before_rearm() {
         let mut tracker = EdgeDwellTracker::new();
-        assert!(!tracker.tick(true, false, false, 1_000, 480));
-        assert!(!tracker.tick(true, false, false, 1_300, 480));
+        assert!(!tracker.tick(true, false, 1_000, 480));
+        assert!(!tracker.tick(true, false, 1_300, 480));
         assert!(tracker.progress(1_300, 480) > 0.5);
-        assert!(!tracker.tick(false, false, false, 1_350, 480));
+        assert!(!tracker.tick(false, false, 1_350, 480));
         assert_eq!(tracker.progress(1_350, 480), 0.0);
 
-        assert!(!tracker.tick(true, false, false, 2_000, 480));
-        assert!(!tracker.tick(true, false, false, 2_479, 480));
-        assert!(tracker.tick(true, false, false, 2_480, 480));
+        assert!(!tracker.tick(true, false, 2_000, 480));
+        assert!(!tracker.tick(true, false, 2_479, 480));
+        assert!(tracker.tick(true, false, 2_480, 480));
 
-        assert!(!tracker.tick(true, false, false, 4_000, 480));
+        assert!(!tracker.tick(true, false, 4_000, 480));
 
-        assert!(!tracker.tick(false, false, false, 4_100, 480));
-        assert!(!tracker.tick(true, false, false, 4_200, 480));
-        assert!(tracker.tick(true, false, false, 4_680, 480));
+        assert!(!tracker.tick(false, false, 4_100, 480));
+        assert!(!tracker.tick(true, false, 4_200, 480));
+        assert!(tracker.tick(true, false, 4_680, 480));
     }
 
     #[test]
-    fn suppression_and_open_hud_prevent_triggers() {
+    fn suppression_resets_dwell_time() {
         let mut tracker = EdgeDwellTracker::new();
-        assert!(!tracker.tick(true, false, false, 1_000, 480));
-        assert!(!tracker.tick(true, true, false, 1_400, 480));
-        assert!(!tracker.tick(true, false, false, 1_600, 480));
-        assert!(tracker.tick(true, false, false, 2_080, 480));
+        assert!(!tracker.tick(true, false, 1_000, 480));
+        assert!(!tracker.tick(true, true, 1_400, 480));
+        assert!(!tracker.tick(true, false, 1_600, 480));
+        assert!(tracker.tick(true, false, 2_080, 480));
+    }
 
-        assert!(!tracker.tick(true, false, true, 5_000, 480));
-        assert!(!tracker.tick(true, false, false, 6_000, 480));
-        assert!(!tracker.tick(false, false, false, 6_100, 480));
-        assert!(!tracker.tick(true, false, false, 6_200, 480));
-        assert!(tracker.tick(true, false, false, 6_680, 480));
+    #[test]
+    fn disarming_clears_progress_and_requires_exit_before_another_dwell() {
+        let mut tracker = EdgeDwellTracker::new();
+        assert!(!tracker.tick(true, false, 4_500, 480));
+        tracker.disarm_until_exit();
+        assert_eq!(tracker.progress(5_000, 480), 0.0);
+        assert!(!tracker.tick(true, false, 5_000, 480));
+        assert!(!tracker.tick(true, false, 6_000, 480));
+        assert!(!tracker.tick(false, false, 6_100, 480));
+        assert!(!tracker.tick(true, false, 6_200, 480));
+        assert!(tracker.tick(true, false, 6_680, 480));
     }
 }
