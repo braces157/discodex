@@ -28,7 +28,7 @@ mod watcher;
 use std::{
     collections::HashMap,
     ops::ControlFlow,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{SystemTime, UNIX_EPOCH},
@@ -37,11 +37,11 @@ use std::{
 use config::AppConfig;
 use discord::{DiscordPublisher, PresenceSnapshot};
 use ingestion::Ingestion;
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use provider::{Provider, SessionSource};
 use scheduling::{SESSION_ACTIVE_TIMEOUT_MS, Schedule};
 use state::ActivityState;
 use tray::TrayStatus;
+use watcher::Watches;
 
 #[derive(Debug)]
 enum WorkerEvent {
@@ -403,77 +403,6 @@ fn sync_start_with_windows(enabled: bool) {
     }
 }
 
-struct Watches {
-    watcher: Option<RecommendedWatcher>,
-    status: HashMap<PathBuf, Result<(), String>>,
-    pending_usage: Vec<PathBuf>,
-}
-
-impl Watches {
-    fn start(tx: mpsc::Sender<WorkerEvent>, config_path: &Path, ingestion: &mut Ingestion) -> Self {
-        let watcher = RecommendedWatcher::new(
-            move |result: notify::Result<notify::Event>| {
-                if let Ok(event) = result
-                    && !event.paths.is_empty()
-                {
-                    let _ = tx.send(WorkerEvent::Paths(event.paths));
-                }
-            },
-            notify::Config::default(),
-        )
-        .ok();
-
-        let mut watches = Self {
-            watcher,
-            status: HashMap::new(),
-            pending_usage: usage::extra_usage_watch_roots(ingestion.sources()),
-        };
-        if watches.watcher.is_none() {
-            for source in ingestion.sources() {
-                watches.status.insert(
-                    source.root.clone(),
-                    Err("Filesystem watcher unavailable".to_string()),
-                );
-            }
-            return watches;
-        }
-        watches.register_roots(ingestion, false);
-        if let (Some(watcher), Some(parent)) = (&mut watches.watcher, config_path.parent()) {
-            let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
-        }
-        watches
-    }
-
-    fn register_roots(&mut self, ingestion: &mut Ingestion, retry: bool) {
-        let Some(watcher) = &mut self.watcher else {
-            return;
-        };
-        let mut newly_watched = Vec::new();
-        for source in ingestion.sources() {
-            // Recursive watches would include Aider working trees and T3's browser caches.
-            if matches!(source.provider, Provider::Aider | Provider::T3Code)
-                || !source.root.exists()
-                || (retry && matches!(self.status.get(&source.root), Some(Ok(()))))
-            {
-                continue;
-            }
-            let result = watcher
-                .watch(&source.root, RecursiveMode::Recursive)
-                .map_err(|_| "Could not subscribe to filesystem changes".to_string());
-            if result.is_ok() {
-                newly_watched.push(source.root.clone());
-            }
-            self.status.insert(source.root.clone(), result);
-        }
-        for root in newly_watched {
-            ingestion.mark_watched_root(&root);
-        }
-        self.pending_usage.retain(|root| {
-            !root.exists() || watcher.watch(root, RecursiveMode::Recursive).is_err()
-        });
-    }
-}
-
 struct Worker {
     config: AppConfig,
     config_path: PathBuf,
@@ -617,7 +546,11 @@ impl Worker {
             self.ingestion.poll_aider(&mut self.activity);
         }
 
-        watches.register_roots(&mut self.ingestion, true);
+        watches.register_roots(&mut self.ingestion);
+        self.prune_deleted_then_expire_sessions(now);
+    }
+
+    fn prune_deleted_then_expire_sessions(&mut self, now: i64) {
         self.ingestion
             .prune_deleted_log_sessions(&mut self.activity);
         self.activity.expire_terminal_candidates(now);
