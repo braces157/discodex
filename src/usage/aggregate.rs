@@ -566,7 +566,7 @@ impl CodexCounters {
         last: Option<TokenUsage>,
         warnings: &mut BTreeSet<String>,
     ) -> Option<TokenUsage> {
-        let usage = if let Some(total) = total.filter(|t| t.any()) {
+        if let Some(total) = total.filter(|t| t.any()) {
             if let Some(last) = last {
                 self.seen_last.insert((record.time, last));
             }
@@ -583,18 +583,15 @@ impl CodexCounters {
                 None => total,
             };
             self.previous = Some(total);
-            usage
-        } else if let Some(last) = last {
-            if record.time == 0 || !self.seen_last.insert((record.time, last)) {
-                warnings.insert("codex last-request usage without a distinct timestamp could not be deduplicated safely.".to_owned());
-                return None;
-            }
-            self.previous = Some(self.previous.map_or(last, |before| before.add(last)));
-            last
-        } else {
+            return Some(usage);
+        }
+        let last = last?;
+        if record.time == 0 || !self.seen_last.insert((record.time, last)) {
+            warnings.insert("codex last-request usage without a distinct timestamp could not be deduplicated safely.".to_owned());
             return None;
-        };
-        Some(usage)
+        }
+        self.previous = Some(self.previous.map_or(last, |before| before.add(last)));
+        Some(last)
     }
 }
 
