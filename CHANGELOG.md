@@ -2,6 +2,31 @@
 
 All notable user-facing changes to Discodex are documented here.
 
+## 0.4.0 - 2026-12-22
+
+### Added
+
+- Top-edge **Dynamic Island HUD** (`--hud` and tray toggle) with a slim click-through resting bar, VSync-spring expand/collapse, `Needs input` approval-wait indicators, passive waiting state tracking (T3 Code PR watches and Antigravity), auto-peek alerts with optional chime, click-to-focus, and automatic hiding during fullscreen apps and window drags.
+- 15 selectable color themes (`T` picker with live hover preview and tray submenu) paired with animated pixel pets in compact and expanded HUD popups, plus independent `Match theme`, per-pet override, and `Off` controls.
+- Resizable desktop **Workbench** (`--workbench`), **Live Agents** (`--live`) with step checklists, recent completions, and Windows tray balloon notifications, **Budgets & Plan ROI** (`--budgets`) with daily/weekly/monthly soft caps, 30-day forecasts, and subscription comparisons, and headless JSON CLI output (`--stats`, `--live --json`, `--projects --json`, `--sessions --json`).
+- Local SQLite usage index (`%APPDATA%\Discodex\discodex.db`), **Projects** (`--projects`) with worktree rollup, **Sessions** (`--sessions`) with expandable telemetry drawers, and manual `Save` / `Purge` archive snapshots that survive harness log rotation.
+- Dual Discord Rich Presence (`1 App` / `2 Apps`) and visual **Presence Priority** controls (`--presence`) across all 32 providers.
+- Rich session tracking and usage support for **T3 Code**, **ZCode**, and expanded **DeepSeek Harness v4** (bringing coverage to 43 provider targets across 32 providers and 17 usage harnesses).
+- Official Standard API base-rate pricing entries for `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-5.5`, `gemini-helium`, DeepSeek v4, and GLM models.
+
+### Changed
+
+- Overhauled GPUI charts with a monochrome Zinc palette, `Area`/`Bar`/`Dots` modes, drag-to-compare range inspection, rolling `Last 24h` window, and preserved known spend (`*` partial indicator) on mixed priced/unpriced buckets.
+- Reduced idle CPU and disk I/O by caching HUD file reads by stamp, slowing resting ticks, pruning discovery walks, short-circuiting unchanged cache writes, gating SQLite polling, and scanning newest usage sources first with large streaming JSONL support.
+- Refreshed the app icon and Beacon brand assets and launched the interactive Discodex console website.
+- Consolidated provider metadata, source adapters, usage aggregation, worker orchestration, and HUD modules across the codebase.
+
+### Fixed
+
+- Recovered the tray and HUD automatically after Windows sleep/wake, guarded GPUI resize extents, and debounced resting suppression.
+- Suppressed subagent notifications and duplicate T3 Code, DeepSeek, and Codex presence updates, prevented intermediate completion alerts during queued T3 Code PR watches, and added `SlotThrottle` for Discord presence updates.
+- Preserved Codex forked subagent session identity, tracked Claude Desktop plans and cleared released sessions, validated full 128-bit source fingerprints before reusing CLI cache, and fixed Watching header formatting on Discord.
+
 ## 0.3.0 - 2026-11-22
 
 ### Added
