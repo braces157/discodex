@@ -37,11 +37,11 @@ use windows::{
                 GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
                 GetWindowThreadProcessId, HWND_TOPMOST, NCCALCSIZE_PARAMS, PostMessageW,
                 SIZE_MINIMIZED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SW_HIDE, SW_RESTORE,
-                SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW,
-                SetWindowPos, ShowWindow, WM_CLOSE, WM_DPICHANGED, WM_NCCALCSIZE, WM_NCDESTROY,
-                WM_SIZE, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+                SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+                SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
+                WM_CLOSE, WM_DPICHANGED, WM_NCCALCSIZE, WM_NCDESTROY, WM_SIZE, WNDPROC,
+                WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
             },
         },
     },
@@ -531,25 +531,6 @@ pub fn cursor_bezel_state() -> Option<(HudMonitor, i32, i32)> {
             scale,
         };
         Some((hm, pt.x, pt.y))
-    }
-}
-
-/// Ensures the HUD remains topmost without stealing focus.
-#[allow(dead_code)]
-pub fn keep_hud_topmost() {
-    unsafe {
-        let Ok(hwnd) = FindWindowW(None, w!("Discodex HUD")) else {
-            return;
-        };
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-        );
     }
 }
 

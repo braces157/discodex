@@ -3,10 +3,102 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::mpsc,
     time::SystemTime,
 };
 
-use crate::provider::{self, Provider};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+
+use crate::{
+    WorkerEvent,
+    ingestion::Ingestion,
+    provider::{self, Provider},
+    usage,
+};
+
+pub(super) struct Watches {
+    watcher: Option<RecommendedWatcher>,
+    pub(super) status: HashMap<PathBuf, Result<(), String>>,
+    pending_usage: Vec<PathBuf>,
+}
+
+impl Watches {
+    pub(super) fn start(
+        tx: mpsc::Sender<WorkerEvent>,
+        config_path: &Path,
+        ingestion: &mut Ingestion,
+    ) -> Self {
+        let watcher = RecommendedWatcher::new(
+            move |result: notify::Result<notify::Event>| {
+                if let Ok(event) = result
+                    && !event.paths.is_empty()
+                {
+                    let _ = tx.send(WorkerEvent::Paths(event.paths));
+                }
+            },
+            notify::Config::default(),
+        )
+        .ok();
+
+        let mut watches = Self {
+            watcher,
+            status: HashMap::new(),
+            pending_usage: usage::extra_usage_watch_roots(ingestion.sources()),
+        };
+        if watches.watcher.is_none() {
+            for source in ingestion.sources() {
+                watches.status.insert(
+                    source.root.clone(),
+                    Err("Filesystem watcher unavailable".to_string()),
+                );
+            }
+            return watches;
+        }
+        watches.register_roots(ingestion);
+        if let (Some(watcher), Some(parent)) = (&mut watches.watcher, config_path.parent()) {
+            let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
+        }
+        watches
+    }
+
+    pub(super) fn register_roots(&mut self, ingestion: &mut Ingestion) {
+        let Some(watcher) = &mut self.watcher else {
+            return;
+        };
+        let mut newly_watched = Vec::new();
+        for source in ingestion.sources() {
+            // Recursive watches would include Aider working trees and T3's browser caches.
+            if matches!(source.provider, Provider::Aider | Provider::T3Code) {
+                continue;
+            }
+            if register_root(&mut self.status, &source.root, |root| {
+                watcher.watch(root, RecursiveMode::Recursive)
+            }) {
+                newly_watched.push(source.root.clone());
+            }
+        }
+        for root in newly_watched {
+            ingestion.mark_watched_root(&root);
+        }
+        self.pending_usage.retain(|root| {
+            !root.exists() || watcher.watch(root, RecursiveMode::Recursive).is_err()
+        });
+    }
+}
+
+fn register_root(
+    status: &mut HashMap<PathBuf, Result<(), String>>,
+    root: &Path,
+    watch: impl FnOnce(&Path) -> notify::Result<()>,
+) -> bool {
+    if matches!(status.get(root), Some(Ok(()))) || !root.exists() {
+        return false;
+    }
+    let result = watch(root).map_err(|_| "Could not subscribe to filesystem changes".to_string());
+    let registered = result.is_ok();
+    status.insert(root.to_owned(), result);
+    registered
+}
 
 #[derive(Debug, Default)]
 struct Cursor {
@@ -244,6 +336,28 @@ fn collect_logs(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn shared_root_is_registered_once_after_appearing_and_retrying() {
+        let root = std::env::temp_dir().join(format!("discodex-watch-{}", std::process::id()));
+        let mut status = HashMap::new();
+        assert!(!register_root(&mut status, &root, |_| panic!(
+            "missing root"
+        )));
+        assert!(status.is_empty());
+
+        fs::create_dir(&root).unwrap();
+        assert!(!register_root(&mut status, &root, |_| Err(
+            notify::Error::generic("busy")
+        )));
+        assert!(status[&root].is_err());
+        assert!(register_root(&mut status, &root, |_| Ok(())));
+        assert!(!register_root(&mut status, &root, |_| panic!(
+            "duplicate watch"
+        )));
+        assert!(status[&root].is_ok());
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn tails_concatenated_zstd_frames_partial_writes_and_rotation() {

@@ -21,9 +21,10 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
+use super::common::{identifier, sanitize_id};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, basename, classify_tool, extract_file_basename, project_name,
+    timestamp_ms,
 };
 
 const ACTIVE_TOOL_STATES: [&str; 2] = ["calling", "generated"];
@@ -42,9 +43,6 @@ const KEY_MODEL: &str = "c:model:";
 pub fn parse_document(doc: &Value, seen: &mut HashSet<String>) -> Vec<ParsedEvent> {
     let mut events = Vec::new();
 
-    // Fail closed: only a session document with a `history` array is parsed.
-    // The sibling `sessions.json` index, a foreign JSON file or a truncated
-    // document yields no activity at all.
     let Some(object) = doc.as_object() else {
         return events;
     };
@@ -64,8 +62,6 @@ pub fn parse_document(doc: &Value, seen: &mut HashSet<String>) -> Vec<ParsedEven
         });
     }
 
-    // The model is reported once per document. A title that does not survive
-    // the sanitizer is dropped instead of being published.
     if !seen.iter().any(|key| key.starts_with(KEY_MODEL))
         && !report_model(
             object.get("chatModelTitle").and_then(Value::as_str),
@@ -156,11 +152,7 @@ struct ToolCall {
     state: Option<String>,
 }
 
-/// Collect the tool calls of a history item.
-///
-/// The tool call states are the authoritative source because only they carry
-/// the state of a call. Older documents only keep the requested calls on the
-/// message itself.
+/// Prefer call states. Older documents store only requests on the message.
 fn collect_tools(item: &Value, message: Option<&Value>) -> Vec<ToolCall> {
     if let Some(states) = item.get("toolCallStates").and_then(Value::as_array)
         && !states.is_empty()
@@ -227,11 +219,6 @@ fn tool_from_call(call: &Value) -> Option<ToolCall> {
     })
 }
 
-/// Read the arguments of a tool call.
-///
-/// The arguments are stored as a JSON string by most providers and as an
-/// object by others. Only the parsed object is used, and only its file name
-/// ever leaves this module.
 fn call_arguments(call: Option<&Value>, function: Option<&Value>) -> Option<Value> {
     let raw = function
         .and_then(|function| function.get("arguments"))
@@ -247,10 +234,7 @@ fn parsed_arguments(raw: &Value) -> Option<Value> {
     }
 }
 
-/// Report the start or the end of a tool call.
-///
-/// The key is the slot of the call inside the history item, so a rewritten
-/// document reports every state transition exactly once.
+/// A call retains its slot across rewrites, even when its state changes.
 fn report_tool(
     tool: &ToolCall,
     index: usize,
@@ -281,7 +265,6 @@ fn report_tool(
     }
 
     if terminal {
-        // A call that was never seen running must not report a finish.
         if !seen.contains(&start_key) || seen.contains(&end_key) {
             return;
         }
@@ -301,25 +284,13 @@ fn tool_activity(name: &str, arguments: Option<&Value>) -> ToolActivity {
         .and_then(|arguments| arguments.get("command"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let label = classify_tool(&lower_name, command).to_string();
+    let label = classify_tool(&lower_name, command);
     let file = arguments
         .and_then(extract_file_basename)
         .or_else(|| arguments.and_then(directory_basename));
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label,
-        file,
-        language,
-    }
+    ToolActivity::with_file(label, file)
 }
 
-/// Read the folder name of a directory argument.
-///
-/// The listing tools of Continue use `dirPath` or `directory_path` instead of
-/// the file keys of the shared helper.
 fn directory_basename(arguments: &Value) -> Option<String> {
     for key in ["dirPath", "directory_path", "dir_path", "directoryPath"] {
         if let Some(path) = arguments.get(key).and_then(Value::as_str)
@@ -331,19 +302,12 @@ fn directory_basename(arguments: &Value) -> Option<String> {
     None
 }
 
-fn basename(path: &str) -> Option<String> {
-    path.replace('\\', "/")
-        .rsplit('/')
-        .find(|part| !part.is_empty())
-        .map(str::to_string)
-}
-
 fn report_model(
     title: Option<&str>,
     seen: &mut HashSet<String>,
     events: &mut Vec<ParsedEvent>,
 ) -> bool {
-    let Some(agent) = title.and_then(sanitize_model) else {
+    let Some(agent) = title.and_then(sanitize_id) else {
         return false;
     };
     let key = format!("{KEY_MODEL}{agent}");
@@ -364,41 +328,10 @@ fn prompt_log_model(item: &Value) -> Option<&str> {
     })
 }
 
-/// Sanitize a model title.
-///
-/// Only a short identifier survives. A title with prose in it is dropped
-/// instead of being published, because the title is free text.
-fn sanitize_model(title: &str) -> Option<String> {
-    let trimmed = title.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/@".contains(&byte))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
+fn sanitize_call_id(raw: &str) -> Option<String> {
+    identifier(raw, 64, b"-_.:")
 }
 
-fn sanitize_call_id(id: &str) -> Option<String> {
-    let trimmed = id.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-/// Whether an assistant message carries a final answer.
-///
-/// Only the presence of content is inspected, the content itself is dropped.
 fn has_answer(message: Option<&Value>) -> bool {
     match message.and_then(|message| message.get("content")) {
         Some(Value::String(text)) => !text.trim().is_empty(),
@@ -407,10 +340,7 @@ fn has_answer(message: Option<&Value>) -> bool {
     }
 }
 
-/// The start of a turn.
-///
-/// History items carry no timestamp, so the observation time is used when the
-/// document does not provide one.
+/// History items can lack timestamps. Use observation time as a last resort.
 fn started_at_ms(item: &Value, message: Option<&Value>) -> i64 {
     for key in ["timestamp", "createdAt", "created_at", "time"] {
         if let Some(value) = item.get(key)
@@ -428,15 +358,7 @@ fn started_at_ms(item: &Value, message: Option<&Value>) -> i64 {
             }
         }
     }
-    current_time_ms()
-}
-
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
+    crate::now_ms()
 }
 
 #[cfg(test)]

@@ -33,8 +33,8 @@
 //!   session (`aider/coders/base_coder.py:207-248`).
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::common::sanitize_id;
 use crate::events::{
     ParsedEvent, ToolActivity, basename, classify_tool, language_from_file, project_name,
 };
@@ -44,8 +44,6 @@ const SESSION_HEADER: &str = "# aider chat started at ";
 const USER_TURN: &str = "####";
 
 const TOOL_LINE: &str = "> ";
-
-const MAX_MODEL_ID_LEN: usize = 128;
 
 const MAX_BASENAME_LEN: usize = 128;
 
@@ -59,17 +57,12 @@ pub fn parse_line_at(path: &Path, line: &str) -> Vec<ParsedEvent> {
     // `aider/io.py:1117-1127`, and the transcript may use CRLF endings.
     let line = line.trim_end();
 
-    // A new user turn starts the elapsed timer. The text of the turn is user
-    // content: it is not read at all.
     if line.starts_with(USER_TURN) {
         return vec![ParsedEvent::TaskStarted {
-            started_at_ms: now_ms(),
+            started_at_ms: crate::now_ms(),
         }];
     }
 
-    // The header names the session. Its timestamp is local time without a
-    // timezone, so it is not used as the start of a turn: only the workspace
-    // comes from this line.
     if let Some(rest) = line.strip_prefix(SESSION_HEADER)
         && is_session_timestamp(rest)
     {
@@ -83,10 +76,6 @@ pub fn parse_line_at(path: &Path, line: &str) -> Vec<ParsedEvent> {
     Vec::new()
 }
 
-/// The session of a transcript.
-///
-/// The transcript lives in the root of the repository, so its parent
-/// directory is the workspace of the session.
 fn session_metadata(path: &Path) -> Vec<ParsedEvent> {
     let Some(parent) = path.parent() else {
         return Vec::new();
@@ -123,8 +112,6 @@ fn parse_tool_line(text: &str) -> Vec<ParsedEvent> {
         return file_activity(path, "Reviewing repository", false);
     }
 
-    // A command that was run. The command itself only decides the label and
-    // is dropped here, it never leaves this function.
     if let Some(command) = text.strip_prefix("Running ") {
         return vec![
             ParsedEvent::ToolStarted {
@@ -183,40 +170,14 @@ fn file_activity(path: &str, label: &str, with_language: bool) -> Vec<ParsedEven
     ]
 }
 
-/// The model of the banner.
-///
-/// The model id is the part before the edit format. It is published only when
-/// it looks like a model id, so a line of prose is dropped.
 fn model_event(rest: &str) -> Vec<ParsedEvent> {
     let model = rest.split(" with ").next().unwrap_or_default().trim();
-    match sanitize_model_id(model) {
+    match sanitize_id(model) {
         Some(agent) => vec![ParsedEvent::AgentDetected { agent }],
         None => Vec::new(),
     }
 }
 
-/// Keep only a model id that looks like a model id.
-///
-/// Model ids are metadata. Prose, control characters and long strings are
-/// dropped instead of being forwarded.
-fn sanitize_model_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_MODEL_ID_LEN {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-/// Keep only a file name that looks like a file name.
-///
-/// A name with whitespace or with a control character is prose, not a file
-/// name, and is dropped instead of being forwarded.
 fn publishable_basename(name: String) -> Option<String> {
     if name.is_empty() || name.len() > MAX_BASENAME_LEN {
         return None;
@@ -230,10 +191,6 @@ fn publishable_basename(name: String) -> Option<String> {
     Some(name)
 }
 
-/// Whether the text of a header is a timestamp.
-///
-/// The header carries the local wall clock of the session in the shape
-/// `YYYY-MM-DD HH:MM:SS`. A header without that shape is not a header.
 fn is_session_timestamp(text: &str) -> bool {
     let text = text.trim();
     let bytes = text.as_bytes();
@@ -252,10 +209,6 @@ fn is_session_timestamp(text: &str) -> bool {
         .all(|(index, byte)| separators.contains(&index) || byte.is_ascii_digit())
 }
 
-/// Whether the text of a line is the report of the tokens of a turn.
-///
-/// The report reads `<sent> sent, <received> received`, followed by the cost
-/// of the turn.
 fn is_token_report(text: &str) -> bool {
     let text = text.trim();
     let Some((sent, rest)) = text.split_once(" sent") else {
@@ -267,27 +220,12 @@ fn is_token_report(text: &str) -> bool {
     is_count(sent) && is_count(received)
 }
 
-/// Whether the text is a number of tokens.
-///
-/// Aider groups the thousands of a number, so the separators are part of the
-/// number.
 fn is_count(text: &str) -> bool {
     let text = text.trim().trim_matches(',').trim();
     !text.is_empty()
         && text
             .bytes()
             .all(|byte| byte.is_ascii_digit() || byte == b',' || byte == b'.')
-}
-
-/// The current time in milliseconds.
-///
-/// The transcript has no timestamp for a turn, so the time of the observation
-/// is used for the elapsed timer.
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -333,7 +271,7 @@ mod tests {
         match turns[0] {
             ParsedEvent::TaskStarted { started_at_ms } => {
                 assert!(*started_at_ms > 0);
-                assert!((now_ms() - *started_at_ms).abs() < 60_000);
+                assert!((crate::now_ms() - *started_at_ms).abs() < 60_000);
             }
             _ => unreachable!(),
         }

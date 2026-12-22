@@ -19,106 +19,7 @@ const SCHEMA_VERSION: &str = "5";
 const MAX_BLOB_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 
-/// Canonical archived record set for one `(provider, opaque_session_id)` pair.
-///
-/// Contains only normalized numeric usage metadata and a local project basename;
-/// raw file paths, raw conversation IDs, prompts, and responses are never stored.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ArchivedSession {
-    pub(crate) provider: String,
-    pub(crate) session_id: String,
-    pub(crate) project: String,
-    pub(crate) records: Vec<Record>,
-    pub(crate) archived_at_ms: i64,
-}
-
-enum OpenFailure {
-    Corrupt(io::Error),
-    Other(io::Error),
-}
-
-/// Persistent local SQLite index (`discodex.db`) for zero-reparse cold starts,
-/// materialized session summaries, and explicit user-triggered history archives.
-pub(crate) struct UsageStore {
-    conn: Connection,
-    recovered_corrupt: bool,
-}
-
-impl UsageStore {
-    pub(crate) fn open(db_path: &Path) -> io::Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        match Self::open_existing(db_path) {
-            Ok(store) => Ok(store),
-            Err(OpenFailure::Corrupt(err)) if db_path.exists() => {
-                // Only quarantine genuine corruption/not-a-database errors, never busy/lock errors.
-                if quarantine_corrupt_db(db_path).is_err() {
-                    return Err(err);
-                }
-                let mut store = Self::open_existing(db_path).map_err(|e| match e {
-                    OpenFailure::Corrupt(err) | OpenFailure::Other(err) => err,
-                })?;
-                store.recovered_corrupt = true;
-                Ok(store)
-            }
-            Err(OpenFailure::Corrupt(err) | OpenFailure::Other(err)) => Err(err),
-        }
-    }
-
-    fn open_existing(db_path: &Path) -> Result<Self, OpenFailure> {
-        let mut conn = Connection::open(db_path).map_err(classify_sqlite_err)?;
-        conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
-            .map_err(classify_sqlite_err)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
-        )
-        .map_err(classify_sqlite_err)?;
-
-        let has_schema_meta: bool = conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'",
-                [],
-                |_| Ok(true),
-            )
-            .optional()
-            .map_err(classify_sqlite_err)?
-            .unwrap_or(false);
-
-        let existing_version: Option<String> = if has_schema_meta {
-            conn.query_row(
-                "SELECT value FROM schema_meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(classify_sqlite_err)?
-        } else {
-            None
-        };
-
-        if matches!(existing_version.as_deref(), Some("1" | "2" | "3" | "4")) {
-            // Schema v1-v4 -> v5: clear live source cache so updated extractors
-            // (including Codex forked subagents whose rollout repeats parent session_meta)
-            // re-index cleanly while preserving user archives.
-            let tx = conn.transaction().map_err(classify_sqlite_err)?;
-            tx.execute_batch(
-                "DELETE FROM source_files;
-                 DELETE FROM session_summaries WHERE origin = 'live';",
-            )
-            .map_err(classify_sqlite_err)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
-                params![SCHEMA_VERSION],
-            )
-            .map_err(classify_sqlite_err)?;
-            tx.commit().map_err(classify_sqlite_err)?;
-        } else if !has_schema_meta || existing_version.is_none() {
-            let tx = conn.transaction().map_err(classify_sqlite_err)?;
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS schema_meta (
+const CREATE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS schema_meta (
                      key   TEXT PRIMARY KEY,
                      value TEXT NOT NULL
                  );
@@ -168,23 +69,110 @@ impl UsageStore {
                      PRIMARY KEY (origin, provider, session_id)
                  );
                  CREATE INDEX IF NOT EXISTS idx_sessions_time ON session_summaries (last_seen_ms DESC);
-                 CREATE INDEX IF NOT EXISTS idx_sessions_project ON session_summaries (project_label, last_seen_ms DESC);",
-            )
+                 CREATE INDEX IF NOT EXISTS idx_sessions_project ON session_summaries (project_label, last_seen_ms DESC);";
+
+/// Canonical archived record set for one `(provider, opaque_session_id)` pair.
+///
+/// Contains only normalized numeric usage metadata and a local project basename;
+/// raw file paths, raw conversation IDs, prompts, and responses are never stored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ArchivedSession {
+    pub(crate) provider: String,
+    pub(crate) session_id: String,
+    pub(crate) project: String,
+    pub(crate) records: Vec<Record>,
+    pub(crate) archived_at_ms: i64,
+}
+
+enum OpenFailure {
+    Corrupt(io::Error),
+    Other(io::Error),
+}
+
+/// Persistent local SQLite index (`discodex.db`) for zero-reparse cold starts,
+/// materialized session summaries, and explicit user-triggered history archives.
+pub(crate) struct UsageStore {
+    conn: Connection,
+    recovered_corrupt: bool,
+}
+
+impl UsageStore {
+    pub(crate) fn open(db_path: &Path) -> io::Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match Self::open_existing(db_path) {
+            Ok(store) => Ok(store),
+            Err(OpenFailure::Corrupt(err)) if db_path.exists() => {
+                if quarantine_corrupt_db(db_path).is_err() {
+                    return Err(err);
+                }
+                let mut store = Self::open_existing(db_path).map_err(|e| match e {
+                    OpenFailure::Corrupt(err) | OpenFailure::Other(err) => err,
+                })?;
+                store.recovered_corrupt = true;
+                Ok(store)
+            }
+            Err(OpenFailure::Corrupt(err) | OpenFailure::Other(err)) => Err(err),
+        }
+    }
+
+    fn open_existing(db_path: &Path) -> Result<Self, OpenFailure> {
+        let mut conn = Connection::open(db_path).map_err(classify_sqlite_err)?;
+        conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(classify_sqlite_err)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(classify_sqlite_err)?;
+
+        let has_schema_meta: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(classify_sqlite_err)?
+            .unwrap_or(false);
+
+        let existing_version: Option<String> = if has_schema_meta {
+            conn.query_row(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(classify_sqlite_err)?
+        } else {
+            None
+        };
+
+        let migration = match existing_version.as_deref() {
+            None => Some(CREATE_SCHEMA),
+            Some("1" | "2" | "3" | "4") => Some(
+                "DELETE FROM source_files;
+                 DELETE FROM session_summaries WHERE origin = 'live';",
+            ),
+            Some(SCHEMA_VERSION) => None,
+            Some(_) => {
+                return Err(OpenFailure::Other(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Unsupported discodex.db schema version {existing_version:?}"),
+                )));
+            }
+        };
+        if let Some(sql) = migration {
+            let tx = conn.transaction().map_err(classify_sqlite_err)?;
+            tx.execute_batch(sql).map_err(classify_sqlite_err)?;
             tx.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
                 params![SCHEMA_VERSION],
             )
             .map_err(classify_sqlite_err)?;
             tx.commit().map_err(classify_sqlite_err)?;
-        } else if existing_version.as_deref() != Some(SCHEMA_VERSION) {
-            return Err(OpenFailure::Other(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Unsupported discodex.db schema version {:?}",
-                    existing_version
-                ),
-            )));
         }
 
         Ok(Self {
@@ -220,34 +208,28 @@ impl UsageStore {
         expected: &Fingerprint,
     ) -> Option<ParsedFile> {
         expected.modified?;
-        let row = self
+        let (stored_fp, blob) = self
             .conn
             .query_row(
                 "SELECT bytes, modified_ns, extra_bytes, extra_mod_ns, parsed_blob
                  FROM source_files WHERE scope_key = ?1 AND source_key = ?2",
                 params![scope_key, source_key],
                 |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, Option<i64>>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                        row.get::<_, Vec<u8>>(4)?,
-                    ))
+                    let fingerprint = Fingerprint {
+                        bytes: row.get::<_, i64>(0)?.max(0) as u64,
+                        modified: row.get::<_, Option<i64>>(1)?.and_then(ns_to_system_time),
+                        extra_bytes: row.get::<_, i64>(2)?.max(0) as u64,
+                        extra_modified: row.get::<_, Option<i64>>(3)?.and_then(ns_to_system_time),
+                    };
+                    Ok((fingerprint, row.get::<_, Vec<u8>>(4)?))
                 },
             )
             .optional()
             .ok()??;
-        let stored_fp = Fingerprint {
-            bytes: row.0.max(0) as u64,
-            modified: row.1.and_then(ns_to_system_time),
-            extra_bytes: row.2.max(0) as u64,
-            extra_modified: row.3.and_then(ns_to_system_time),
-        };
         if stored_fp != *expected {
             return None;
         }
-        decode_zstd_json::<ParsedFile>(&row.4)
+        decode_zstd_json(&blob)
     }
 
     /// Atomically persists newly parsed source files and prunes deleted live sources.
@@ -304,9 +286,9 @@ impl UsageStore {
                         source_key,
                         scope_key,
                         provider,
-                        fp.bytes.min(i64::MAX as u64) as i64,
+                        sql_integer(fp.bytes),
                         fp.modified.and_then(system_time_to_ns),
-                        fp.extra_bytes.min(i64::MAX as u64) as i64,
+                        sql_integer(fp.extra_bytes),
                         fp.extra_modified.and_then(system_time_to_ns),
                         blob,
                         now_ms,
@@ -332,18 +314,7 @@ impl UsageStore {
             .ok()
             .flatten()
             .and_then(|s| s.parse::<i64>().ok());
-        let revision = self
-            .conn
-            .query_row(
-                "SELECT value FROM schema_meta WHERE key = 'archive_revision'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
+        let revision = self.archive_revision();
 
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT provider, session_id, project_label, records_blob, archived_at_ms
@@ -383,8 +354,6 @@ impl UsageStore {
         sessions: &[ArchivedSession],
         now_ms: i64,
     ) -> io::Result<ArchiveStatus> {
-        // Pre-encode & enforce MAX_BLOB_DECOMPRESSED_BYTES before mutating SQLite so
-        // an oversized session fails cleanly and leaves any prior readable archive intact.
         let mut encoded = Vec::with_capacity(sessions.len());
         for s in sessions {
             let blob = encode_zstd_json(&s.records)?;
@@ -449,44 +418,7 @@ impl UsageStore {
         let tx = self.conn.transaction().map_err(sqlite_io_err)?;
         tx.execute("DELETE FROM session_summaries", [])
             .map_err(sqlite_io_err)?;
-        {
-            let mut stmt = tx
-                .prepare(
-                    "INSERT OR REPLACE INTO session_summaries
-                     (origin, provider, session_id, project_label, primary_model, effort,
-                      started_at_ms, last_seen_ms, task_time_ms, requests,
-                      input_tokens, cached_input_tokens, cache_write_tokens,
-                      output_tokens, reasoning_tokens, estimated_cost_usd, cache_savings_usd,
-                      cost_partial, archived_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-                )
-                .map_err(sqlite_io_err)?;
-            for s in summaries {
-                let origin = if s.archived { "archived" } else { "live" };
-                stmt.execute(params![
-                    origin,
-                    s.provider,
-                    s.session_id,
-                    s.project,
-                    s.primary_model,
-                    s.effort,
-                    s.started_at_ms,
-                    s.last_seen_ms,
-                    s.task_time_ms.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.requests.min(i64::MAX as u64) as i64,
-                    s.input_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.cached_input_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.cache_write_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.output_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.reasoning_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.estimated_cost_usd,
-                    s.cache_savings_usd,
-                    i32::from(s.cost_partial),
-                    Option::<i64>::None,
-                ])
-                .map_err(sqlite_io_err)?;
-            }
-        }
+        upsert_summaries(&tx, summaries)?;
         tx.commit().map_err(sqlite_io_err)
     }
 
@@ -516,45 +448,57 @@ impl UsageStore {
             }
         }
         if !upserts.is_empty() {
-            let mut stmt = tx
-                .prepare(
-                    "INSERT OR REPLACE INTO session_summaries
-                     (origin, provider, session_id, project_label, primary_model, effort,
-                      started_at_ms, last_seen_ms, task_time_ms, requests,
-                      input_tokens, cached_input_tokens, cache_write_tokens,
-                      output_tokens, reasoning_tokens, estimated_cost_usd, cache_savings_usd,
-                      cost_partial, archived_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-                )
-                .map_err(sqlite_io_err)?;
-            for s in upserts {
-                let origin = if s.archived { "archived" } else { "live" };
-                stmt.execute(params![
-                    origin,
-                    s.provider,
-                    s.session_id,
-                    s.project,
-                    s.primary_model,
-                    s.effort,
-                    s.started_at_ms,
-                    s.last_seen_ms,
-                    s.task_time_ms.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.requests.min(i64::MAX as u64) as i64,
-                    s.input_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.cached_input_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.cache_write_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.output_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.reasoning_tokens.map(|v| v.min(i64::MAX as u64) as i64),
-                    s.estimated_cost_usd,
-                    s.cache_savings_usd,
-                    i32::from(s.cost_partial),
-                    Option::<i64>::None,
-                ])
-                .map_err(sqlite_io_err)?;
-            }
+            upsert_summaries(&tx, upserts.iter().copied())?;
         }
         tx.commit().map_err(sqlite_io_err)
     }
+}
+
+fn sql_integer(value: u64) -> i64 {
+    value.min(i64::MAX as u64) as i64
+}
+
+fn upsert_summaries<'a>(
+    tx: &rusqlite::Transaction<'_>,
+    summaries: impl IntoIterator<Item = &'a SessionSummary>,
+) -> io::Result<()> {
+    let mut stmt = tx
+        .prepare(
+            "INSERT OR REPLACE INTO session_summaries
+             (origin, provider, session_id, project_label, primary_model, effort,
+              started_at_ms, last_seen_ms, task_time_ms, requests,
+              input_tokens, cached_input_tokens, cache_write_tokens,
+              output_tokens, reasoning_tokens, estimated_cost_usd, cache_savings_usd,
+              cost_partial, archived_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        )
+        .map_err(sqlite_io_err)?;
+    for s in summaries {
+        let origin = if s.archived { "archived" } else { "live" };
+        stmt.execute(params![
+            origin,
+            s.provider,
+            s.session_id,
+            s.project,
+            s.primary_model,
+            s.effort,
+            s.started_at_ms,
+            s.last_seen_ms,
+            s.task_time_ms.map(sql_integer),
+            sql_integer(s.requests),
+            s.input_tokens.map(sql_integer),
+            s.cached_input_tokens.map(sql_integer),
+            s.cache_write_tokens.map(sql_integer),
+            s.output_tokens.map(sql_integer),
+            s.reasoning_tokens.map(sql_integer),
+            s.estimated_cost_usd,
+            s.cache_savings_usd,
+            i32::from(s.cost_partial),
+            Option::<i64>::None,
+        ])
+        .map_err(sqlite_io_err)?;
+    }
+    Ok(())
 }
 
 fn bump_archive_revision(tx: &rusqlite::Transaction<'_>) -> io::Result<u64> {
@@ -668,8 +612,6 @@ fn quarantine_corrupt_db(db_path: &Path) -> io::Result<()> {
         .as_secs();
     let backup_main = db_path.with_file_name(format!("discodex.db.corrupt-{stamp}"));
 
-    // Move main DB and all recovery sidecars (-wal, -shm, -journal) together.
-    // If moving any existing file fails, roll back previous moves so originals stay intact.
     let mut pairs: Vec<(PathBuf, PathBuf)> = vec![(db_path.to_path_buf(), backup_main.clone())];
     for suffix in ["-wal", "-shm", "-journal"] {
         let src = PathBuf::from(format!("{}{suffix}", db_path.display()));

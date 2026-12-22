@@ -5,7 +5,7 @@ mod sqlite;
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::{self, BufRead, Read},
+    io::{self, BufRead, BufReader, Read},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -14,21 +14,22 @@ use serde_json::Value;
 
 use super::{
     project::{ProjectResolver, resolve_project_name},
-    types::{MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_RECORDS, ParsedFile, Record},
+    types::{
+        MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_RECORDS, MAX_STREAMING_FILE_BYTES, ParsedFile, Record,
+        TokenUsage,
+    },
 };
 use crate::provider::SessionStore;
 
 pub(crate) use self::sessions::droid_log_path;
+pub(super) use self::{jsonl::parse_qwen_file, sessions::parse_copilot_file};
 
 use self::{
     jsonl::{
         parse_antigravity_file, parse_claude_file, parse_codex_file, parse_deepseek_file,
-        parse_gemini_file, parse_qwen_file,
+        parse_gemini_file,
     },
-    sessions::{
-        parse_aider_file, parse_cline_like_file, parse_copilot_file, parse_droid_file,
-        parse_junie_file,
-    },
+    sessions::{parse_aider_file, parse_cline_like_file, parse_droid_file, parse_junie_file},
     sqlite::{parse_crush_db, parse_opencode_db, parse_zcode_db, parse_zed_db},
 };
 
@@ -54,9 +55,9 @@ pub(crate) fn parse_source(
         "antigravity" | "t3-code" => parse_antigravity_file(path, root, provider),
         "deepseek-harness" => parse_deepseek_file(path),
         "gemini-cli" => parse_gemini_file(path),
-        "qwen-code" => parse_qwen_file(path),
+        "qwen-code" => parse_qwen_file::<MAX_RECORDS>(path),
         "factory-droid" => parse_droid_file(path),
-        "copilot-cli" => parse_copilot_file(path),
+        "copilot-cli" => parse_copilot_file::<MAX_RECORDS>(path),
         "junie" => parse_junie_file(path),
         "cline" | "roo-code" => parse_cline_like_file(path, provider),
         "aider" => parse_aider_file(path),
@@ -80,16 +81,23 @@ pub(crate) fn read_capped_bytes(path: &Path, max_bytes: u64) -> io::Result<Optio
     Ok(Some(bytes))
 }
 
+fn read_source_bytes(path: &Path, warnings: &mut BTreeSet<String>) -> io::Result<Option<Vec<u8>>> {
+    let bytes = read_capped_bytes(path, MAX_FILE_BYTES)?;
+    if bytes.is_none() {
+        warnings.insert(format!(
+            "Coverage excludes files larger than {} MiB.",
+            MAX_FILE_BYTES / 1024 / 1024
+        ));
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn read_zstd_bytes(
     path: &Path,
     provider: &str,
     warnings: &mut BTreeSet<String>,
 ) -> io::Result<Option<Vec<u8>>> {
-    let Some(compressed) = read_capped_bytes(path, MAX_FILE_BYTES)? else {
-        warnings.insert(format!(
-            "Coverage excludes files larger than {} MiB.",
-            MAX_FILE_BYTES / 1024 / 1024
-        ));
+    let Some(compressed) = read_source_bytes(path, warnings)? else {
         return Ok(None);
     };
     let mut out = Vec::new();
@@ -164,6 +172,13 @@ pub(crate) fn read_zstd_bytes(
 
 pub(crate) const JSONL_READER_CAPACITY: usize = 64 * 1024;
 
+fn jsonl_reader(path: &Path) -> io::Result<impl BufRead> {
+    Ok(BufReader::with_capacity(
+        JSONL_READER_CAPACITY,
+        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
+    ))
+}
+
 pub(crate) fn for_each_jsonl_value(
     reader: impl BufRead,
     provider: &str,
@@ -196,20 +211,12 @@ pub(crate) fn for_each_jsonl_value_filtered(
             warnings.insert(format!(
                 "{provider} lines larger than 2 MiB were skipped; coverage is incomplete."
             ));
-            while !buffer.ends_with(b"\n") {
-                buffer.clear();
-                if reader
-                    .by_ref()
-                    .take((MAX_LINE_BYTES + 1) as u64)
-                    .read_until(b'\n', &mut buffer)?
-                    == 0
-                {
-                    break;
-                }
+            if !buffer.ends_with(b"\n") {
+                reader.skip_until(b'\n')?;
             }
             continue;
         }
-        let trimmed = trim_ascii_bytes(&buffer);
+        let trimmed = buffer.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
@@ -232,29 +239,61 @@ pub(crate) fn for_each_jsonl_value_filtered(
     Ok(())
 }
 
-fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = bytes.split_first() {
-        if first.is_ascii_whitespace() {
-            bytes = rest;
+#[derive(Default)]
+struct BoundedRecords<const LIMIT: usize> {
+    records: Vec<Record>,
+    overflowed: bool,
+}
+
+impl<const LIMIT: usize> BoundedRecords<LIMIT> {
+    fn push(&mut self, record: Record) -> bool {
+        if self.records.len() == LIMIT {
+            self.overflowed = true;
+            return false;
+        }
+        self.records.push(record);
+        true
+    }
+
+    fn or_fallback(self, fallback: Self) -> Self {
+        if self.records.is_empty() {
+            fallback
         } else {
-            break;
+            self
         }
     }
-    while let Some((&last, rest)) = bytes.split_last() {
-        if last.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
+
+    fn append(&mut self, other: Self) {
+        let remaining = LIMIT - self.records.len();
+        self.overflowed |= other.overflowed || other.records.len() > remaining;
+        self.records
+            .extend(other.records.into_iter().take(remaining));
     }
-    bytes
+
+    fn finish(self, provider: &str, warnings: &mut BTreeSet<String>) -> Vec<Record> {
+        if self.overflowed {
+            warn_record_limit(provider, LIMIT, warnings);
+        }
+        self.records
+    }
+}
+
+fn warn_record_limit(provider: &str, limit: usize, warnings: &mut BTreeSet<String>) {
+    warnings.insert(format!(
+        "{provider} metadata records capped at {limit} per file; coverage is incomplete."
+    ));
+}
+
+fn record_limit_reached(count: usize, provider: &str, warnings: &mut BTreeSet<String>) -> bool {
+    if count < MAX_RECORDS {
+        return false;
+    }
+    warn_record_limit(provider, MAX_RECORDS, warnings);
+    true
 }
 
 pub(crate) fn push_record(parsed: &mut ParsedFile, provider: &str, record: Record) -> bool {
-    if parsed.records.len() >= MAX_RECORDS {
-        parsed.warnings.insert(format!(
-            "{provider} metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."
-        ));
+    if record_limit_reached(parsed.records.len(), provider, &mut parsed.warnings) {
         return false;
     }
     parsed.records.push(record);
@@ -262,15 +301,33 @@ pub(crate) fn push_record(parsed: &mut ParsedFile, provider: &str, record: Recor
 }
 
 pub(crate) fn parse_flexible_timestamp(text: &str) -> Option<i64> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
+    let text = text.trim();
+    rfc3339_ms(text).or_else(|| epoch_ms(text.parse().ok()?))
+}
+
+fn rfc3339_ms(text: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
+fn usage_with_cache(
+    input: Option<u64>,
+    cached: Option<u64>,
+    written: Option<u64>,
+    output: Option<u64>,
+    reasoning: Option<u64>,
+) -> TokenUsage {
+    TokenUsage {
+        input_tokens: input.and_then(|n| {
+            n.checked_add(cached.unwrap_or(0))?
+                .checked_add(written.unwrap_or(0))
+        }),
+        cached_input_tokens: cached,
+        cache_write_tokens: written,
+        output_tokens: output,
+        reasoning_tokens: reasoning,
     }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.timestamp_millis());
-    }
-    let n = trimmed.parse::<i64>().ok()?;
-    timestamp_ms(&Value::from(n))
 }
 
 pub(crate) fn system_time_ms(t: SystemTime) -> Option<i64> {
@@ -337,12 +394,13 @@ pub(crate) fn number(value: &Value, key: &str) -> Option<u64> {
 }
 
 pub(crate) fn timestamp_ms(value: &Value) -> Option<i64> {
-    if let Some(s) = value.as_str() {
-        return chrono::DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|date| date.timestamp_millis());
+    if let Some(text) = value.as_str() {
+        return rfc3339_ms(text);
     }
-    let n = value.as_i64()?;
+    epoch_ms(value.as_i64()?)
+}
+
+fn epoch_ms(n: i64) -> Option<i64> {
     if n < 0 {
         None
     } else if n < 100_000_000_000 {

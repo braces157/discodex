@@ -26,10 +26,8 @@
 
 use serde_json::Value;
 
-use crate::events::{
-    ParsedEvent, ToolActivity, basename, classify_tool, language_from_file, project_name,
-    timestamp_ms,
-};
+use super::common::{safe_basename, sanitize_id};
+use crate::events::{ParsedEvent, ToolActivity, classify_tool, project_name, timestamp_ms};
 
 /// Parse one line of the Junie CLI activity log.
 pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
@@ -45,7 +43,7 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
 
     match kind {
         "UserPromptEvent" => vec![ParsedEvent::TaskStarted {
-            started_at_ms: record_timestamp_ms(&value).unwrap_or_else(current_time_ms),
+            started_at_ms: record_timestamp_ms(&value).unwrap_or_else(crate::now_ms),
         }],
         "TaskStartedEvent" => vec![ParsedEvent::Thinking { reasoning: None }],
         "TaskState" => task_state(&value),
@@ -129,27 +127,9 @@ fn model_detected(agent_event: &Value) -> Vec<ParsedEvent> {
 
     candidates
         .iter()
-        .find_map(|model| sanitize_model(model))
+        .find_map(|model| sanitize_id(model))
         .map(|agent| vec![ParsedEvent::AgentDetected { agent }])
         .unwrap_or_default()
-}
-
-/// Keep a model id only when it is a short, printable identifier.
-///
-/// Prose, newlines and control characters are dropped: the id is shown in
-/// the presence and must never carry user content.
-fn sanitize_model(model: &str) -> Option<String> {
-    let trimmed = model.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"-_.:/@".contains(&b))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
 }
 
 fn terminal_block(agent_event: &Value) -> Vec<ParsedEvent> {
@@ -167,14 +147,7 @@ fn terminal_block(agent_event: &Value) -> Vec<ParsedEvent> {
 
 fn view_files_block(agent_event: &Value) -> Vec<ParsedEvent> {
     let file = first_basename(agent_event.get("files"), &["relativePath", "path"]);
-    let activity = ToolActivity {
-        label: "Reading project files".to_string(),
-        file: file.clone(),
-        language: file
-            .as_deref()
-            .and_then(language_from_file)
-            .map(str::to_string),
-    };
+    let activity = ToolActivity::with_file("Reading project files", file);
     block_events(agent_event, activity)
 }
 
@@ -188,20 +161,11 @@ fn file_changes_block(agent_event: &Value) -> Vec<ParsedEvent> {
             "beforePath",
         ],
     );
-    let activity = ToolActivity {
-        label: "Editing files".to_string(),
-        file: file.clone(),
-        language: file
-            .as_deref()
-            .and_then(language_from_file)
-            .map(str::to_string),
-    };
+    let activity = ToolActivity::with_file("Editing files", file);
     block_events(agent_event, activity)
 }
 
-/// A block of a tool whose name Junie does not report.
-///
-/// The tool title of the block is agent prose and stays private.
+/// Junie supplies a free-text title here, so use a fixed label.
 fn tool_block(agent_event: &Value) -> Vec<ParsedEvent> {
     let activity = ToolActivity {
         label: "Using development tools".to_string(),
@@ -211,17 +175,10 @@ fn tool_block(agent_event: &Value) -> Vec<ParsedEvent> {
     block_events(agent_event, activity)
 }
 
-/// The events of one agent block.
-///
-/// Junie updates a block in place: the same `stepId` is written again with
-/// the next status. The start is published for every update so that the
-/// activity and the file are visible even when only the final record was
-/// logged, and the finish is published once the block reached a terminal
-/// status. A block without a `stepId` cannot be paired and uses the
-/// untracked variants.
+/// Junie rewrites each stepId in place. Emit a start even for a terminal update
+/// so a block logged only once still reports its activity and file.
 fn block_events(agent_event: &Value, activity: ToolActivity) -> Vec<ParsedEvent> {
     let Some(status) = block_status(agent_event) else {
-        // A renamed status value yields no activity instead of a guess.
         return Vec::new();
     };
 
@@ -275,10 +232,6 @@ fn step_id(agent_event: &Value) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// The basename of the first path of a list of path objects.
-///
-/// The paths of Junie are absolute, so only their last component may leave
-/// the adapter.
 fn first_basename(items: Option<&Value>, keys: &[&str]) -> Option<String> {
     for item in items?.as_array()? {
         for key in keys {
@@ -292,18 +245,6 @@ fn first_basename(items: Option<&Value>, keys: &[&str]) -> Option<String> {
     None
 }
 
-fn safe_basename(path: &str) -> Option<String> {
-    let trimmed = path.trim().trim_matches('"');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let name = basename(trimmed)?;
-    if name == "." || name == ".." {
-        return None;
-    }
-    Some(name)
-}
-
 fn record_timestamp_ms(value: &Value) -> Option<i64> {
     value
         .get("timestampMs")
@@ -311,14 +252,6 @@ fn record_timestamp_ms(value: &Value) -> Option<i64> {
         .or_else(|| value.get("createdAt"))
         .or_else(|| value.get("time"))
         .and_then(timestamp_ms)
-}
-
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 #[cfg(test)]

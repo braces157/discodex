@@ -2,7 +2,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -514,11 +514,25 @@ fn set_current_thread_below_normal() {
 #[derive(Default)]
 struct PreloaderState {
     dirty: bool,
-    has_completed_scan: bool,
     last_scan_completed_at: Option<Instant>,
-    last_scan_rates: RatesFingerprint,
-    last_scan_local_date: String,
-    last_scan_hour_start_ms: Option<i64>,
+    last_scan: ScanStamp,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct ScanStamp {
+    rates: RatesFingerprint,
+    local_date: String,
+    hour_start_ms: Option<i64>,
+}
+
+impl ScanStamp {
+    fn from_cache(cached: &CachedUsage) -> Self {
+        Self {
+            rates: cached.rates_fingerprint.clone(),
+            local_date: cached.local_date.clone(),
+            hour_start_ms: current_hour_start_ms(cached.bundle.refreshed_at_ms()),
+        }
+    }
 }
 
 /// Cloneable control handle for nudging or marking the background usage preloader dirty.
@@ -556,13 +570,12 @@ impl UsagePreloaderHandle {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.dirty
-                || !state.has_completed_scan
                 || state.last_scan_completed_at.is_none_or(|t| {
                     t.elapsed() >= Duration::from_millis(FRESH_CACHE_MAX_AGE_MS as u64)
                 })
-                || rates_fingerprint(&self.rates_path) != state.last_scan_rates
-                || current_local_date() != state.last_scan_local_date
-                || current_hour_start_ms(crate::now_ms()) != state.last_scan_hour_start_ms
+                || rates_fingerprint(&self.rates_path) != state.last_scan.rates
+                || current_local_date() != state.last_scan.local_date
+                || current_hour_start_ms(crate::now_ms()) != state.last_scan.hour_start_ms
         };
         if should_refresh {
             self.request_refresh();
@@ -642,18 +655,16 @@ impl UsagePreloader {
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
 
         let handle = UsagePreloaderHandle {
-            rates_path: rates_path.clone(),
-            refresh_event: Arc::clone(&refresh_event),
-            dirty_event: Arc::clone(&dirty_event),
-            shared: Arc::clone(&shared),
+            rates_path,
+            refresh_event,
+            dirty_event,
+            shared,
         };
 
         let thread_scope = scope_key.clone();
         let thread_cancel = Arc::clone(&cancel);
         let thread_stop = Arc::clone(&stop_event);
-        let thread_refresh = Arc::clone(&refresh_event);
-        let thread_dirty = Arc::clone(&dirty_event);
-        let thread_shared = Arc::clone(&shared);
+        let thread_handle = handle.clone();
         let thread_finished = Arc::clone(&finished);
 
         let thread = thread::Builder::new()
@@ -662,14 +673,11 @@ impl UsagePreloader {
                 let _finish = FinishSignal(thread_finished);
                 run_preloader_loop(
                     sources,
-                    rates_path,
                     cache_path,
                     thread_scope,
                     thread_cancel,
                     thread_stop,
-                    thread_refresh,
-                    thread_dirty,
-                    thread_shared,
+                    thread_handle,
                 );
             })?;
 
@@ -708,37 +716,35 @@ impl Drop for UsagePreloader {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn scan_key(cached: CachedUsage) -> Option<(String, u64)> {
+    Some((
+        cached.bundle.sources_fingerprint?,
+        cached.bundle.all.archive.archive_revision,
+    ))
+}
+
 fn run_preloader_loop(
     sources: Vec<SessionSource>,
-    rates_path: PathBuf,
     cache_path: PathBuf,
     scope_key: String,
     cancel: Arc<AtomicBool>,
     stop_event: Arc<WinEvent>,
-    refresh_event: Arc<WinEvent>,
-    dirty_event: Arc<WinEvent>,
-    shared: Arc<Mutex<PreloaderState>>,
+    handle: UsagePreloaderHandle,
 ) {
+    let UsagePreloaderHandle {
+        rates_path,
+        refresh_event,
+        dirty_event,
+        shared,
+    } = handle;
     set_current_thread_below_normal();
     let mut scanner = UsageScanner::new(sources, rates_path.clone());
     let existing_cache = load_cache(&cache_path, &scope_key);
     let mut generation = existing_cache.as_ref().map_or(0, |c| c.generation);
-    let mut last_published_sources_fp: Option<String> = existing_cache
-        .as_ref()
-        .and_then(|c| c.bundle.sources_fingerprint.clone());
-    let mut last_published_archive_rev: Option<u64> = existing_cache
-        .as_ref()
-        .map(|c| c.bundle.all.archive.archive_revision);
-    let mut last_published_rates_fp: Option<RatesFingerprint> =
-        existing_cache.as_ref().map(|c| c.rates_fingerprint.clone());
-    let mut last_published_date: Option<String> =
-        existing_cache.as_ref().map(|c| c.local_date.clone());
-    let mut last_published_hour_ms: Option<i64> = existing_cache
-        .as_ref()
-        .and_then(|c| current_hour_start_ms(c.bundle.refreshed_at_ms()));
+    let mut published = existing_cache.as_ref().map(ScanStamp::from_cache);
+    let mut unchanged_key = existing_cache.and_then(scan_key);
 
-    let mut run_scan = |scanner: &mut UsageScanner, generation: &mut u64| -> Instant {
+    let mut run_scan = || -> Instant {
         {
             let mut state = shared
                 .lock()
@@ -746,117 +752,84 @@ fn run_preloader_loop(
             state.dirty = false;
         }
         let started = Instant::now();
-        let rates_fp = rates_fingerprint(&rates_path);
-        let today = current_local_date();
-        let now_hour = current_hour_start_ms(crate::now_ms());
-        let force_rebuild = !cache_path.exists()
-            || last_published_rates_fp.as_ref() != Some(&rates_fp)
-            || last_published_date.as_deref() != Some(today.as_str())
-            || last_published_hour_ms != now_hour;
-        let unchanged_if = last_published_sources_fp
-            .as_deref()
-            .zip(last_published_archive_rev);
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let current = ScanStamp {
+            rates: rates_fingerprint(&rates_path),
+            local_date: current_local_date(),
+            hour_start_ms: current_hour_start_ms(crate::now_ms()),
+        };
+        let force_rebuild = !cache_path.exists() || published.as_ref() != Some(&current);
+        let unchanged_if = unchanged_key.as_ref().map(|(fp, rev)| (fp.as_str(), *rev));
+        let applied = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             scanner.scan_all_periods_incremental(&cancel, unchanged_if, force_rebuild)
         })) {
-            Ok(IncrementalScanOutcome::Unchanged) => {
-                let mut state = shared
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state.has_completed_scan = true;
-                state.last_scan_completed_at = Some(Instant::now());
-                state.last_scan_rates = rates_fp;
-                state.last_scan_local_date = today;
-                state.last_scan_hour_start_ms = now_hour;
-            }
+            Ok(IncrementalScanOutcome::Unchanged) => current,
             Ok(IncrementalScanOutcome::Updated(bundle)) => {
-                let bundle = *bundle;
-                let fallback_refreshed_at_ms = bundle.refreshed_at_ms();
-                let fallback_date =
-                    local_date_for_ms(fallback_refreshed_at_ms).unwrap_or_else(current_local_date);
-                let (
-                    applied_rates,
-                    applied_date,
-                    applied_refreshed_at_ms,
-                    applied_sources_fp,
-                    applied_archive_rev,
-                ) = match publish_cache(
+                let refreshed = bundle.refreshed_at_ms();
+                let fallback_date = local_date_for_ms(refreshed).unwrap_or_else(current_local_date);
+                let cached = match publish_cache(
                     &cache_path,
                     &scope_key,
-                    rates_fp.clone(),
-                    bundle,
-                    *generation,
+                    current.rates.clone(),
+                    *bundle,
+                    generation,
                 ) {
                     Ok(PublishOutcome::Published(cached)) => {
-                        *generation = cached.generation;
                         crate::log_line(&format!(
                             "usage preloader updated cache gen={} files={} in {}ms",
                             cached.generation,
                             cached.bundle.week.scanned_files,
                             started.elapsed().as_millis()
                         ));
-                        (
-                            cached.rates_fingerprint,
-                            cached.local_date,
-                            cached.bundle.refreshed_at_ms(),
-                            cached.bundle.sources_fingerprint,
-                            Some(cached.bundle.all.archive.archive_revision),
-                        )
+                        Some(cached)
                     }
                     Ok(PublishOutcome::Superseded(existing)) => {
-                        *generation = (*generation).max(existing.generation);
                         crate::log_line(&format!(
                             "usage preloader kept newer cache gen={} after {}ms scan",
                             existing.generation,
                             started.elapsed().as_millis()
                         ));
-                        (
-                            existing.rates_fingerprint,
-                            existing.local_date,
-                            existing.bundle.refreshed_at_ms(),
-                            existing.bundle.sources_fingerprint,
-                            Some(existing.bundle.all.archive.archive_revision),
-                        )
+                        Some(existing)
                     }
                     Err(err) => {
                         crate::log_line(&format!("usage preloader failed to save cache: {err}"));
-                        (
-                            rates_fp,
-                            fallback_date,
-                            fallback_refreshed_at_ms,
-                            None,
-                            None,
-                        )
+                        None
                     }
                 };
-                let applied_hour = current_hour_start_ms(applied_refreshed_at_ms);
-                last_published_sources_fp = applied_sources_fp;
-                last_published_archive_rev = applied_archive_rev;
-                last_published_rates_fp = Some(applied_rates.clone());
-                last_published_date = Some(applied_date.clone());
-                last_published_hour_ms = applied_hour;
-                let mut state = shared
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state.has_completed_scan = true;
-                state.last_scan_completed_at = Some(Instant::now());
-                state.last_scan_rates = applied_rates;
-                state.last_scan_local_date = applied_date;
-                state.last_scan_hour_start_ms = applied_hour;
+                let stamp = if let Some(cached) = cached {
+                    generation = generation.max(cached.generation);
+                    let stamp = ScanStamp::from_cache(&cached);
+                    unchanged_key = scan_key(cached);
+                    stamp
+                } else {
+                    unchanged_key = None;
+                    ScanStamp {
+                        rates: current.rates,
+                        local_date: fallback_date,
+                        hour_start_ms: current_hour_start_ms(refreshed),
+                    }
+                };
+                published = Some(stamp.clone());
+                stamp
             }
-            Ok(IncrementalScanOutcome::Cancelled) => {}
+            Ok(IncrementalScanOutcome::Cancelled) => return Instant::now(),
             Err(_) => {
                 crate::log_line("usage preloader scan panicked; continuing");
+                return Instant::now();
             }
-        }
+        };
+        let mut state = shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.last_scan_completed_at = Some(Instant::now());
+        state.last_scan = applied;
+        drop(state);
         Instant::now()
     };
 
-    let mut last_scan = if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Relaxed) {
         return;
-    } else {
-        run_scan(&mut scanner, &mut generation)
-    };
+    }
+    let mut last_scan = run_scan();
 
     let mut first_dirty_at: Option<Instant> = None;
     let mut last_dirty_at: Option<Instant> = None;
@@ -894,7 +867,7 @@ fn run_preloader_loop(
         } else if signaled == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
             first_dirty_at = None;
             last_dirty_at = None;
-            last_scan = run_scan(&mut scanner, &mut generation);
+            last_scan = run_scan();
         } else {
             if signaled == WAIT_EVENT(WAIT_OBJECT_0.0 + 2) {
                 let dirty_now = Instant::now();
@@ -911,44 +884,40 @@ fn run_preloader_loop(
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     (
-                        state.last_scan_local_date != current_local_date(),
-                        state.last_scan_hour_start_ms != current_hour_start_ms(crate::now_ms()),
-                        state.last_scan_rates != rates_fingerprint(&rates_path),
+                        state.last_scan.local_date != current_local_date(),
+                        state.last_scan.hour_start_ms != current_hour_start_ms(crate::now_ms()),
+                        state.last_scan.rates != rates_fingerprint(&rates_path),
                     )
                 };
                 if dirty_due || periodic_due || date_changed || hour_changed || rates_changed {
                     first_dirty_at = None;
                     last_dirty_at = None;
-                    last_scan = run_scan(&mut scanner, &mut generation);
+                    last_scan = run_scan();
                 }
             }
         }
     }
 }
 
-static LOCAL_PRELOADER: OnceLock<Mutex<Option<UsagePreloaderHandle>>> = OnceLock::new();
-
-fn local_preloader_slot() -> &'static Mutex<Option<UsagePreloaderHandle>> {
-    LOCAL_PRELOADER.get_or_init(|| Mutex::new(None))
-}
+static LOCAL_PRELOADER: Mutex<Option<UsagePreloaderHandle>> = Mutex::new(None);
 
 /// Registers the tray's active preloader handle for fast in-process nudging on tray click.
 pub fn register_local_preloader(handle: UsagePreloaderHandle) {
-    *local_preloader_slot()
+    *LOCAL_PRELOADER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
 }
 
 /// Clears the process-local preloader handle during tray shutdown.
 pub fn clear_local_preloader() {
-    *local_preloader_slot()
+    *LOCAL_PRELOADER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
 /// Nudges the in-process tray preloader (if registered) before opening or focusing the popup.
 pub fn nudge_local_preloader() {
-    let handle = local_preloader_slot()
+    let handle = LOCAL_PRELOADER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
@@ -1103,8 +1072,6 @@ mod tests {
             PathChange::RatesChanged
         );
 
-        // SQLite `-shm` sidecars, temp/trace/lock files, and Antigravity scratch/steps/chunks
-        // must not mark the usage preloader dirty.
         assert_eq!(
             classify_changed_paths(
                 &[
@@ -1122,7 +1089,6 @@ mod tests {
             PathChange::None
         );
 
-        // Real transcript, WAL, and Cline/Roo `tasks/` writes still mark dirty.
         assert_eq!(
             classify_changed_paths(
                 &[dir.0.join(

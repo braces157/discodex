@@ -29,7 +29,6 @@ pub struct AreaLayerData {
     pub values: Vec<Option<f64>>,
 }
 
-/// Complete render specification passed into the DX11 GPUI chart canvas.
 #[derive(Clone)]
 pub struct PlotCanvasSpec {
     pub values: Vec<Option<f64>>,
@@ -62,8 +61,54 @@ pub fn plot_local_y(h: f32, v: f64, max_scale: f64) -> f32 {
     PLOT_PAD_TOP + (1.0 - norm) * usable_h
 }
 
-/// Main DX11 GPU plot painter supporting Area/Spline, Multi-Series Area, Wave Stacked Bars,
-/// Lollipop/Dots, Drag-to-Select Range Bands, Click-to-Pin Baseline Splits, and Spring Crosshairs.
+pub(super) struct Plot<'a> {
+    pub spec: &'a PlotCanvasSpec,
+    pub origin: Point<Pixels>,
+    pub w: f32,
+    pub h: f32,
+    pub base_y: Pixels,
+    pub usable_h: f32,
+    pub slot_w: f32,
+    pub pinned_val: Option<f64>,
+}
+
+impl Plot<'_> {
+    pub fn x(&self, index: usize) -> Pixels {
+        self.origin.x + px((index as f32 + 0.5) * self.slot_w)
+    }
+
+    pub fn y(&self, value: f64) -> Pixels {
+        self.origin.y + px(plot_local_y(self.h, value, self.spec.max_scale))
+    }
+
+    pub fn dot_color(&self, index: usize, value: f64) -> u32 {
+        match self.pinned_val {
+            None => self.spec.metric_color,
+            Some(_) if self.spec.pinned_idx.is_some_and(|pin| index < pin) => 0x71717A,
+            Some(pin) if value >= pin => ACCENT_POS,
+            Some(_) => ACCENT_ERR,
+        }
+    }
+}
+
+impl PlotCanvasSpec {
+    fn dimmed(&self, index: usize) -> bool {
+        if let Some((a, b)) = self.selected_range {
+            !(a.min(b)..=a.max(b)).contains(&index)
+        } else {
+            self.hovered_idx.is_some()
+                && self.hovered_idx != Some(index)
+                && self.pinned_idx != Some(index)
+        }
+    }
+
+    pub fn bar_height(&self, value: f64, index: usize, count: usize, usable_h: f32) -> f32 {
+        let wave = staggered_bar_reveal(self.reveal_t, index, count).max(0.02);
+        (((value * f64::from(wave)) / self.max_scale) * usable_h as f64).clamp(3.0, usable_h as f64)
+            as f32
+    }
+}
+
 pub fn paint_plot_canvas(bounds: Bounds<Pixels>, window: &mut Window, spec: &PlotCanvasSpec) {
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
@@ -74,18 +119,29 @@ pub fn paint_plot_canvas(bounds: Bounds<Pixels>, window: &mut Window, spec: &Plo
     let base_y = origin.y + px(h - PLOT_PAD_BOTTOM);
     let usable_h = (h - PLOT_PAD_TOP - PLOT_PAD_BOTTOM).max(1.0);
 
-    paint_backdrop_grid(origin, w, h, usable_h, window);
+    paint_backdrop_grid(origin, w, usable_h, window);
 
     let pinned_val = spec
         .pinned_idx
         .and_then(|idx| spec.values.get(idx).copied().flatten());
-    let y_for = |v: f64| -> Pixels { origin.y + px(plot_local_y(h, v, spec.max_scale)) };
+    let n = spec.values.len();
+    let slot_w = w / n.max(1) as f32;
+    let plot = Plot {
+        spec,
+        origin,
+        w,
+        h,
+        base_y,
+        usable_h,
+        slot_w,
+        pinned_val,
+    };
 
     if let Some(avg) = spec.avg_val
         && avg > 0.0
         && spec.max_scale > 0.0
     {
-        let avg_y = y_for(avg);
+        let avg_y = plot.y(avg);
         let dash_alpha = if pinned_val.is_some() { 0x22 } else { 0x4E };
         paint_dashed_hline(
             origin.x,
@@ -102,15 +158,11 @@ pub fn paint_plot_canvas(bounds: Bounds<Pixels>, window: &mut Window, spec: &Plo
         return;
     }
 
-    let n = spec.values.len();
-    let slot_w = w / n as f32;
-    let x_for = |i: usize| -> Pixels { origin.x + px((i as f32 + 0.5) * slot_w) };
-
     if let Some((a, b)) = spec.selected_range {
         let lo = a.min(b).min(n - 1);
         let hi = a.max(b).min(n - 1);
-        let x_lo = x_for(lo) - px(slot_w * 0.45);
-        let x_hi = x_for(hi) + px(slot_w * 0.45);
+        let x_lo = plot.x(lo) - px(slot_w * 0.45);
+        let x_hi = plot.x(hi) + px(slot_w * 0.45);
         let band_w = (x_hi - x_lo).max(px(6.0));
         window.paint_quad(fill(
             Bounds::new(point(x_lo, origin.y), size(band_w, px(h))),
@@ -125,24 +177,14 @@ pub fn paint_plot_canvas(bounds: Bounds<Pixels>, window: &mut Window, spec: &Plo
     }
 
     match spec.style {
-        ChartStyle::AreaLine => {
-            paint_area_series(
-                origin, w, h, base_y, slot_w, spec, pinned_val, &x_for, &y_for, window,
-            );
-        }
-        ChartStyle::StackedBar => {
-            paint_bar_series(origin, h, base_y, usable_h, slot_w, spec, &x_for, window);
-        }
-        ChartStyle::Lollipop => {
-            paint_lollipop_series(base_y, usable_h, spec, pinned_val, &x_for, &y_for, window);
-        }
+        ChartStyle::AreaLine => paint_area_series(&plot, window),
+        ChartStyle::StackedBar => paint_bar_series(&plot, window),
+        ChartStyle::Lollipop => paint_lollipop_series(&plot, window),
     }
 
-    let mut pin_y_px: Option<Pixels> = None;
     if let (Some(pin_idx), Some(pin_v)) = (spec.pinned_idx, pinned_val) {
-        let px_x = x_for(pin_idx);
-        let px_y = y_for(pin_v);
-        pin_y_px = Some(px_y);
+        let px_x = plot.x(pin_idx);
+        let px_y = plot.y(pin_v);
 
         paint_dashed_hline(
             origin.x,
@@ -167,31 +209,23 @@ pub fn paint_plot_canvas(bounds: Bounds<Pixels>, window: &mut Window, spec: &Plo
         && h_idx < n
         && spec.selected_range.is_none()
     {
-        paint_active_cursor(
-            origin, w, h, base_y, usable_h, slot_w, h_idx, pinned_val, pin_y_px, spec, &x_for,
-            &y_for, window,
-        );
+        paint_active_cursor(&plot, h_idx, window);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_active_cursor(
-    origin: Point<Pixels>,
-    w: f32,
-    h: f32,
-    base_y: Pixels,
-    usable_h: f32,
-    slot_w: f32,
-    h_idx: usize,
-    pinned_val: Option<f64>,
-    pin_y_px: Option<Pixels>,
-    spec: &PlotCanvasSpec,
-    x_for: &impl Fn(usize) -> Pixels,
-    y_for: &impl Fn(f64) -> Pixels,
-    window: &mut Window,
-) {
+fn paint_active_cursor(plot: &Plot<'_>, h_idx: usize, window: &mut Window) {
+    let Plot {
+        spec,
+        origin,
+        w,
+        h,
+        base_y,
+        usable_h,
+        slot_w,
+        pinned_val,
+    } = *plot;
     let n = spec.values.len();
-    let target_x = x_for(h_idx);
+    let target_x = plot.x(h_idx);
     let cur_x = if spec.style == ChartStyle::StackedBar {
         target_x
     } else {
@@ -204,12 +238,10 @@ fn paint_active_cursor(
         Some(v) => {
             let target_y =
                 if spec.style == ChartStyle::StackedBar && v > 0.0 && spec.max_scale > 0.0 {
-                    let wave = staggered_bar_reveal(spec.reveal_t, h_idx, n).max(0.02);
-                    let bar_h = (((v * f64::from(wave)) / spec.max_scale) * usable_h as f64)
-                        .clamp(3.0, usable_h as f64) as f32;
+                    let bar_h = spec.bar_height(v, h_idx, n, usable_h);
                     px(f32::from(base_y).round() - bar_h)
                 } else {
-                    y_for(v)
+                    plot.y(v)
                 };
             let cur_y = if spec.style == ChartStyle::StackedBar {
                 target_y
@@ -250,10 +282,10 @@ fn paint_active_cursor(
             );
 
             let ref_pair = if Some(h_idx) != spec.pinned_idx {
-                pin_y_px.zip(pinned_val).or_else(|| {
+                pinned_val.map(|v| (plot.y(v), v)).or_else(|| {
                     spec.avg_val
                         .filter(|a| *a > 0.0 && spec.max_scale > 0.0)
-                        .map(|a| (y_for(a), a))
+                        .map(|a| (plot.y(a), a))
                 })
             } else {
                 None
@@ -292,7 +324,7 @@ fn paint_active_cursor(
     }
 }
 
-fn paint_backdrop_grid(origin: Point<Pixels>, w: f32, _h: f32, usable_h: f32, window: &mut Window) {
+fn paint_backdrop_grid(origin: Point<Pixels>, w: f32, usable_h: f32, window: &mut Window) {
     for (frac, color, dashed) in [
         (0.0_f32, GRID_LINE, true),
         (0.25_f32, 0x1D1D22FF, true),
@@ -312,37 +344,25 @@ fn paint_backdrop_grid(origin: Point<Pixels>, w: f32, _h: f32, usable_h: f32, wi
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_bar_series(
-    origin: Point<Pixels>,
-    h: f32,
-    base_y: Pixels,
-    usable_h: f32,
-    slot_w: f32,
-    spec: &PlotCanvasSpec,
-    x_for: &impl Fn(usize) -> Pixels,
-    window: &mut Window,
-) {
-    let _ = h;
+fn paint_bar_series(plot: &Plot<'_>, window: &mut Window) {
+    let Plot {
+        spec,
+        origin,
+        base_y,
+        usable_h,
+        slot_w,
+        ..
+    } = *plot;
     let n = spec.bars.len();
     let bar_w = (slot_w * 0.62).clamp(6.0, 30.0);
     let slot_bg_w = (slot_w - 2.0).max(bar_w + 4.0);
     let base_y_f = f32::from(base_y).round();
 
     for (i, col) in spec.bars.iter().enumerate() {
-        let cx = x_for(i);
+        let cx = plot.x(i);
         let bar_x = px((f32::from(cx) - bar_w * 0.5).round());
         let is_hovered = spec.hovered_idx == Some(i) && spec.selected_range.is_none();
-        let is_pinned = spec.pinned_idx == Some(i);
-        let in_range = spec
-            .selected_range
-            .is_some_and(|(a, b)| i >= a.min(b) && i <= a.max(b));
-        let dimmed = if spec.selected_range.is_some() {
-            !in_range
-        } else {
-            spec.hovered_idx.is_some() && !is_hovered && !is_pinned
-        };
-        let wave = staggered_bar_reveal(spec.reveal_t, i, n).max(0.02);
+        let dimmed = spec.dimmed(i);
         let is_live_buffer = spec.live_bucket_idx == Some(i);
 
         if is_hovered {
@@ -367,37 +387,22 @@ fn paint_bar_series(
 
         match col.value {
             Some(v) if v > 0.0 && spec.max_scale > 0.0 => {
-                let total_h = (((v * f64::from(wave)) / spec.max_scale) * usable_h as f64)
-                    .clamp(3.0, usable_h as f64) as f32;
+                let total_h = spec.bar_height(v, i, n, usable_h);
                 let bar_top = base_y_f - total_h;
 
+                let segment = |y, height, color, is_top, window: &mut Window| {
+                    let bounds = Bounds::new(point(bar_x, px(y)), size(px(bar_w), px(height)));
+                    let alpha = if dimmed { 0x45 } else { 0xF5 };
+                    paint_flat_bar_segment(bounds, rgba(with_alpha(color, alpha)), is_top, window);
+                };
                 if col.segments.is_empty() {
-                    paint_flat_bar_segment(
-                        bar_x,
-                        bar_top,
-                        bar_w,
-                        total_h,
-                        spec.metric_color,
-                        true,
-                        dimmed,
-                        window,
-                    );
+                    segment(bar_top, total_h, spec.metric_color, true, window);
                 } else {
                     let weights: Vec<u64> = col.segments.iter().map(|(w, _)| *w).collect();
                     let slices = layout_stacked_bar(base_y_f, total_h, &weights);
                     for (pos, slice) in slices.iter().enumerate() {
                         let (_, seg_col) = col.segments[slice.index];
-                        paint_flat_bar_segment(
-                            bar_x,
-                            slice.y,
-                            bar_w,
-                            slice.height,
-                            seg_col,
-                            pos == 0,
-                            dimmed,
-                            window,
-                        );
-                        // Crisp 1px matte seam between adjacent slices (never shifts baseline)
+                        segment(slice.y, slice.height, seg_col, pos == 0, window);
                         if pos > 0 {
                             window.paint_quad(fill(
                                 Bounds::new(
@@ -463,46 +468,30 @@ fn paint_bar_series(
     }
 }
 
-fn paint_lollipop_series(
-    base_y: Pixels,
-    usable_h: f32,
-    spec: &PlotCanvasSpec,
-    pinned_val: Option<f64>,
-    x_for: &impl Fn(usize) -> Pixels,
-    y_for: &impl Fn(f64) -> Pixels,
-    window: &mut Window,
-) {
+fn paint_lollipop_series(plot: &Plot<'_>, window: &mut Window) {
+    let Plot {
+        spec,
+        base_y,
+        pinned_val,
+        ..
+    } = *plot;
     let n = spec.values.len();
     let peak_idx = peak_index(&spec.values);
-    let anchor_y = pinned_val.map(y_for).unwrap_or(base_y);
+    let anchor_y = pinned_val.map(|v| plot.y(v)).unwrap_or(base_y);
 
     for (i, val) in spec.values.iter().enumerate() {
-        let cx = x_for(i);
+        let cx = plot.x(i);
         let is_hovered = spec.hovered_idx == Some(i) && spec.selected_range.is_none();
         let is_pinned = spec.pinned_idx == Some(i);
         let in_range = spec
             .selected_range
             .is_some_and(|(a, b)| i >= a.min(b) && i <= a.max(b));
-        let dimmed = if spec.selected_range.is_some() {
-            !in_range
-        } else {
-            spec.hovered_idx.is_some() && !is_hovered && !is_pinned
-        };
+        let dimmed = spec.dimmed(i);
         let wave = staggered_bar_reveal(spec.reveal_t, i, n).max(0.02);
 
         if let Some(v) = *val {
-            let dot_col = if let Some(pv) = pinned_val {
-                if spec.pinned_idx.is_some_and(|pi| i < pi) {
-                    0x71717A
-                } else if v >= pv {
-                    ACCENT_POS
-                } else {
-                    ACCENT_ERR
-                }
-            } else {
-                spec.metric_color
-            };
-            let target_y = y_for(v);
+            let dot_col = plot.dot_color(i, v);
+            let target_y = plot.y(v);
             let cur_y = anchor_y + px((f32::from(target_y) - f32::from(anchor_y)) * wave);
             let top = cur_y.min(anchor_y);
             let bot = cur_y.max(anchor_y);
@@ -549,7 +538,6 @@ fn paint_lollipop_series(
                 window.paint_quad(ring);
             }
         } else {
-            let _ = usable_h;
             let mut dot = fill(
                 Bounds::new(
                     point(cx - px(3.0), base_y - px(6.0)),
@@ -563,22 +551,15 @@ fn paint_lollipop_series(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_flat_bar_segment(
-    x: Pixels,
-    y: f32,
-    w: f32,
-    h: f32,
-    color: u32,
+    bounds: Bounds<Pixels>,
+    color: gpui::Rgba,
     is_top: bool,
-    dimmed: bool,
     window: &mut Window,
 ) {
-    let alpha = if dimmed { 0x45 } else { 0xF5 };
-    let mut quad = fill(
-        Bounds::new(point(x, px(y)), size(px(w), px(h))),
-        rgba(with_alpha(color, alpha)),
-    );
+    let mut quad = fill(bounds, color);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
     quad.corner_radii = if is_top {
         // Strictly bounded radius (r <= h * 0.8 and 0 bottom) prevents GPUI SDF hat artifacts
         let r = 3.0_f32.min(h * 0.8).min(w * 0.4);

@@ -37,12 +37,13 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::Value;
 
+use super::common::{sanitize_call_id, sanitize_id};
 #[cfg(test)]
 use super::open_database;
-use super::{StoreEvent, column_json, column_text_opt};
+use super::{StoreEvent, column_json, column_text};
 use crate::events::{
     ParsedEvent, ToolActivity, basename, classify_tool, detect_project_root, extract_file_basename,
-    language_from_file, project_name, timestamp_ms,
+    project_name, timestamp_ms,
 };
 
 const ROW_LIMIT: i64 = 200;
@@ -136,8 +137,6 @@ pub(crate) fn poll_connection(
     let mut events = Vec::new();
     let mut cache: HashMap<String, Option<SessionInfo>> = HashMap::new();
 
-    // The durable event log is the primary source; the message projection is
-    // only read when the log does not exist.
     if !poll_event_log(connection, &mut cache, seen, &mut events) {
         poll_messages(connection, &mut cache, seen, &mut events);
     }
@@ -145,10 +144,6 @@ pub(crate) fn poll_connection(
     events
 }
 
-/// Read the durable event log.
-///
-/// Returns `false` when the log does not exist (or lost its `type` column) so
-/// that the caller can fall back to the message projection.
 fn poll_event_log(
     connection: &Connection,
     cache: &mut HashMap<String, Option<SessionInfo>>,
@@ -178,8 +173,6 @@ fn poll_event_log(
         records
     };
 
-    // The query returns the newest rows first; report them oldest first so the
-    // presence follows the order of the conversation.
     for record in records.into_iter().rev() {
         let key = record_key(&record);
         if !seen.insert(key) {
@@ -274,7 +267,7 @@ fn table_columns(connection: &Connection, table: &str) -> Option<HashSet<String>
     };
     let mut columns = HashSet::new();
     while let Ok(Some(row)) = rows.next() {
-        if let Some(name) = column_text_opt(row, "name") {
+        if let Some(name) = column_text(row, "name") {
             columns.insert(name.to_ascii_lowercase());
         }
     }
@@ -286,28 +279,28 @@ fn table_columns(connection: &Connection, table: &str) -> Option<HashSet<String>
 }
 
 fn event_record(row: &rusqlite::Row<'_>) -> Option<EventRecord> {
-    let kind = column_text_opt(row, "type")
-        .or_else(|| column_text_opt(row, "event_type"))?
+    let kind = column_text(row, "type")
+        .or_else(|| column_text(row, "event_type"))?
         .trim()
         .to_string();
     if kind.is_empty() {
         return None;
     }
 
-    let data = json_column(row, "data");
-    let session = column_text_opt(row, "session_id")
-        .or_else(|| column_text_opt(row, "aggregate_id"))
+    let data = column_json(row, "data");
+    let session = column_text(row, "session_id")
+        .or_else(|| column_text(row, "aggregate_id"))
         .or_else(|| data.as_ref().and_then(data_session))
         .map(|session| session.trim().to_string())
         .filter(|session| !session.is_empty())?;
 
     Some(EventRecord {
-        id: column_text_opt(row, "id"),
+        id: column_text(row, "id"),
         session,
         kind,
         data,
         created_ms: row_time_ms(row),
-        seq: column_text_opt(row, "seq"),
+        seq: column_text(row, "seq"),
     })
 }
 
@@ -347,8 +340,8 @@ fn record_key(record: &EventRecord) -> String {
 }
 
 fn row_time_ms(row: &rusqlite::Row<'_>) -> Option<i64> {
-    for name in TIME_COLUMNS {
-        let Some(text) = column_text_opt(row, name) else {
+    for &name in TIME_COLUMNS {
+        let Some(text) = column_text(row, name) else {
             continue;
         };
         let text = text.trim();
@@ -365,11 +358,6 @@ fn row_time_ms(row: &rusqlite::Row<'_>) -> Option<i64> {
         }
     }
     None
-}
-
-fn json_column(row: &rusqlite::Row<'_>, name: &str) -> Option<Value> {
-    let index = row.as_ref().column_index(name).ok()?;
-    column_json(row, index)
 }
 
 fn query_session_info(connection: &Connection, session: &str) -> Option<SessionInfo> {
@@ -396,10 +384,10 @@ fn query_session_info_by_id(connection: &Connection, session: &str) -> Option<Se
             continue;
         };
         return Some(SessionInfo {
-            directory: column_text_opt(row, "directory"),
-            model: json_column(row, "model"),
-            is_subagent: column_text_opt(row, "parent_id")
-                .or_else(|| column_text_opt(row, "parent_session_id"))
+            directory: column_text(row, "directory"),
+            model: column_json(row, "model"),
+            is_subagent: column_text(row, "parent_id")
+                .or_else(|| column_text(row, "parent_session_id"))
                 .is_some_and(|parent| !parent.trim().is_empty()),
         });
     }
@@ -415,12 +403,12 @@ fn query_session_info_by_scan(connection: &Connection, session: &str) -> Option<
             continue;
         };
         while let Ok(Some(row)) = rows.next() {
-            if column_text_opt(row, "id").as_deref() == Some(session) {
+            if column_text(row, "id").as_deref() == Some(session) {
                 return Some(SessionInfo {
-                    directory: column_text_opt(row, "directory"),
-                    model: json_column(row, "model"),
-                    is_subagent: column_text_opt(row, "parent_id")
-                        .or_else(|| column_text_opt(row, "parent_session_id"))
+                    directory: column_text(row, "directory"),
+                    model: column_json(row, "model"),
+                    is_subagent: column_text(row, "parent_id")
+                        .or_else(|| column_text(row, "parent_session_id"))
                         .is_some_and(|parent| !parent.trim().is_empty()),
                 });
             }
@@ -461,7 +449,7 @@ fn record_events(
 
     match record.kind.as_str() {
         "session.execution.started" => events.push(ParsedEvent::TaskStarted {
-            started_at_ms: record.created_ms.unwrap_or_else(now_ms),
+            started_at_ms: record.created_ms.unwrap_or_else(crate::now_ms),
         }),
         "session.step.started" => events.push(ParsedEvent::Thinking { reasoning: None }),
         "session.execution.succeeded"
@@ -515,8 +503,6 @@ fn record_events(
                 None => events.push(ParsedEvent::ToolFinished),
             }
         }
-        // "session.created" needs no event of its own: the workspace and the
-        // model are reported with the first row of the session.
         _ => {}
     }
 
@@ -544,11 +530,6 @@ fn push_session_facts(
     }
 }
 
-/// The workspace of a conversation.
-///
-/// The session row is authoritative; the payload of a `session.created` event
-/// is the fallback. When neither is known the file a tool touched is used, but
-/// only when it is an absolute path.
 fn session_workspace(data: &Value, info: Option<&SessionInfo>) -> Option<(String, String)> {
     if let Some(directory) = info
         .and_then(|info| info.directory.clone())
@@ -598,7 +579,7 @@ fn model_labels(data: &Value, info: Option<&SessionInfo>) -> Vec<String> {
     if let Some(label) = data
         .get("agent")
         .and_then(Value::as_str)
-        .and_then(sanitize_model_id)
+        .and_then(sanitize_id)
         && !labels.contains(&label)
     {
         labels.push(label);
@@ -607,24 +588,21 @@ fn model_labels(data: &Value, info: Option<&SessionInfo>) -> Vec<String> {
     labels
 }
 
-/// The label of a model reference.
-///
-/// A model reference is an object (`{id, providerID}`) or a plain id.
 fn model_label(model: &Value) -> Option<String> {
     match model {
-        Value::String(text) => sanitize_model_id(text),
+        Value::String(text) => sanitize_id(text),
         Value::Object(_) => {
             let id = model
                 .get("id")
                 .and_then(Value::as_str)
                 .or_else(|| model.get("modelID").and_then(Value::as_str))?;
-            let id = sanitize_model_id(id)?;
+            let id = sanitize_id(id)?;
             let provider = model
                 .get("providerID")
                 .or_else(|| model.get("provider_id"))
                 .or_else(|| model.get("provider"))
                 .and_then(Value::as_str)
-                .and_then(sanitize_model_id);
+                .and_then(sanitize_id);
             match provider {
                 Some(provider) => {
                     let combined = format!("{provider}/{id}");
@@ -639,34 +617,6 @@ fn model_label(model: &Value) -> Option<String> {
         }
         _ => None,
     }
-}
-
-fn sanitize_model_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_call_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-' | b'/'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
 }
 
 fn call_id(data: &Value) -> Option<String> {
@@ -700,21 +650,10 @@ fn tool_activity(name: &str, input: &Value) -> ToolActivity {
     let file = extract_file_basename(input)
         .or_else(|| legacy_file_basename(input))
         .filter(|name| name != "." && name != "..");
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label: label.to_string(),
-        file,
-        language,
-    }
+    ToolActivity::with_file(label, file)
 }
 
-/// The basename of a file argument of an older build.
-///
-/// Current builds use `path`; older ones used `filePath`. The patch tool
-/// carries the file name inside the patch text.
+/// Older builds used filePath. Patch tools embed paths in patch text.
 fn legacy_file_basename(input: &Value) -> Option<String> {
     for key in ["filePath", "file_path", "file", "path"] {
         if let Some(path) = input.get(key).and_then(Value::as_str)
@@ -746,12 +685,12 @@ fn legacy_file_basename(input: &Value) -> Option<String> {
 }
 
 fn message_record(row: &rusqlite::Row<'_>) -> Option<MessageRecord> {
-    let id = column_text_opt(row, "id")?.trim().to_string();
+    let id = column_text(row, "id")?.trim().to_string();
     if id.is_empty() {
         return None;
     }
-    let session = column_text_opt(row, "session_id")
-        .or_else(|| column_text_opt(row, "sessionID"))?
+    let session = column_text(row, "session_id")
+        .or_else(|| column_text(row, "sessionID"))?
         .trim()
         .to_string();
     if session.is_empty() {
@@ -760,10 +699,10 @@ fn message_record(row: &rusqlite::Row<'_>) -> Option<MessageRecord> {
     Some(MessageRecord {
         id,
         session,
-        kind: column_text_opt(row, "type").unwrap_or_default(),
-        data: json_column(row, "data"),
+        kind: column_text(row, "type").unwrap_or_default(),
+        data: column_json(row, "data"),
         created_ms: row_time_ms(row),
-        updated_ms: column_text_opt(row, "time_updated")
+        updated_ms: column_text(row, "time_updated")
             .and_then(|text| text.trim().parse::<i64>().ok()),
     })
 }
@@ -798,7 +737,7 @@ fn message_events(
 
     match record.kind.to_ascii_lowercase().as_str() {
         "user" => events.push(ParsedEvent::TaskStarted {
-            started_at_ms: record.created_ms.unwrap_or_else(now_ms),
+            started_at_ms: record.created_ms.unwrap_or_else(crate::now_ms),
         }),
         "assistant" => {
             let Some(Value::Array(content)) = data.get("content") else {
@@ -844,14 +783,6 @@ fn message_events(
     }
 
     events
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 #[cfg(test)]
@@ -947,7 +878,6 @@ mod tests {
         assert!(!found.contains(&root.join("opencode.db-shm")));
         assert!(!found.contains(&root.join("unrelated.db")));
 
-        // A root that does not exist yields nothing.
         assert!(databases(&root.join("missing")).is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1276,11 +1206,11 @@ mod tests {
 
         let debug = format!("{events:?}");
         assert!(!debug.contains("PRIVATE"));
-        assert_eq!(sanitize_model_id("PRIVATE prose text"), None);
-        assert_eq!(sanitize_model_id(""), None);
-        assert_eq!(sanitize_model_id(&"a".repeat(129)), None);
+        assert_eq!(sanitize_id("PRIVATE prose text"), None);
+        assert_eq!(sanitize_id(""), None);
+        assert_eq!(sanitize_id(&"a".repeat(129)), None);
         assert_eq!(
-            sanitize_model_id("openai/gpt-5-codex:v2"),
+            sanitize_id("openai/gpt-5-codex:v2"),
             Some("openai/gpt-5-codex:v2".to_string())
         );
 

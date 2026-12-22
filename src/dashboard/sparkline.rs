@@ -29,8 +29,6 @@ pub fn contiguous_known_runs(values: &[Option<f64>]) -> Vec<Vec<(usize, f64)>> {
     runs
 }
 
-/// Renders a full-width GPU-accelerated Hero KPI sparkline ribbon using Fritsch-Carlson
-/// monotone splines, DX11 Oklab vertical gradients, luminous glow, and an illuminated live beacon.
 pub fn sparkline(values: Vec<Option<f64>>, color: u32) -> impl IntoElement {
     div().w_full().h(px(34.)).child(
         canvas(

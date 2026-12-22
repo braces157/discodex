@@ -7,16 +7,13 @@ use gpui::{
 
 use super::{
     Action, Dashboard,
-    chart_canvas::{
-        AreaLayerData, BarColumnData, PLOT_PAD_BOTTOM, PLOT_PAD_TOP, PlotCanvasSpec,
-        paint_plot_canvas, plot_local_y,
+    chart_canvas::{AreaLayerData, BarColumnData, PlotCanvasSpec, paint_plot_canvas, plot_local_y},
+    chart_math::compute_nice_scale,
+    chart_readout::{
+        ChartSummary, EditorialHeaderModel, render_crosshair_pill, render_editorial_header,
+        render_y_axis_rail,
     },
-    chart_math::{compute_nice_scale, last_known_index, staggered_bar_reveal},
-    chart_readout::{render_crosshair_pill, render_editorial_header, render_y_axis_rail},
-    format::{
-        ChartStyle, Metric, StackBreakdown, compute_chart_avg, effective_stack_breakdown,
-        format_metric_value,
-    },
+    format::{ChartStyle, Metric, StackBreakdown, effective_stack_breakdown, format_metric_value},
     series::ChartPoint,
     sparkline::{build_legend_items, build_x_axis_labels},
     theme::{
@@ -209,15 +206,172 @@ pub fn render_chart_card(
     cx: &mut Context<Dashboard>,
 ) -> impl IntoElement + use<> {
     let points = params.points;
+    let (canvas_spec, summary) = prepare_chart(&params);
+    let hovered_idx = canvas_spec.hovered_idx;
+    let editorial_header = (!points.is_empty()).then(|| {
+        let model = EditorialHeaderModel::build(&params, &canvas_spec, &summary);
+        render_editorial_header(model, cx)
+    });
+    let show_provider_stack = params.metric == Metric::Tokens
+        && (params.chart_style == ChartStyle::StackedBar
+            || params.chart_style == ChartStyle::AreaLine)
+        && params.provider_filter.is_none()
+        && params.provider_count > 1;
+    let controls_row = render_chart_controls(&params, show_provider_stack, cx);
+
+    div()
+        .bg(rgb(BG_SURFACE))
+        .border_1()
+        .border_color(rgba(BORDER_SUBTLE))
+        .rounded(px(10.))
+        .overflow_hidden()
+        .p(px(13.))
+        .flex()
+        .flex_col()
+        .gap(px(9.))
+        .child(controls_row)
+        .children(editorial_header)
+        .child(if points.is_empty() {
+            div()
+                .h(px(96.))
+                .rounded(px(9.))
+                .bg(rgb(BG_RECESSED))
+                .border_1()
+                .border_color(rgba(BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .text_color(rgb(TEXT_MUTED))
+                .child("No timestamped usage in this period")
+        } else {
+            render_plot(&params, canvas_spec, cx)
+        })
+        .children(render_x_axis(&params, hovered_idx))
+        .children(render_legend(&params))
+        .when(summary.has_unknown, |this| {
+            this.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(ACCENT_AMBER))
+                    .child("Hatched amber markers indicate incomplete daily records."),
+            )
+        })
+}
+
+fn render_x_axis(params: &ChartParams<'_>, hovered_idx: Option<usize>) -> Option<gpui::Div> {
+    let point_count = params.points.len();
+    let x_labels = build_x_axis_labels(params.points, params.is_hourly);
+    if x_labels.is_empty() {
+        return None;
+    }
+    let edge_flush = point_count > 7;
+    let slot_labels: Vec<Option<String>> = (0..point_count)
+        .map(|i| {
+            x_labels
+                .iter()
+                .find(|(idx, _)| *idx == i)
+                .map(|(_, lbl)| lbl.clone())
+        })
+        .collect();
+    Some(
+        div()
+            .pl(px(1.))
+            .pr(px(Y_AXIS_WIDTH + 7.0))
+            .h(px(15.))
+            .flex()
+            .items_center()
+            .children(slot_labels.into_iter().enumerate().map(|(i, maybe_lbl)| {
+                let is_active = hovered_idx == Some(i);
+                let align_start = edge_flush && i == 0;
+                let align_end = edge_flush && i + 1 == point_count;
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .when(align_start, |d| d.justify_start())
+                    .when(align_end, |d| d.justify_end())
+                    .when(!align_start && !align_end, |d| d.justify_center())
+                    .when_some(maybe_lbl, |slot, lbl| {
+                        slot.child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.))
+                                .when(is_active, |t| {
+                                    t.font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                })
+                                .when(!is_active, |t| t.text_color(rgb(TEXT_SECONDARY)))
+                                .whitespace_nowrap()
+                                .child(lbl),
+                        )
+                    })
+            })),
+    )
+}
+
+fn render_legend(params: &ChartParams<'_>) -> Option<gpui::Div> {
+    let legend_items = build_legend_items(
+        params.points,
+        params.metric,
+        params.chart_style,
+        params.stack_by,
+        params.provider_filter,
+        params.provider_count,
+    );
+    let suffix = if params.is_hourly {
+        Some("24h local · live buffer hatched")
+    } else if params.truncated {
+        Some("Latest 30 days · Full range in totals")
+    } else {
+        None
+    };
+
+    if legend_items.is_empty() && suffix.is_none() {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .children(legend_items.into_iter().map(|(label, color)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(px(10.))
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child(div().size(px(7.)).rounded(px(2.)).bg(rgb(color)))
+                            .child(label)
+                    })),
+            )
+            .when_some(suffix, |row, note| {
+                row.child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(note),
+                )
+            }),
+    )
+}
+
+pub(super) fn prepare_chart(params: &ChartParams<'_>) -> (PlotCanvasSpec, ChartSummary) {
+    let points = params.points;
     let point_count = points.len();
     let values: Vec<Option<f64>> = points.iter().map(|p| p.value(params.metric)).collect();
-    let area_layers = build_area_layers(points, &params);
-    // Keep one aggregate scale across plot curves, readouts, Y-axis rail, and cursor spring
-    let max_raw = values.iter().flatten().copied().fold(0.0_f64, f64::max);
-    let max_scale = compute_nice_scale(max_raw);
-    let total: f64 = values.iter().flatten().sum();
-    let has_unknown = values.iter().any(Option::is_none);
-    let (avg_val, avg_partial) = compute_chart_avg(&values);
+    let area_layers = build_area_layers(points, params);
+    let summary = ChartSummary::compute(&values);
     let metric_color = params.metric.accent(params.accent);
 
     let pinned_idx = params
@@ -227,56 +381,19 @@ pub fn render_chart_card(
     let selected_range = params
         .selected_range
         .filter(|&(a, b)| a < point_count && b < point_count && a != b);
-    let latest_val = last_known_index(&values).and_then(|i| values[i]);
-
-    let editorial_header = (!points.is_empty()).then(|| {
-        render_editorial_header(
-            points,
-            &values,
-            hovered_idx,
-            pinned_idx,
-            selected_range,
-            &params,
-            total,
-            max_raw,
-            avg_val,
-            avg_partial,
-            has_unknown,
-            metric_color,
-            cx,
-        )
-    });
-
-    let show_provider_stack = params.metric == Metric::Tokens
-        && (params.chart_style == ChartStyle::StackedBar
-            || params.chart_style == ChartStyle::AreaLine)
-        && params.provider_filter.is_none()
-        && params.provider_count > 1;
-    let controls_row = render_chart_controls(&params, show_provider_stack, cx);
-
-    let x_labels = build_x_axis_labels(points, params.is_hourly);
-    let legend_items = build_legend_items(
-        points,
-        params.metric,
-        params.chart_style,
-        params.stack_by,
-        params.provider_filter,
-        params.provider_count,
-    );
-
     let live_bucket_idx = if params.is_hourly || !params.truncated {
         point_count.checked_sub(1)
     } else {
         None
     };
 
-    let bars = build_bar_columns(points, &values, &params);
+    let bars = build_bar_columns(points, &values, params);
     let canvas_spec = PlotCanvasSpec {
-        values: values.clone(),
+        values,
         bars,
         area_layers,
-        max_scale,
-        avg_val,
+        max_scale: compute_nice_scale(summary.max_raw),
+        avg_val: summary.average(),
         metric_color,
         style: params.chart_style,
         hovered_idx,
@@ -288,36 +405,27 @@ pub fn render_chart_card(
         live_bucket_idx,
     };
 
-    let active_bar_local_y = if params.chart_style == ChartStyle::StackedBar && max_scale > 0.0 {
-        let active_idx = hovered_idx.or_else(|| last_known_index(&values));
-        active_idx.and_then(|idx| {
-            let v = values.get(idx).copied().flatten()?;
-            if v > 0.0 {
-                let usable_h = (PLOT_HEIGHT - PLOT_PAD_TOP - PLOT_PAD_BOTTOM).max(1.0);
-                let wave = staggered_bar_reveal(params.reveal_t, idx, point_count).max(0.02);
-                let bar_h = (((v * f64::from(wave)) / max_scale) * usable_h as f64)
-                    .clamp(3.0, usable_h as f64) as f32;
-                Some((PLOT_HEIGHT - PLOT_PAD_BOTTOM).round() - bar_h)
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    };
+    (canvas_spec, summary)
+}
 
-    let y_axis_rail = render_y_axis_rail(
-        params.metric,
+fn render_plot(
+    params: &ChartParams<'_>,
+    canvas_spec: PlotCanvasSpec,
+    cx: &mut Context<Dashboard>,
+) -> gpui::Div {
+    let points = params.points;
+    let point_count = points.len();
+    let PlotCanvasSpec {
+        avg_val,
         max_scale,
-        hovered_idx.and_then(|i| values[i]),
-        latest_val,
-        pinned_idx.and_then(|i| values[i]),
-        hovered_idx == pinned_idx,
-        params.cursor_norm_y,
-        active_bar_local_y,
         metric_color,
-    );
-
+        hovered_idx,
+        pinned_idx,
+        selected_range,
+        ..
+    } = canvas_spec;
+    let values = &canvas_spec.values;
+    let y_axis_rail = render_y_axis_rail(params.metric, &canvas_spec);
     let avg_tag = avg_val
         .filter(|&a| a > 0.0 && max_scale > 0.0 && pinned_idx.is_none())
         .map(|avg| {
@@ -354,259 +462,136 @@ pub fn render_chart_card(
             )
         });
 
-    let bounds_paint = params.plot_bounds.clone();
-    let bounds_move = params.plot_bounds.clone();
-    let bounds_down = params.plot_bounds.clone();
-    let bounds_up = params.plot_bounds.clone();
-    let known_mask: Vec<bool> = values.iter().map(Option::is_some).collect();
-    let known_up = known_mask.clone();
-
     div()
-        .bg(rgb(BG_SURFACE))
+        .h(px(PLOT_HEIGHT))
+        .flex()
+        .gap(px(6.))
+        .child(
+            render_plot_stage(params.plot_bounds.clone(), canvas_spec, cx)
+                .children(avg_tag)
+                .children(crosshair_pill),
+        )
+        .child(y_axis_rail)
+}
+
+fn render_plot_stage(
+    bounds_paint: Rc<Cell<Option<Bounds<Pixels>>>>,
+    canvas_spec: PlotCanvasSpec,
+    cx: &mut Context<Dashboard>,
+) -> gpui::Stateful<gpui::Div> {
+    let point_count = canvas_spec.values.len();
+    let bounds_move = bounds_paint.clone();
+    let bounds_down = bounds_paint.clone();
+    let bounds_up = bounds_paint.clone();
+    let known_mask: Vec<bool> = canvas_spec.values.iter().map(Option::is_some).collect();
+    div()
+        .id("chart-plot-stage")
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .relative()
+        .cursor_pointer()
+        .rounded(px(9.))
+        .bg(rgb(BG_RECESSED))
         .border_1()
         .border_color(rgba(BORDER_SUBTLE))
-        .rounded(px(10.))
         .overflow_hidden()
-        .p(px(13.))
-        .flex()
-        .flex_col()
-        .gap(px(9.))
-        .child(controls_row)
-        .children(editorial_header)
-        .child(if points.is_empty() {
-            div()
-                .h(px(96.))
-                .rounded(px(9.))
-                .bg(rgb(BG_RECESSED))
-                .border_1()
-                .border_color(rgba(BORDER_SUBTLE))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.5))
-                .text_color(rgb(TEXT_MUTED))
-                .child("No timestamped usage in this period")
-        } else {
-            div()
-                .h(px(PLOT_HEIGHT))
-                .flex()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .id("chart-plot-stage")
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .relative()
-                        .cursor_pointer()
-                        .rounded(px(9.))
-                        .bg(rgb(BG_RECESSED))
-                        .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
-                        .overflow_hidden()
-                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            if !*hovered
-                                && this.drag_anchor_idx.is_none()
-                                && this.hovered_chart_idx.is_some()
-                            {
-                                this.hovered_chart_idx = None;
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                            let Some(b) = bounds_move.get() else {
-                                return;
-                            };
-                            let Some(idx) = index_from_x(b, event.position.x, point_count) else {
-                                return;
-                            };
-                            let mut dirty = false;
-                            if this.hovered_chart_idx != Some(idx) {
-                                this.hovered_chart_idx = Some(idx);
-                                dirty = true;
-                            }
-                            if let Some(anchor) = this.drag_anchor_idx {
-                                let next_range = (anchor != idx).then_some((anchor, idx));
-                                if this.selected_range != next_range {
-                                    this.selected_range = next_range;
-                                    dirty = true;
-                                }
-                            }
-                            if dirty {
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                let Some(b) = bounds_down.get() else {
-                                    return;
-                                };
-                                if let Some(idx) = index_from_x(b, event.position.x, point_count) {
-                                    this.drag_anchor_idx = Some(idx);
-                                    this.hovered_chart_idx = Some(idx);
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |this, event: &MouseUpEvent, _, cx| {
-                                let Some(anchor) = this.drag_anchor_idx.take() else {
-                                    return;
-                                };
-                                let end_idx = bounds_up
-                                    .get()
-                                    .and_then(|b| index_from_x(b, event.position.x, point_count))
-                                    .unwrap_or(anchor);
-                                if end_idx != anchor {
-                                    this.selected_range = Some((anchor, end_idx));
-                                    this.pinned_baseline_idx = None;
-                                } else {
-                                    if this.selected_range.take().is_none()
-                                        && known_up.get(anchor).copied().unwrap_or(false)
-                                    {
-                                        let next = if this.pinned_baseline_idx == Some(anchor) {
-                                            None
-                                        } else {
-                                            Some(anchor)
-                                        };
-                                        this.pinned_baseline_idx = next;
-                                    }
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_up_out(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                if this.drag_anchor_idx.take().is_some() {
-                                    if this.selected_range.is_some() {
-                                        this.pinned_baseline_idx = None;
-                                    }
-                                    this.hovered_chart_idx = None;
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .child(
-                            canvas(
-                                move |bounds, _, _| {
-                                    bounds_paint.set(Some(bounds));
-                                    bounds
-                                },
-                                move |_, bounds, window, _| {
-                                    paint_plot_canvas(bounds, window, &canvas_spec);
-                                },
-                            )
-                            .size_full()
-                            .absolute()
-                            .inset_0(),
-                        )
-                        .children(avg_tag)
-                        .children(crosshair_pill),
-                )
-                .child(y_axis_rail)
-        })
-        .when(!x_labels.is_empty(), |this| {
-            let edge_flush = point_count > 7;
-            let slot_labels: Vec<Option<String>> = (0..point_count)
-                .map(|i| {
-                    x_labels
-                        .iter()
-                        .find(|(idx, _)| *idx == i)
-                        .map(|(_, lbl)| lbl.clone())
-                })
-                .collect();
-            this.child(
-                div()
-                    .pl(px(1.))
-                    .pr(px(Y_AXIS_WIDTH + 7.0))
-                    .h(px(15.))
-                    .flex()
-                    .items_center()
-                    .children(slot_labels.into_iter().enumerate().map(|(i, maybe_lbl)| {
-                        let is_active = hovered_idx == Some(i);
-                        let align_start = edge_flush && i == 0;
-                        let align_end = edge_flush && i + 1 == point_count;
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .when(align_start, |d| d.justify_start())
-                            .when(align_end, |d| d.justify_end())
-                            .when(!align_start && !align_end, |d| d.justify_center())
-                            .when_some(maybe_lbl, |slot, lbl| {
-                                slot.child(
-                                    div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(10.))
-                                        .when(is_active, |t| {
-                                            t.font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(TEXT_PRIMARY))
-                                        })
-                                        .when(!is_active, |t| t.text_color(rgb(TEXT_SECONDARY)))
-                                        .whitespace_nowrap()
-                                        .child(lbl),
-                                )
-                            })
-                    })),
-            )
-        })
-        .when(
-            !legend_items.is_empty() || params.is_hourly || params.truncated,
-            |this| {
-                let suffix = if params.is_hourly {
-                    Some("24h local · live buffer hatched")
-                } else if params.truncated {
-                    Some("Latest 30 days · Full range in totals")
-                } else {
-                    None
+        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            if !*hovered && this.drag_anchor_idx.is_none() && this.hovered_chart_idx.is_some() {
+                this.hovered_chart_idx = None;
+                cx.notify();
+            }
+        }))
+        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+            let Some(b) = bounds_move.get() else {
+                return;
+            };
+            let Some(idx) = index_from_x(b, event.position.x, point_count) else {
+                return;
+            };
+            let mut dirty = false;
+            if this.hovered_chart_idx != Some(idx) {
+                this.hovered_chart_idx = Some(idx);
+                dirty = true;
+            }
+            if let Some(anchor) = this.drag_anchor_idx {
+                let next_range = (anchor != idx).then_some((anchor, idx));
+                if this.selected_range != next_range {
+                    this.selected_range = next_range;
+                    dirty = true;
+                }
+            }
+            if dirty {
+                cx.notify();
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                let Some(b) = bounds_down.get() else {
+                    return;
                 };
-                this.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(10.))
-                                .children(legend_items.into_iter().map(|(label, color)| {
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .text_size(px(10.))
-                                        .text_color(rgb(TEXT_SECONDARY))
-                                        .child(div().size(px(7.)).rounded(px(2.)).bg(rgb(color)))
-                                        .child(label)
-                                })),
-                        )
-                        .when_some(suffix, |row, note| {
-                            row.child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(note),
-                            )
-                        }),
-                )
-            },
+                if let Some(idx) = index_from_x(b, event.position.x, point_count) {
+                    this.drag_anchor_idx = Some(idx);
+                    this.hovered_chart_idx = Some(idx);
+                    cx.notify();
+                }
+            }),
         )
-        .when(has_unknown, |this| {
-            this.child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(rgb(ACCENT_AMBER))
-                    .child("Hatched amber markers indicate incomplete daily records."),
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseUpEvent, _, cx| {
+                let Some(anchor) = this.drag_anchor_idx.take() else {
+                    return;
+                };
+                let end_idx = bounds_up
+                    .get()
+                    .and_then(|b| index_from_x(b, event.position.x, point_count))
+                    .unwrap_or(anchor);
+                if end_idx != anchor {
+                    this.selected_range = Some((anchor, end_idx));
+                    this.pinned_baseline_idx = None;
+                } else {
+                    if this.selected_range.take().is_none()
+                        && known_mask.get(anchor).copied().unwrap_or(false)
+                    {
+                        let next = if this.pinned_baseline_idx == Some(anchor) {
+                            None
+                        } else {
+                            Some(anchor)
+                        };
+                        this.pinned_baseline_idx = next;
+                    }
+                }
+                cx.notify();
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                if this.drag_anchor_idx.take().is_some() {
+                    if this.selected_range.is_some() {
+                        this.pinned_baseline_idx = None;
+                    }
+                    this.hovered_chart_idx = None;
+                    cx.notify();
+                }
+            }),
+        )
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    bounds_paint.set(Some(bounds));
+                    bounds
+                },
+                move |_, bounds, window, _| {
+                    paint_plot_canvas(bounds, window, &canvas_spec);
+                },
             )
-        })
+            .size_full()
+            .absolute()
+            .inset_0(),
+        )
 }
 
 fn render_chart_controls(

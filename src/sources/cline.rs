@@ -25,12 +25,11 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
+use super::common::sanitize_id;
 use crate::events::{
-    ParsedEvent, ToolActivity, basename, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, basename, classify_tool, extract_file_basename, project_name,
+    timestamp_ms,
 };
-
-const MAX_ID_LEN: usize = 128;
 
 /// Parse the harness' session document and report only records that were not
 /// seen before.
@@ -62,10 +61,6 @@ pub fn parse_document(doc: &Value, seen: &mut HashSet<String>) -> Vec<ParsedEven
     }
 }
 
-/// The manifest of a session, or the legacy history item of a task.
-///
-/// Only the keys that carry session metadata are looked at. Everything else,
-/// including the prompt and the derived title, is ignored.
 fn looks_like_manifest(map: &Map<String, Value>) -> bool {
     const MANIFEST_KEYS: [&str; 12] = [
         "cwd",
@@ -211,8 +206,6 @@ fn parse_transcript_message(
                 if block.get("type").and_then(Value::as_str) != Some("tool_result") {
                     continue;
                 }
-                // A result without its call id cannot be paired, so it is
-                // dropped instead of guessed.
                 let Some(call_id) = block
                     .get("tool_use_id")
                     .and_then(Value::as_str)
@@ -231,8 +224,7 @@ fn parse_transcript_message(
                 let seen_key = format!("turn:{key}");
                 if seen.insert(seen_key) {
                     events.push(ParsedEvent::TaskStarted {
-                        started_at_ms: message_timestamp_ms(message)
-                            .unwrap_or_else(current_time_ms),
+                        started_at_ms: message_timestamp_ms(message).unwrap_or_else(crate::now_ms),
                     });
                 }
             }
@@ -270,8 +262,6 @@ fn parse_transcript_message(
 
             for block in tool_blocks {
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("");
-                // An input that is not an object is an unknown shape: the
-                // tool is not reported at all.
                 let Some(input) = tool_input(block) else {
                     continue;
                 };
@@ -287,8 +277,6 @@ fn parse_transcript_message(
                             events.push(ParsedEvent::TrackedToolStarted { call_id, activity });
                         }
                     }
-                    // Without a call id the tool cannot be paired with its
-                    // result, so the untracked variant is used.
                     None => {
                         let seen_key = format!("tool:{key}:{}", activity.label);
                         if seen.insert(seen_key) {
@@ -311,11 +299,7 @@ fn parse_transcript_message(
     events
 }
 
-/// The arguments of a tool call.
-///
-/// The SDK writes an object. A build that writes the arguments as a JSON
-/// string is accepted when the string decodes into an object, everything else
-/// is an unknown shape and yields nothing.
+/// Some SDK versions serialize the input object as JSON text.
 fn tool_input(block: &Value) -> Option<Value> {
     match block.get("input") {
         None => Some(Value::Object(Map::new())),
@@ -330,15 +314,7 @@ fn tool_input(block: &Value) -> Option<Value> {
 fn tool_activity(name: &str, input: &Value) -> ToolActivity {
     let command = tool_command(input).unwrap_or_default();
     let file = cline_file_basename(input);
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label: cline_label(name, &command).to_string(),
-        file,
-        language,
-    }
+    ToolActivity::with_file(cline_label(name, &command), file)
 }
 
 fn tool_command(input: &Value) -> Option<String> {
@@ -395,10 +371,6 @@ fn cline_file_basename(input: &Value) -> Option<String> {
     None
 }
 
-/// Map a Cline tool name onto a label of the shared closed table.
-///
-/// Cline uses its own tool vocabulary, so the names are normalized first. The
-/// shell tool keeps the command based labels of the shared table.
 fn cline_label(name: &str, command: &str) -> &'static str {
     let lower = name.trim().to_ascii_lowercase();
     match normalize_tool_name(name).as_str() {
@@ -419,10 +391,6 @@ fn cline_label(name: &str, command: &str) -> &'static str {
     }
 }
 
-/// Reduce a tool name to its letters and digits.
-///
-/// `read_files`, `readFiles` and `readFile` all become `readfiles`, so the
-/// SDK and the legacy vocabulary share one table.
 fn normalize_tool_name(name: &str) -> String {
     name.chars()
         .filter(|character| character.is_ascii_alphanumeric())
@@ -477,7 +445,7 @@ fn parse_legacy_message(
             started_at_ms: item
                 .get("ts")
                 .and_then(timestamp_ms)
-                .unwrap_or_else(current_time_ms),
+                .unwrap_or_else(crate::now_ms),
         }),
         ("say", "reasoning") | ("say", "text") => Some(ParsedEvent::Thinking { reasoning: None }),
         ("ask", "followup") => Some(ParsedEvent::WaitingForInput {
@@ -504,10 +472,7 @@ fn parse_legacy_message(
     events
 }
 
-/// The activity of a legacy tool message.
-///
-/// The payload is a JSON blob with the tool, the path and, for writes, the
-/// whole file body. Only the tool name and the basename are read.
+/// Legacy writes can include the entire file body. Read only the tool name and path.
 fn legacy_tool_activity(text: &str) -> ToolActivity {
     let blob = serde_json::from_str::<Value>(text)
         .ok()
@@ -538,11 +503,7 @@ fn has_text_content(message: &Value) -> bool {
     }
 }
 
-/// A stable key for one message of the transcript.
-///
-/// The message id is used when the harness wrote one, then the message time
-/// and only as a last resort the index. A transcript that is compacted from
-/// the front keeps its keys, so old records are not reported twice.
+/// Prefer ID and time over index because compaction can remove earlier messages.
 fn message_key(message: &Value, index: usize) -> String {
     if let Some(id) = message
         .get("id")
@@ -570,27 +531,6 @@ fn message_timestamp_ms(message: &Value) -> Option<i64> {
     None
 }
 
-/// Accept only a strict identifier: `[A-Za-z0-9._:/@-]` and at most 128 chars.
-///
-/// Model ids and call ids are metadata. Anything else, prose or a control
-/// character, is dropped instead of being published.
-fn sanitize_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_ID_LEN {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/@".contains(&byte))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-/// A short, non reversible fingerprint of a value.
-///
-/// It keeps a path or a model id out of the bookkeeping of the adapter.
 fn fingerprint(text: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.as_bytes() {
@@ -600,21 +540,12 @@ fn fingerprint(text: &str) -> String {
     format!("{hash:016x}")
 }
 
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const PROJECT_ROOT: &str = "C:\\Users\\me\\Documents\\Discodex";
 
-    /// A redacted transcript in the shape upstream Cline 4 writes.
     fn transcript() -> Value {
         serde_json::json!({
             "version": 1,
@@ -688,7 +619,6 @@ mod tests {
         })
     }
 
-    /// A redacted manifest in the shape upstream Cline 4 writes.
     fn manifest() -> Value {
         serde_json::json!({
             "version": 1,

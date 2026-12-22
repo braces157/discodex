@@ -17,12 +17,12 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::Value;
 
+use super::common::{sanitize_call_id, sanitize_id};
 #[cfg(test)]
 use super::open_database;
-use super::{StoreEvent, column_json, column_text_opt};
+use super::{StoreEvent, column_json, column_text};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
 
 const ROW_LIMIT: i64 = 200;
@@ -89,8 +89,6 @@ pub(crate) fn poll_connection(
     };
 
     let mut events = Vec::new();
-    // The query returns the newest rows first; report them oldest first so the
-    // presence follows the order of the conversation.
     for row in rows.into_iter().rev() {
         let key = format!("row:{}:{}", row.session_id, row.id);
         if !seen.insert(key) {
@@ -106,11 +104,6 @@ pub(crate) fn poll_connection(
     events
 }
 
-/// Read the newest message rows, tolerating a changed schema.
-///
-/// The full query joins the session table. When a column was renamed the
-/// query fails and the reader falls back to the messages table alone and
-/// resolves the session columns by name.
 fn read_rows(connection: &Connection) -> Option<Vec<MessageRow>> {
     query_joined(connection).or_else(|| query_split(connection))
 }
@@ -132,8 +125,6 @@ fn query_joined(connection: &Connection) -> Option<Vec<MessageRow>> {
     let mut out = Vec::new();
     while let Some(row) = rows.next().ok()? {
         let session = session_row(row);
-        // The joined query fixes the column order, so the content is read by
-        // index here and by name in the fallback query.
         let content = column_json(row, 3);
         if let Some(message) = message_row(row, Some(session), content) {
             out.push(message);
@@ -148,7 +139,7 @@ fn query_split(connection: &Connection) -> Option<Vec<MessageRow>> {
         let mut statement = connection.prepare(SESSIONS_QUERY).ok()?;
         let mut rows = statement.query([]).ok()?;
         while let Some(row) = rows.next().ok()? {
-            if let Some(id) = column_text_opt(row, "id") {
+            if let Some(id) = column_text(row, "id") {
                 sessions.insert(id, session_row(row));
             }
         }
@@ -158,8 +149,8 @@ fn query_split(connection: &Connection) -> Option<Vec<MessageRow>> {
     let mut rows = statement.query(rusqlite::params![ROW_LIMIT]).ok()?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().ok()? {
-        let session = column_text_opt(row, "session_id").and_then(|id| sessions.get(&id).cloned());
-        let content = column_text_opt(row, "content_json")
+        let session = column_text(row, "session_id").and_then(|id| sessions.get(&id).cloned());
+        let content = column_text(row, "content_json")
             .and_then(|text| serde_json::from_str::<Value>(&text).ok());
         if let Some(message) = message_row(row, session, content) {
             out.push(message);
@@ -168,15 +159,11 @@ fn query_split(connection: &Connection) -> Option<Vec<MessageRow>> {
     Some(out)
 }
 
-/// Read the session columns of a row by name.
-///
-/// A renamed column yields `None` instead of an error, so the adapter
-/// degrades to "no activity" instead of guessing.
 fn session_row(row: &rusqlite::Row<'_>) -> SessionInfo {
     SessionInfo {
-        working_dir: column_text_opt(row, "working_dir"),
-        model_config_json: column_text_opt(row, "model_config_json"),
-        session_type: column_text_opt(row, "session_type"),
+        working_dir: column_text(row, "working_dir"),
+        model_config_json: column_text(row, "model_config_json"),
+        session_type: column_text(row, "session_type"),
     }
 }
 
@@ -185,27 +172,24 @@ fn message_row(
     session: Option<SessionInfo>,
     content: Option<Value>,
 ) -> Option<MessageRow> {
-    let id = column_text_opt(row, "id")?.trim().parse::<i64>().ok()?;
-    let session_id = column_text_opt(row, "session_id")?;
+    let id = column_text(row, "id")?.trim().parse::<i64>().ok()?;
+    let session_id = column_text(row, "session_id")?;
     Some(MessageRow {
         id,
         session_id,
-        role: column_text_opt(row, "role").unwrap_or_default(),
+        role: column_text(row, "role").unwrap_or_default(),
         content,
         started_at_ms: message_timestamp_ms(row),
         session: session.unwrap_or_default(),
     })
 }
 
-/// The point in time the message was created.
-///
-/// `created_timestamp` holds epoch seconds, `timestamp` is the SQLite UTC
-/// text of the same moment.
+/// The created_timestamp column uses epoch seconds and timestamp uses SQLite UTC text.
 fn message_timestamp_ms(row: &rusqlite::Row<'_>) -> Option<i64> {
-    column_text_opt(row, "created_timestamp")
+    column_text(row, "created_timestamp")
         .and_then(|text| text.trim().parse::<i64>().ok())
         .and_then(|seconds| timestamp_ms(&Value::from(seconds)))
-        .or_else(|| column_text_opt(row, "timestamp").and_then(|text| sqlite_utc_ms(&text)))
+        .or_else(|| column_text(row, "timestamp").and_then(|text| sqlite_utc_ms(&text)))
 }
 
 fn sqlite_utc_ms(text: &str) -> Option<i64> {
@@ -271,8 +255,6 @@ fn row_events(row: &MessageRow, seen: &mut HashSet<String>) -> Vec<ParsedEvent> 
                 if base_tool_name(name).eq_ignore_ascii_case("final_output")
                     && let Some(id) = id.as_deref()
                 {
-                    // The final answer tool closes the turn; remember the call
-                    // so that its response can end the conversation.
                     seen.insert(format!("final:{}:{}", row.session_id, id));
                 }
                 match id {
@@ -331,18 +313,9 @@ fn tool_activity(name: &str, arguments: Option<&Value>) -> ToolActivity {
     let file = arguments
         .and_then(extract_file_basename)
         .filter(|name| name != "." && name != "..");
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label: label.to_string(),
-        file,
-        language,
-    }
+    ToolActivity::with_file(label, file)
 }
 
-/// The tool name without the extension namespace (`developer__shell`).
 fn base_tool_name(name: &str) -> &str {
     match name.rsplit_once("__") {
         Some((_, base)) if !base.is_empty() => base,
@@ -357,35 +330,7 @@ fn model_id(session: &SessionInfo) -> Option<String> {
         .get("model_name")
         .and_then(Value::as_str)
         .or_else(|| value.get("model").and_then(Value::as_str))?;
-    sanitize_model_id(raw)
-}
-
-fn sanitize_model_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_call_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-' | b'/'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
+    sanitize_id(raw)
 }
 
 #[cfg(test)]
@@ -770,11 +715,11 @@ mod tests {
             ]
         );
 
-        assert_eq!(sanitize_model_id("gpt 5 codex"), None);
-        assert_eq!(sanitize_model_id(""), None);
-        assert_eq!(sanitize_model_id(&"a".repeat(129)), None);
+        assert_eq!(sanitize_id("gpt 5 codex"), None);
+        assert_eq!(sanitize_id(""), None);
+        assert_eq!(sanitize_id(&"a".repeat(129)), None);
         assert_eq!(
-            sanitize_model_id("openai/gpt-5-codex:v2"),
+            sanitize_id("openai/gpt-5-codex:v2"),
             Some("openai/gpt-5-codex:v2".to_string())
         );
 

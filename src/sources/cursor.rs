@@ -25,12 +25,11 @@
 
 use serde_json::Value;
 
+use super::common::{decode_input, sanitize_id};
 use crate::events::{
     ParsedEvent, ToolActivity, classify_tool, detect_project_root, extract_file_basename,
-    language_from_file, project_name, timestamp_ms,
+    project_name, timestamp_ms,
 };
-
-const MAX_AGENT_ID_LEN: usize = 128;
 
 const MAX_TIMESTAMP_BLOCK_LEN: usize = 96;
 
@@ -120,7 +119,7 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
                     _ => None,
                 })
             })
-            .unwrap_or_else(current_time_ms);
+            .unwrap_or_else(crate::now_ms);
         events.push(ParsedEvent::TaskStarted { started_at_ms });
     } else {
         if let Some(agent) = model_label(&value) {
@@ -230,8 +229,6 @@ fn parts_of(value: &Value) -> Vec<Part<'_>> {
                         }
                     }
                     "tool_result" => parts.push(Part::ToolResult),
-                    // A block without a type is only understood when it is
-                    // unambiguously a text or a tool call.
                     "" => {
                         if let Some(text) = item.get("text").and_then(Value::as_str) {
                             parts.push(Part::Text(text));
@@ -255,19 +252,13 @@ fn parts_of(value: &Value) -> Vec<Part<'_>> {
     parts
 }
 
-/// The input object of a tool call.
-///
-/// Upstream writes an object, older builds wrote a JSON encoded string.
+/// Older builds encoded input as a JSON string.
 fn tool_input(item: &Value) -> Value {
     let raw = item
         .get("input")
         .or_else(|| item.get("arguments"))
         .or_else(|| item.get("params"));
-    match raw {
-        Some(Value::String(text)) => serde_json::from_str(text).unwrap_or(Value::Null),
-        Some(value) => value.clone(),
-        None => Value::Null,
-    }
+    decode_input(raw)
 }
 
 fn tool_activity(name: &str, input: &Value) -> ToolActivity {
@@ -275,23 +266,11 @@ fn tool_activity(name: &str, input: &Value) -> ToolActivity {
         .iter()
         .find_map(|key| string_field(input, key))
         .unwrap_or_default();
-    let label = cursor_label(name, &command).to_string();
+    let label = cursor_label(name, &command);
     let file = extract_file_basename(input);
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label,
-        file,
-        language,
-    }
+    ToolActivity::with_file(label, file)
 }
 
-/// Map a Cursor tool name onto a label of the shared closed table.
-///
-/// Cursor uses its own tool vocabulary, so the names are normalized first. The
-/// shell tool keeps the command based labels of the shared table.
 fn cursor_label(name: &str, command: &str) -> &'static str {
     let lower = name.trim().to_ascii_lowercase();
     match lower.as_str() {
@@ -348,29 +327,10 @@ fn model_label(value: &Value) -> Option<String> {
         .get("model")
         .or_else(|| value.pointer("/message/model"))
         .and_then(Value::as_str)
-        .and_then(sanitize_agent_id)
+        .and_then(sanitize_id)
 }
 
-/// Accept only a strict model id: `[A-Za-z0-9._:/@-]` and at most 128 chars.
-fn sanitize_agent_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_AGENT_ID_LEN {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/@".contains(&byte))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-/// The parent conversation of a subagent run, if the record names one.
-///
-/// Upstream keeps the parent link in the transcript path only, so this is
-/// read from an explicit field when a build provides one. The value must look
-/// like the conversation id upstream uses, a UUID.
+/// The parent is usually encoded in the transcript path. Accept an explicit UUID when present.
 fn parent_conversation_id(value: &Value) -> Option<String> {
     for key in ["parentConversationId", "parent_conversation_id"] {
         if let Some(id) = value.get(key).and_then(Value::as_str)
@@ -402,11 +362,6 @@ fn record_timestamp_ms(value: &Value) -> Option<i64> {
     })
 }
 
-/// Parse the IDE injected `<timestamp>` block of a user text.
-///
-/// The block is the only in band time the transcript carries. It is accepted
-/// only at the very start of the text and only in the documented shape, and
-/// only the time itself is read: the surrounding prompt never is.
 fn timestamp_block_ms(text: &str) -> Option<i64> {
     let trimmed = text.trim_start();
     let rest = trimmed.strip_prefix("<timestamp>")?;
@@ -428,7 +383,6 @@ fn parse_timestamp_text(text: &str) -> Option<i64> {
     parse_locale_timestamp(text)
 }
 
-/// Parse `Sunday, Jul 26, 2026, 1:06 PM (UTC+3)`.
 fn parse_locale_timestamp(text: &str) -> Option<i64> {
     let trimmed = text.trim();
     let open = trimmed.rfind('(')?;
@@ -494,7 +448,6 @@ fn parse_locale_timestamp(text: &str) -> Option<i64> {
         .map(|time| time.timestamp_millis())
 }
 
-/// Split `1:06 PM` into the clock and the half of the day.
 fn split_meridiem(text: &str) -> Option<(&str, bool)> {
     let trimmed = text.trim();
     let (clock, meridiem) = trimmed.rsplit_once(' ')?;
@@ -508,7 +461,6 @@ fn split_meridiem(text: &str) -> Option<(&str, bool)> {
     None
 }
 
-/// Turn `UTC+3`, `UTC+03:00` or `GMT-5` into a RFC 3339 offset.
 fn normalize_offset(text: &str) -> Option<String> {
     let upper = text.trim().to_ascii_uppercase();
     let rest = upper
@@ -565,15 +517,6 @@ fn is_absolute_path(path: &str) -> bool {
         return true;
     }
     path.starts_with('/')
-}
-
-/// Milliseconds since the epoch, used when a record has no usable timestamp.
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 #[cfg(test)]

@@ -33,12 +33,12 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::Value;
 
+use super::common::{identifier, sanitize_call_id, sanitize_id};
 #[cfg(test)]
 use super::open_database;
-use super::{StoreEvent, column_json, column_text_opt};
+use super::{StoreEvent, column_json, column_text};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
 
 const ROW_LIMIT: i64 = 200;
@@ -47,14 +47,6 @@ const SESSION_LIMIT: i64 = 200;
 
 const MAX_BASENAME: usize = 128;
 
-const MAX_AGENT: usize = 128;
-
-const MAX_CALL_ID: usize = 64;
-
-/// The queries that read the durable event log.
-///
-/// The first one that the database accepts is used, so a renamed column or a
-/// different row order does not stop the adapter.
 const EVENT_QUERIES: &[&str] = &[
     "SELECT * FROM event ORDER BY rowid DESC LIMIT ?",
     "SELECT * FROM event ORDER BY seq DESC LIMIT ?",
@@ -203,9 +195,6 @@ pub(crate) fn poll_connection(
 ) -> Vec<StoreEvent> {
     let sessions = read_sessions(connection);
 
-    // The durable event log is the canonical source. The message stream is
-    // only read when the log is missing or empty, so that a single action is
-    // never reported twice.
     let records = read_event_records(connection)
         .filter(|records| !records.is_empty())
         .or_else(|| read_message_records(connection))
@@ -235,8 +224,6 @@ pub(crate) fn poll_connection(
         }
         rows.sort_by_key(|row| row.seq);
 
-        // The facts of the conversation come first, so the presence knows the
-        // workspace before the first action is reported.
         if let Some(info) = sessions.get(&session_id) {
             events.extend(session_events(&session_id, info, seen));
         }
@@ -295,10 +282,6 @@ fn session_events(
     events
 }
 
-/// Read the session table.
-///
-/// The `title` and the `slug` of a session hold the prompt of the
-/// conversation and are deliberately ignored.
 fn read_sessions(connection: &Connection) -> HashMap<String, SessionInfo> {
     let mut sessions = HashMap::new();
     let Some(mut statement) = prepare_first(connection, SESSION_QUERIES) else {
@@ -308,16 +291,16 @@ fn read_sessions(connection: &Connection) -> HashMap<String, SessionInfo> {
         return sessions;
     };
     while let Some(row) = rows.next().ok().flatten() {
-        let Some(id) = column_text_opt(row, "id") else {
+        let Some(id) = column_text(row, "id") else {
             continue;
         };
-        let directory = column_text_opt(row, "directory")
-            .or_else(|| column_text_opt(row, "cwd"))
+        let directory = column_text(row, "directory")
+            .or_else(|| column_text(row, "cwd"))
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         let model = session_model(row);
-        let is_subagent = column_text_opt(row, "parent_id")
-            .or_else(|| column_text_opt(row, "parent_session_id"))
+        let is_subagent = column_text(row, "parent_id")
+            .or_else(|| column_text(row, "parent_session_id"))
             .is_some_and(|parent| !parent.trim().is_empty());
         sessions.insert(
             id,
@@ -331,22 +314,19 @@ fn read_sessions(connection: &Connection) -> HashMap<String, SessionInfo> {
     sessions
 }
 
-/// The model of a session row.
-///
-/// The column holds the JSON object `{"id": ..., "providerID": ...}`; a
-/// plain column holds the id itself.
+/// The model column may contain a plain ID or an object with id and providerID.
 fn session_model(row: &rusqlite::Row<'_>) -> Option<String> {
-    if let Some(value) = json_column(row, "model")
+    if let Some(value) = column_json(row, "model")
         && let Some(model) = model_id(&value)
     {
         return Some(model);
     }
-    column_text_opt(row, "model").and_then(|text| {
+    column_text(row, "model").and_then(|text| {
         let trimmed = text.trim();
         if trimmed.starts_with('{') || trimmed.starts_with('[') {
             return None;
         }
-        sanitize_agent(trimmed)
+        sanitize_id(trimmed)
     })
 }
 
@@ -355,19 +335,19 @@ fn read_event_records(connection: &Connection) -> Option<Vec<Record>> {
     let mut rows = statement.query(rusqlite::params![ROW_LIMIT]).ok()?;
     let mut records = Vec::new();
     while let Some(row) = rows.next().ok().flatten() {
-        let data = json_column(row, "data").unwrap_or(Value::Null);
+        let data = column_json(row, "data").unwrap_or(Value::Null);
         let Some(session_id) = row_session_id(row, &data) else {
             continue;
         };
-        let kind = column_text_opt(row, "type").unwrap_or_default();
+        let kind = column_text(row, "type").unwrap_or_default();
         let seq = row_seq(row);
-        let id = column_text_opt(row, "id").unwrap_or_default();
+        let id = column_text(row, "id").unwrap_or_default();
         let key = if id.trim().is_empty() {
             format!("event:{session_id}:{seq}")
         } else {
             format!("event:{}", id.trim())
         };
-        let timestamp_ms = column_text_opt(row, "timestamp")
+        let timestamp_ms = column_text(row, "timestamp")
             .and_then(|text| text.trim().parse::<i64>().ok())
             .and_then(|value| timestamp_ms(&Value::from(value)));
         records.push(Record {
@@ -388,20 +368,20 @@ fn read_message_records(connection: &Connection) -> Option<Vec<Record>> {
     let mut rows = statement.query(rusqlite::params![ROW_LIMIT]).ok()?;
     let mut records = Vec::new();
     while let Some(row) = rows.next().ok().flatten() {
-        let data = json_column(row, "data").unwrap_or(Value::Null);
+        let data = column_json(row, "data").unwrap_or(Value::Null);
         let Some(session_id) = row_session_id(row, &data) else {
             continue;
         };
-        let kind = column_text_opt(row, "type")
+        let kind = column_text(row, "type")
             .or_else(|| data.get("type").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_default();
         let seq = row_seq(row);
-        let id = column_text_opt(row, "id").unwrap_or_default();
+        let id = column_text(row, "id").unwrap_or_default();
         // The assistant row is rewritten in place while it streams, so the
         // key carries the tool states of the row. A changed state is a new
         // key and the row is read again.
         let key = format!("msg:{}:{}", id.trim(), message_signature(&data));
-        let timestamp_ms = column_text_opt(row, "time_created")
+        let timestamp_ms = column_text(row, "time_created")
             .and_then(|text| text.trim().parse::<i64>().ok())
             .and_then(|value| timestamp_ms(&Value::from(value)));
         records.push(Record {
@@ -422,11 +402,11 @@ fn read_part_records(connection: &Connection) -> Option<Vec<Record>> {
     let mut rows = statement.query(rusqlite::params![ROW_LIMIT]).ok()?;
     let mut records = Vec::new();
     while let Some(row) = rows.next().ok().flatten() {
-        let data = json_column(row, "data").unwrap_or(Value::Null);
+        let data = column_json(row, "data").unwrap_or(Value::Null);
         let Some(session_id) = row_session_id(row, &data) else {
             continue;
         };
-        let id = column_text_opt(row, "id").unwrap_or_default();
+        let id = column_text(row, "id").unwrap_or_default();
         // The part row is upserted while the tool runs, so the key carries
         // the state of the tool.
         let status = tool_status(&data);
@@ -468,7 +448,7 @@ fn event_events(record: &Record) -> Vec<ParsedEvent> {
                 .get("timestamp")
                 .and_then(timestamp_ms)
                 .or(record.timestamp_ms)
-                .unwrap_or_else(current_time_ms);
+                .unwrap_or_else(crate::now_ms);
             vec![ParsedEvent::TaskStarted { started_at_ms }]
         }
         EventKind::ToolCalled => {
@@ -514,7 +494,7 @@ fn event_events(record: &Record) -> Vec<ParsedEvent> {
             match data
                 .get("agent")
                 .and_then(Value::as_str)
-                .and_then(sanitize_agent)
+                .and_then(sanitize_id)
             {
                 Some(agent) => vec![ParsedEvent::AgentDetected { agent }],
                 None => Vec::new(),
@@ -547,7 +527,7 @@ fn message_events(
                 .and_then(timestamp_ms)
                 .or_else(|| data.get("timestamp").and_then(timestamp_ms))
                 .or(record.timestamp_ms)
-                .unwrap_or_else(current_time_ms);
+                .unwrap_or_else(crate::now_ms);
             vec![ParsedEvent::TaskStarted { started_at_ms }]
         }
         "assistant" => {
@@ -569,7 +549,7 @@ fn message_events(
             match data
                 .get("agent")
                 .and_then(Value::as_str)
-                .and_then(sanitize_agent)
+                .and_then(sanitize_id)
             {
                 Some(agent) => vec![ParsedEvent::AgentDetected { agent }],
                 None => Vec::new(),
@@ -583,10 +563,7 @@ fn message_events(
     }
 }
 
-/// Map one tool item of an assistant message to normalized events.
-///
-/// The item is rewritten in place while the tool runs, so the call id is
-/// remembered and the same call is never reported twice.
+/// Deduplicate by call ID because the tool item is rewritten in place.
 fn tool_item_events(
     item: &Value,
     session_id: &str,
@@ -654,10 +631,7 @@ fn part_events(record: &Record, session_id: &str, seen: &mut HashSet<String>) ->
     tool_item_events(data, session_id, seen)
 }
 
-/// The kind of a durable event.
-///
-/// The name is matched on its last two segments, so a renamed prefix does not
-/// change the meaning, and an unknown name yields no activity.
+/// Only the last two segments are stable across versions.
 fn classify_event(name: &str) -> Option<EventKind> {
     let mut segments = name.rsplit('.');
     let last = segments.next().unwrap_or_default();
@@ -725,7 +699,7 @@ fn model_id(value: &Value) -> Option<String> {
         Value::String(text) => text.as_str(),
         _ => return None,
     };
-    sanitize_agent(raw)
+    sanitize_id(raw)
 }
 
 fn tool_activity(name: &str, input: Option<&Value>) -> ToolActivity {
@@ -744,15 +718,7 @@ fn tool_activity(name: &str, input: Option<&Value>) -> ToolActivity {
 fn activity_from_parts(name: &str, command: &str, input: Option<&Value>) -> ToolActivity {
     let label = classify_tool(name, command);
     let file = file_basename(name, input);
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label: label.to_string(),
-        file,
-        language,
-    }
+    ToolActivity::with_file(label, file)
 }
 
 fn is_shell_tool(name: &str) -> bool {
@@ -774,10 +740,7 @@ fn is_shell_tool(name: &str) -> bool {
     )
 }
 
-/// True for the tools that work on a file.
-///
-/// A search tool carries a directory in its path, so its path is not a file
-/// name and is not published.
+/// Search tools use the path for a directory.
 fn is_file_tool(name: &str) -> bool {
     matches!(
         name,
@@ -808,8 +771,6 @@ fn file_basename(name: &str, input: Option<&Value>) -> Option<String> {
         let Some(path) = input.get(key).and_then(Value::as_str) else {
             continue;
         };
-        // Only the path is handed to the helper, so the body of the file, the
-        // diff and the reason of the tool can never be read.
         let holder = serde_json::json!({ "path": path });
         let Some(base) = extract_file_basename(&holder) else {
             continue;
@@ -822,10 +783,6 @@ fn file_basename(name: &str, input: Option<&Value>) -> Option<String> {
     None
 }
 
-/// A fingerprint of the tool states of a message row.
-///
-/// Only the structure of the row is hashed, never its text, so the key of a
-/// rewritten row changes when a tool advances but never carries content.
 fn message_signature(data: &Value) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(items) = data.get("content").and_then(Value::as_array) {
@@ -846,9 +803,9 @@ fn message_signature(data: &Value) -> String {
 }
 
 fn row_session_id(row: &rusqlite::Row<'_>, data: &Value) -> Option<String> {
-    column_text_opt(row, "aggregate_id")
-        .or_else(|| column_text_opt(row, "session_id"))
-        .or_else(|| column_text_opt(row, "sessionID"))
+    column_text(row, "aggregate_id")
+        .or_else(|| column_text(row, "session_id"))
+        .or_else(|| column_text(row, "sessionID"))
         .or_else(|| {
             data.get("sessionID")
                 .and_then(Value::as_str)
@@ -858,14 +815,9 @@ fn row_session_id(row: &rusqlite::Row<'_>, data: &Value) -> Option<String> {
 }
 
 fn row_seq(row: &rusqlite::Row<'_>) -> i64 {
-    column_text_opt(row, "seq")
+    column_text(row, "seq")
         .and_then(|text| text.trim().parse::<i64>().ok())
         .unwrap_or(0)
-}
-
-fn json_column(row: &rusqlite::Row<'_>, name: &str) -> Option<Value> {
-    let index = row.as_ref().column_index(name).ok()?;
-    column_json(row, index)
 }
 
 fn prepare_first<'a>(
@@ -880,52 +832,8 @@ fn prepare_first<'a>(
     None
 }
 
-fn sanitize_session_id(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_agent(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_AGENT {
-        return None;
-    }
-    if !trimmed.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
-    }) {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_call_id(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_CALL_ID {
-        return None;
-    }
-    if !trimmed.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-' | b'/')
-    }) {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
+fn sanitize_session_id(raw: &str) -> Option<String> {
+    identifier(raw, 128, b"-_.:")
 }
 
 #[cfg(test)]
@@ -1034,7 +942,6 @@ mod tests {
             .expect("insert message");
     }
 
-    /// A realistic slice of one turn of a Kilo session.
     fn write_turn(connection: &Connection, session: &str) {
         insert_event(
             connection,

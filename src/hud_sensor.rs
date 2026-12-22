@@ -1,10 +1,5 @@
-//! Lifecycle manager and dwell geometry for the Top-Edge Dynamic Island HUD.
-//!
-//! When `hud.enabled` is true, keeps a single warm, click-through `--hud`
-//! process alive so the top-center status bar is immediately responsive
-//! with zero cold-start latency. Signals `Local\Discodex.Hud.Peek` for brief
-//! auto-peeks when an agent finishes or waits on user input, and closes the HUD
-//! cleanly when disabled or when the tray exits.
+//! The tray keeps one click-through HUD process warm and signals
+//! `Local\Discodex.Hud.Peek` when an agent finishes or needs input.
 
 use std::{
     process::Child,
@@ -50,7 +45,7 @@ impl SharedHudConfig {
     }
 }
 
-/// Handle to the background HUD supervisor owned by `worker_loop`.
+/// Handle to the background HUD supervisor owned by `Worker`.
 pub struct HudSensor {
     shared: Arc<SharedHudConfig>,
     thread: Option<JoinHandle<()>>,
@@ -84,7 +79,6 @@ impl HudSensor {
         self.wake();
     }
 
-    /// Triggers a non-activating brief HUD peek when an agent finishes or needs user input.
     pub fn trigger_auto_peek(&self) {
         if !self.shared.enabled.load(Ordering::Relaxed)
             || !self.shared.auto_peek.load(Ordering::Relaxed)
@@ -119,8 +113,6 @@ fn should_resume(message: bool, since_poll: Duration, since_resume: Duration) ->
 }
 
 fn stop_child(mut child: Child) {
-    // Only terminate the process we spawned, even if its window disappeared
-    // or the graphics thread stopped pumping WM_CLOSE.
     let start = Instant::now();
     loop {
         if !matches!(child.try_wait(), Ok(None)) {
@@ -260,19 +252,18 @@ impl EdgeDwellTracker {
         (now_ms.saturating_sub(start).max(0) as f32 / threshold).clamp(0.0, 1.0)
     }
 
+    pub(crate) fn disarm_until_exit(&mut self) {
+        self.dwell_start_ms = None;
+        self.armed = false;
+    }
+
     pub(crate) fn tick(
         &mut self,
         in_hot_zone: bool,
         suppressed: bool,
-        hud_open: bool,
         now_ms: i64,
         delay_ms: u64,
     ) -> bool {
-        if hud_open {
-            self.dwell_start_ms = None;
-            self.armed = false;
-            return false;
-        }
         if suppressed {
             self.dwell_start_ms = None;
             return false;
@@ -290,8 +281,7 @@ impl EdgeDwellTracker {
         if now_ms.saturating_sub(start) >= threshold
             && now_ms.saturating_sub(self.last_trigger_ms) >= RETRIGGER_COOLDOWN_MS
         {
-            self.armed = false;
-            self.dwell_start_ms = None;
+            self.disarm_until_exit();
             self.last_trigger_ms = now_ms;
             return true;
         }
@@ -324,14 +314,12 @@ mod tests {
 
     #[test]
     fn hot_zone_matches_top_center_bezel_only() {
-        // 1920x1080 primary monitor: center x = 960, hot zone x in [820, 1100], y in [0, 6]
         assert!(is_in_hot_zone(960, 0, 0, 0, 1920));
         assert!(is_in_hot_zone(820, 6, 0, 0, 1920));
         assert!(is_in_hot_zone(1100, 3, 0, 0, 1920));
         assert!(!is_in_hot_zone(819, 0, 0, 0, 1920));
         assert!(!is_in_hot_zone(1101, 0, 0, 0, 1920));
         assert!(!is_in_hot_zone(960, 7, 0, 0, 1920));
-        // Secondary monitor shifted right: [1920, 3840), top = 0 -> center = 2880
         assert!(is_in_hot_zone(2880, 2, 1920, 0, 3840));
         assert!(!is_in_hot_zone(2000, 2, 1920, 0, 3840));
     }
@@ -339,41 +327,42 @@ mod tests {
     #[test]
     fn dwell_ignores_flybys_and_requires_exit_before_rearm() {
         let mut tracker = EdgeDwellTracker::new();
-        // Quick fly-by (300ms < 480ms): never fires.
-        assert!(!tracker.tick(true, false, false, 1_000, 480));
-        assert!(!tracker.tick(true, false, false, 1_300, 480));
+        assert!(!tracker.tick(true, false, 1_000, 480));
+        assert!(!tracker.tick(true, false, 1_300, 480));
         assert!(tracker.progress(1_300, 480) > 0.5);
-        assert!(!tracker.tick(false, false, false, 1_350, 480));
+        assert!(!tracker.tick(false, false, 1_350, 480));
         assert_eq!(tracker.progress(1_350, 480), 0.0);
 
-        // Sustained dwell (480ms): fires once.
-        assert!(!tracker.tick(true, false, false, 2_000, 480));
-        assert!(!tracker.tick(true, false, false, 2_479, 480));
-        assert!(tracker.tick(true, false, false, 2_480, 480));
+        assert!(!tracker.tick(true, false, 2_000, 480));
+        assert!(!tracker.tick(true, false, 2_479, 480));
+        assert!(tracker.tick(true, false, 2_480, 480));
 
-        // Staying in zone does not re-trigger while disarmed.
-        assert!(!tracker.tick(true, false, false, 4_000, 480));
+        assert!(!tracker.tick(true, false, 4_000, 480));
 
-        // Leaving the zone rearms, and once past cooldown a fresh dwell triggers again.
-        assert!(!tracker.tick(false, false, false, 4_100, 480));
-        assert!(!tracker.tick(true, false, false, 4_200, 480));
-        assert!(tracker.tick(true, false, false, 4_680, 480));
+        assert!(!tracker.tick(false, false, 4_100, 480));
+        assert!(!tracker.tick(true, false, 4_200, 480));
+        assert!(tracker.tick(true, false, 4_680, 480));
     }
 
     #[test]
-    fn suppression_and_open_hud_prevent_triggers() {
+    fn suppression_resets_dwell_time() {
         let mut tracker = EdgeDwellTracker::new();
-        assert!(!tracker.tick(true, false, false, 1_000, 480));
-        // Mouse drag / fullscreen resets dwell.
-        assert!(!tracker.tick(true, true, false, 1_400, 480));
-        assert!(!tracker.tick(true, false, false, 1_600, 480));
-        assert!(tracker.tick(true, false, false, 2_080, 480));
+        assert!(!tracker.tick(true, false, 1_000, 480));
+        assert!(!tracker.tick(true, true, 1_400, 480));
+        assert!(!tracker.tick(true, false, 1_600, 480));
+        assert!(tracker.tick(true, false, 2_080, 480));
+    }
 
-        // Open HUD disarms until user leaves edge.
-        assert!(!tracker.tick(true, false, true, 5_000, 480));
-        assert!(!tracker.tick(true, false, false, 6_000, 480));
-        assert!(!tracker.tick(false, false, false, 6_100, 480));
-        assert!(!tracker.tick(true, false, false, 6_200, 480));
-        assert!(tracker.tick(true, false, false, 6_680, 480));
+    #[test]
+    fn disarming_clears_progress_and_requires_exit_before_another_dwell() {
+        let mut tracker = EdgeDwellTracker::new();
+        assert!(!tracker.tick(true, false, 4_500, 480));
+        tracker.disarm_until_exit();
+        assert_eq!(tracker.progress(5_000, 480), 0.0);
+        assert!(!tracker.tick(true, false, 5_000, 480));
+        assert!(!tracker.tick(true, false, 6_000, 480));
+        assert!(!tracker.tick(false, false, 6_100, 480));
+        assert!(!tracker.tick(true, false, 6_200, 480));
+        assert!(tracker.tick(true, false, 6_680, 480));
     }
 }

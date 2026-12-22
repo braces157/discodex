@@ -19,12 +19,10 @@
 
 use serde_json::Value;
 
+use super::common::{decode_input, sanitize_id};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
-
-const MAX_TOKEN_LEN: usize = 128;
 
 /// Parse one line of the harness' append-only activity log.
 ///
@@ -49,17 +47,12 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
     }
 }
 
-/// The header of a session.
-///
-/// `title`, `owner`, `organizationId` and `hostId` are private and are never
-/// read. Only the workspace path, the model id and the parent session of a
-/// sub-agent are used.
 fn parse_session_start(record: &Value) -> Vec<ParsedEvent> {
     let parent = record
         .get("callingSessionId")
         .or_else(|| record.get("parent"))
         .and_then(Value::as_str)
-        .and_then(sanitize_token);
+        .and_then(sanitize_id);
     if parent.is_some() {
         return Vec::new();
     }
@@ -78,7 +71,7 @@ fn parse_session_start(record: &Value) -> Vec<ParsedEvent> {
     if let Some(agent) = record
         .get("model")
         .and_then(Value::as_str)
-        .and_then(sanitize_token)
+        .and_then(sanitize_id)
     {
         events.push(ParsedEvent::AgentDetected { agent });
     }
@@ -109,7 +102,7 @@ fn parse_message(record: &Value) -> Vec<ParsedEvent> {
 
             for block in &blocks {
                 match block_type(block) {
-                    "tool_result" => match call_id_of_result(block).and_then(sanitize_token) {
+                    "tool_result" => match call_id_of_result(block).and_then(sanitize_id) {
                         Some(call_id) => {
                             // A retried call can appear twice in one record.
                             if !closed.contains(&call_id) {
@@ -179,49 +172,32 @@ fn tool_started_event(block: &Value) -> Vec<ParsedEvent> {
         return Vec::new();
     }
 
-    let activity = tool_activity(name, &tool_input(block));
-    match call_id_of_use(block).and_then(sanitize_token) {
+    let activity = tool_activity(name, &decode_input(block.get("input")));
+    match call_id_of_use(block).and_then(sanitize_id) {
         Some(call_id) => vec![ParsedEvent::TrackedToolStarted { call_id, activity }],
         None => vec![ParsedEvent::ToolStarted { activity }],
     }
 }
 
 fn tool_result_event(block: &Value) -> Vec<ParsedEvent> {
-    if let Some(call_id) = call_id_of_result(block).and_then(sanitize_token) {
+    if let Some(call_id) = call_id_of_result(block).and_then(sanitize_id) {
         return vec![ParsedEvent::TrackedToolFinished { call_id }];
     }
-    // Without a call id the call cannot be paired. It is still reported when
-    // the record carries a result payload; a bare record carries no activity.
     if has_result_payload(block) {
         return vec![ParsedEvent::ToolFinished];
     }
     Vec::new()
 }
 
-/// Build the safe activity description of a tool call.
-///
-/// The tool name is translated into the vocabulary of [`classify_tool`] first:
-/// the raw Droid ids (`ApplyPatch`, `Create`, `Execute`, ...) would otherwise
-/// degrade into a generic label. The command is only used to pick one of the
-/// fixed labels, the command itself never leaves the adapter.
 fn tool_activity(name: &str, input: &Value) -> ToolActivity {
     let command = input
         .get("command")
         .or_else(|| input.get("cmd"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let label = classify_tool(&map_tool_name(name), command).to_string();
+    let label = classify_tool(&map_tool_name(name), command);
     let file = extract_file_basename(input);
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-
-    ToolActivity {
-        label,
-        file,
-        language,
-    }
+    ToolActivity::with_file(label, file)
 }
 
 fn map_tool_name(name: &str) -> String {
@@ -261,14 +237,6 @@ fn block_type(block: &Value) -> &str {
     block.get("type").and_then(Value::as_str).unwrap_or("")
 }
 
-fn tool_input(block: &Value) -> Value {
-    match block.get("input") {
-        Some(Value::String(text)) => serde_json::from_str::<Value>(text).unwrap_or(Value::Null),
-        Some(value) => value.clone(),
-        None => Value::Null,
-    }
-}
-
 fn call_id_of_use(block: &Value) -> Option<&str> {
     block
         .get("id")
@@ -277,9 +245,7 @@ fn call_id_of_use(block: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// The call id of a tool result.
-///
-/// The on-disk blocks use `tool_use_id`, the live protocol `toolUseId`.
+/// The on-disk key is `tool_use_id` and the live protocol uses `toolUseId`.
 fn call_id_of_result(block: &Value) -> Option<&str> {
     block
         .get("tool_use_id")
@@ -308,37 +274,14 @@ fn message_model(record: &Value) -> Option<String> {
         .or_else(|| message.get("model"))
         .or_else(|| record.get("metadata").and_then(|meta| meta.get("model")))
         .and_then(Value::as_str)
-        .and_then(sanitize_token)
-}
-
-/// Keep only id-like tokens: model ids and call ids are metadata, never prose.
-fn sanitize_token(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_TOKEN_LEN {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/@".contains(&byte))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
+        .and_then(sanitize_id)
 }
 
 fn turn_start_ms(record: &Value) -> i64 {
     record
         .get("timestamp")
         .and_then(timestamp_ms)
-        .unwrap_or_else(current_time_ms)
-}
-
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
+        .unwrap_or_else(crate::now_ms)
 }
 
 #[cfg(test)]

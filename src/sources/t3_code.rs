@@ -14,23 +14,18 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::{StoreEvent, column_text_opt, open_database};
+use super::{StoreEvent, column_json, column_text, open_database};
 use crate::events::{
     ParsedEvent, StepItem, ToolActivity, basename, classify_tool, extract_file_basename,
-    language_from_file, parse_steps_array, project_name, timestamp_ms,
+    parse_steps_array, project_name, timestamp_ms,
 };
 
-/// Maximum orchestration events read per batch.
 const ROW_LIMIT: i64 = 200;
 
-/// Maximum incremental batches drained in a single poll.
 const MAX_BATCHES_PER_POLL: usize = 50;
 
-/// Orchestration event tables in priority order.
 const EVENT_TABLES: &[&str] = &["orchestration_events", "orchestration_v2_events"];
 
-/// Ignore historical events older than 15 minutes during cold startup so a
-/// crashed or force-closed run never surfaces as live presence.
 const STALE_BOOTSTRAP_MS: i64 = 900_000;
 
 /// Maximum age since the latest PR watch sync before treating a persisted
@@ -38,12 +33,8 @@ const STALE_BOOTSTRAP_MS: i64 = 900_000;
 /// T3 Code refreshes watched PR snapshots roughly every 1-15 minutes.
 const PR_WATCH_STALE_MS: i64 = 2_700_000;
 
-/// Maximum age since the latest child/subagent activity before treating a
-/// persisted subagent wait as stale.
 const SUBAGENT_WAIT_STALE_MS: i64 = 2_700_000;
 
-/// Re-emit a passive wait event once per minute so `ActivityState`'s 3-minute
-/// inactivity timeout does not expire an active subagent or PR wait.
 const PASSIVE_WAIT_HEARTBEAT_MS: i64 = 60_000;
 
 const ACTIVE_SUBAGENT_STATUSES: &[&str] =
@@ -51,9 +42,17 @@ const ACTIVE_SUBAGENT_STATUSES: &[&str] =
 
 const ACTIVE_RUN_STATUSES: &[&str] = &["preparing", "starting", "running", "waiting"];
 
+const TERMINAL_RUN_STATUSES: &[&str] = &[
+    "completed",
+    "failed",
+    "cancelled",
+    "interrupted",
+    "errored",
+    "stopped",
+];
+
 const OUTSTANDING_DELIVERY_STATES: &[&str] = &["pending", "claimed"];
 
-/// Candidate SQLite database paths relative to the T3 Code userdata root.
 const DATABASE_PATHS: &[&str] = &[
     "statev2.sqlite",
     "userdata/statev2.sqlite",
@@ -87,7 +86,7 @@ fn load_subagent_threads(connection: &Connection) -> HashSet<String> {
     ) && let Ok(mut rows) = stmt.query([])
     {
         while let Ok(Some(row)) = rows.next() {
-            if let Some(id) = column_text_opt(row, "child_thread_id").filter(|s| !s.is_empty()) {
+            if let Some(id) = column_text(row, "child_thread_id").filter(|s| !s.is_empty()) {
                 subagents.insert(id);
             }
         }
@@ -97,15 +96,14 @@ fn load_subagent_threads(connection: &Connection) -> HashSet<String> {
         && let Ok(mut rows) = stmt.query([])
     {
         while let Ok(Some(row)) = rows.next() {
-            let Some(thread_id) = column_text_opt(row, "thread_id").filter(|s| !s.is_empty())
-            else {
+            let Some(thread_id) = column_text(row, "thread_id").filter(|s| !s.is_empty()) else {
                 continue;
             };
             if is_subagent_thread_id(&thread_id) {
                 subagents.insert(thread_id);
                 continue;
             }
-            let Some(raw) = column_text_opt(row, "payload_json") else {
+            let Some(raw) = column_text(row, "payload_json") else {
                 continue;
             };
             if !raw.contains("subagent") {
@@ -223,17 +221,18 @@ pub fn recent_completed_runs(
     out
 }
 
-fn collect_recent_completed_from_db(
+fn run_started_at_ms(payload: &Value) -> Option<i64> {
+    ["workStartedAt", "startedAt", "requestedAt"]
+        .iter()
+        .find_map(|field| payload.get(*field).and_then(timestamp_ms))
+}
+
+fn history_active_chains(
     connection: &Connection,
-    limit: usize,
-    out: &mut Vec<crate::live_agents::CompletedAgentEntry>,
-) {
-    let now_ms = crate::now_ms();
-    let subagent_threads = load_subagent_threads(connection);
-    let active_subagent_waits = load_active_subagent_waits(connection, &subagent_threads, now_ms);
-    let run_projections = load_run_projections(connection);
+    run_projections: &[RunProjectionInfo],
+) -> HashMap<String, Vec<Option<String>>> {
     let mut active_run_chains: HashMap<String, Vec<Option<String>>> = HashMap::new();
-    for run in &run_projections {
+    for run in run_projections {
         if ACTIVE_RUN_STATUSES.contains(&run.status.as_str()) {
             active_run_chains
                 .entry(run.thread_id.clone())
@@ -248,57 +247,78 @@ fn collect_recent_completed_from_db(
                 .or_insert_with(|| vec![None]);
         }
     }
+    active_run_chains
+}
+
+struct RunUpdate {
+    stream_id: Option<String>,
+    occurred_at: Option<String>,
+    payload: Value,
+}
+
+fn read_recent_run_updates(
+    connection: &Connection,
+    table: &str,
+    limit: usize,
+) -> Option<Vec<RunUpdate>> {
+    let query = format!(
+        "SELECT stream_id, occurred_at, payload_json FROM {table} \
+         WHERE event_type = 'run.updated' \
+         ORDER BY sequence DESC LIMIT ?"
+    );
+    let mut stmt = connection.prepare(&query).ok()?;
+    let mut rows = stmt.query([(limit * 24).max(240) as i64]).ok()?;
+    let mut updates = Vec::new();
+    while let Ok(Some(row)) = rows.next() {
+        let Some(payload) = column_json(row, "payload_json") else {
+            continue;
+        };
+        let status = payload["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if TERMINAL_RUN_STATUSES.contains(&status.as_str()) {
+            updates.push(RunUpdate {
+                stream_id: column_text(row, "stream_id"),
+                occurred_at: column_text(row, "occurred_at"),
+                payload,
+            });
+        }
+    }
+    Some(updates)
+}
+
+fn collect_recent_completed_from_db(
+    connection: &Connection,
+    limit: usize,
+    out: &mut Vec<crate::live_agents::CompletedAgentEntry>,
+) {
+    let _read_tx = connection.unchecked_transaction().ok();
+    let now_ms = crate::now_ms();
+    let subagent_threads = load_subagent_threads(connection);
+    let runs = load_run_projections(connection);
+    let active_subagent_waits = load_wait_candidates(connection)
+        .map(|candidates| {
+            resolve_active_subagent_waits(connection, &subagent_threads, now_ms, candidates, &runs)
+        })
+        .unwrap_or_default();
+    let active_run_chains = history_active_chains(connection, &runs);
     let mut thread_cache: HashMap<String, ThreadContext> = HashMap::new();
     let mut project_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut seen_runs: HashSet<String> = HashSet::new();
     let mut seen_chains: HashSet<(String, String)> = HashSet::new();
 
     for &table in EVENT_TABLES {
-        let query = format!(
-            "SELECT stream_id, occurred_at, payload_json FROM {table} \
-             WHERE event_type = 'run.updated' \
-             ORDER BY sequence DESC LIMIT ?"
-        );
-        let Ok(mut stmt) = connection.prepare(&query) else {
+        let Some(updates) = read_recent_run_updates(connection, table, limit) else {
             continue;
         };
-        let Ok(mut rows) = stmt.query(rusqlite::params![(limit * 24).max(240) as i64]) else {
-            continue;
-        };
-
-        let mut raw_rows: Vec<(Option<String>, Option<String>, Option<Value>)> = Vec::new();
-        while let Ok(Some(row)) = rows.next() {
-            raw_rows.push((
-                column_text_opt(row, "stream_id"),
-                column_text_opt(row, "occurred_at"),
-                column_text_opt(row, "payload_json").and_then(|s| serde_json::from_str(&s).ok()),
-            ));
-        }
-
         let mut added_any = false;
-        for (stream_id, occurred_at, payload) in raw_rows {
+        for update in updates {
             if out.len() >= limit {
                 break;
             }
-            let Some(payload) = payload else {
-                continue;
-            };
-            let status = payload
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if !matches!(
-                status.as_str(),
-                "completed" | "failed" | "cancelled" | "interrupted" | "errored" | "stopped"
-            ) {
-                continue;
-            }
-            let Some(run_id) = payload
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
+            let payload = update.payload;
+            let Some(run_id) = payload["id"].as_str().filter(|id| !id.is_empty()) else {
                 continue;
             };
             if !seen_runs.insert(run_id.to_string()) {
@@ -309,7 +329,7 @@ fn collect_recent_completed_from_db(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .or_else(|| stream_id.filter(|s| !s.is_empty()))
+                .or_else(|| update.stream_id.filter(|s| !s.is_empty()))
             else {
                 continue;
             };
@@ -319,7 +339,7 @@ fn collect_recent_completed_from_db(
             let Some(completed_at_ms) = payload
                 .get("completedAt")
                 .and_then(timestamp_ms)
-                .or_else(|| occurred_at.as_deref().and_then(parse_timestamp_str))
+                .or_else(|| update.occurred_at.as_deref().and_then(parse_timestamp_str))
             else {
                 continue;
             };
@@ -352,12 +372,7 @@ fn collect_recent_completed_from_db(
             if !seen_chains.insert((thread_id.clone(), chain_key)) {
                 continue;
             }
-            let started_at_ms = payload
-                .get("workStartedAt")
-                .and_then(timestamp_ms)
-                .or_else(|| payload.get("startedAt").and_then(timestamp_ms))
-                .or_else(|| payload.get("requestedAt").and_then(timestamp_ms))
-                .unwrap_or(completed_at_ms);
+            let started_at_ms = run_started_at_ms(&payload).unwrap_or(completed_at_ms);
             let duration_ms = completed_at_ms.saturating_sub(started_at_ms).max(0) as u64;
             let cwd = payload
                 .get("worktreePath")
@@ -436,6 +451,37 @@ impl<'a> PollContext<'a> {
         }
     }
 
+    // Child events can precede their subagent declaration in the same batch.
+    fn scan_subagents(&mut self, rows: &[EventRow]) -> HashMap<String, i64> {
+        let mut latest: HashMap<String, i64> = HashMap::new();
+        for row in rows {
+            let Some(payload) = row.payload.as_ref() else {
+                continue;
+            };
+            match row.event_type.as_str() {
+                "subagent.updated" => {
+                    if let Some(child) = payload["childThreadId"].as_str() {
+                        self.mark_subagent(child);
+                    }
+                    if subagent_payload_suppresses_completion(payload)
+                        && let Some(thread) = resolve_thread_id(row, payload)
+                    {
+                        let seq = latest.entry(thread).or_insert(row.sequence);
+                        *seq = (*seq).max(row.sequence);
+                    }
+                }
+                "thread.created" | "thread.metadata-updated" if is_subagent_lineage(payload) => {
+                    if let Some(thread) = resolve_thread_id(row, payload) {
+                        self.mark_subagent(&thread);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        latest
+    }
+
     fn process_rows(
         &mut self,
         rows: Vec<EventRow>,
@@ -443,40 +489,7 @@ impl<'a> PollContext<'a> {
         now_ms: i64,
         cursor_seq: &mut i64,
     ) {
-        // Pre-scan batch for subagent thread declarations so child events in the
-        // same poll are suppressed even if they precede `subagent.updated` or the
-        // projection table write.
-        let mut max_active_subagent_seq_by_thread: HashMap<String, i64> = HashMap::new();
-        for row in &rows {
-            let Some(payload) = row.payload.as_ref() else {
-                continue;
-            };
-            if row.event_type == "subagent.updated"
-                && let Some(child_id) = payload
-                    .get("childThreadId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-            {
-                self.mark_subagent(child_id);
-            } else if matches!(
-                row.event_type.as_str(),
-                "thread.created" | "thread.metadata-updated"
-            ) && is_subagent_lineage(payload)
-                && let Some(tid) = resolve_thread_id(row, payload)
-            {
-                self.mark_subagent(&tid);
-            }
-            if row.event_type == "subagent.updated"
-                && subagent_payload_suppresses_completion(payload)
-                && let Some(tid) = resolve_thread_id(row, payload)
-            {
-                max_active_subagent_seq_by_thread
-                    .entry(tid)
-                    .and_modify(|seq| *seq = (*seq).max(row.sequence))
-                    .or_insert(row.sequence);
-            }
-        }
-
+        let latest_subagent = self.scan_subagents(&rows);
         for row in rows {
             *cursor_seq = (*cursor_seq).max(row.sequence);
 
@@ -532,124 +545,131 @@ impl<'a> PollContext<'a> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if matches!(
-                    status.as_str(),
-                    "preparing" | "starting" | "running" | "waiting"
-                ) {
+                if ACTIVE_RUN_STATUSES.contains(&status.as_str()) {
                     self.seen.insert(format!("run_active:{thread_id}"));
-                } else if matches!(
-                    status.as_str(),
-                    "completed" | "failed" | "cancelled" | "interrupted" | "errored" | "stopped"
-                ) {
+                } else if TERMINAL_RUN_STATUSES.contains(&status.as_str()) {
                     self.seen.remove(&format!("run_active:{thread_id}"));
                 }
             }
 
             emit_thread_context(&thread_id, &ctx, payload, self.seen, &mut self.out);
 
-            let mut translated =
+            let translated =
                 translate_event(&row.event_type, payload, occurred_ms, now_ms, self.seen);
-            // Never emit `Completed` or `TerminalCandidate` for intermediate turns
-            // while a passive wait is active or a delegated wake run of the same
-            // chain follows in the same poll batch or active projection.
-            let row_run_id = resolve_run_id(&row.event_type, payload);
-            let row_chain_key = row_run_id.map(|rid| run_chain_key(payload, rid));
-            let has_later_wake = row_chain_key.as_ref().is_some_and(|chain_key| {
-                self.wake_index
-                    .get(&(thread_id.clone(), chain_key.clone()))
-                    .is_some_and(|wakes| {
-                        wakes.iter().any(|(wake_id, seq)| {
-                            *seq > row.sequence && Some(wake_id.as_str()) != row_run_id
-                        })
-                    })
-            });
-            let has_active_continuation = row_chain_key.as_ref().is_some_and(|chain_key| {
-                self.snapshot
-                    .active_run_chains
-                    .get(&thread_id)
-                    .is_some_and(|chains| chains.contains(chain_key))
-            });
-            let has_later_active_subagent = max_active_subagent_seq_by_thread
+            let run_id = resolve_run_id(&row.event_type, payload);
+            let chain_key = run_id.map(|id| run_chain_key(payload, id));
+            let suppress = latest_subagent
                 .get(&thread_id)
-                .is_some_and(|seq| *seq > row.sequence);
-            let subagent_wait_suppresses = self
+                .is_some_and(|seq| *seq > row.sequence)
+                || self.suppress_completion(&thread_id, run_id, chain_key.as_deref(), row.sequence);
+            self.emit_turn_events(
+                &thread_id,
+                run_id,
+                chain_key.as_deref(),
+                translated,
+                suppress,
+                initial_poll,
+            );
+        }
+    }
+
+    fn suppress_completion(
+        &self,
+        thread_id: &str,
+        run_id: Option<&str>,
+        chain_key: Option<&str>,
+        sequence: i64,
+    ) -> bool {
+        if self.snapshot.active_pr_watches.contains_key(thread_id)
+            || self
                 .snapshot
                 .active_subagent_waits
-                .get(&thread_id)
+                .get(thread_id)
                 .is_some_and(|wait| {
                     wait.suppresses_all_completions
-                        || row_run_id.is_some_and(|rid| wait.claimed_owning_run_ids.contains(rid))
-                });
-            if self.snapshot.active_pr_watches.contains_key(&thread_id)
-                || subagent_wait_suppresses
-                || has_later_wake
-                || has_active_continuation
-                || has_later_active_subagent
-            {
-                if translated.iter().any(|event| {
-                    matches!(
-                        event,
-                        ParsedEvent::TaskStarted { .. }
-                            | ParsedEvent::Thinking { .. }
-                            | ParsedEvent::ToolStarted { .. }
-                            | ParsedEvent::TrackedToolStarted { .. }
-                    )
-                }) {
-                    self.running_state_threads.insert(thread_id.clone());
-                }
-                let before = translated.len();
-                translated.retain(|event| {
-                    !matches!(
-                        event,
-                        ParsedEvent::Completed | ParsedEvent::TerminalCandidate
-                    )
-                });
-                if translated.len() < before {
-                    self.suppressed_completed_threads.insert(thread_id.clone());
-                }
-            }
-            let emitted_completed = translated
-                .iter()
-                .any(|event| matches!(event, ParsedEvent::Completed));
-            if emitted_completed
-                && let Some(chain_key) = row_chain_key.as_ref()
-                && self
-                    .snapshot
-                    .active_subagent_waits
-                    .get(&thread_id)
-                    .is_some_and(|wait| {
-                        !wait.suppresses_all_completions
-                            && wait.active_chain_keys.contains(chain_key)
-                    })
-            {
-                self.seen
-                    .insert(format!("passive_wait_claimed_consumed:{thread_id}"));
-            }
-            let emitted_steps = translated
-                .iter()
-                .any(|event| matches!(event, ParsedEvent::StepsUpdated { .. }));
-            for event in translated {
-                self.out.push(StoreEvent {
-                    session: thread_id.clone(),
-                    event,
-                });
-            }
+                        || run_id.is_some_and(|id| wait.claimed_owning_run_ids.contains(id))
+                })
+        {
+            return true;
+        }
+        let Some(chain_key) = chain_key else {
+            return false;
+        };
+        self.snapshot
+            .active_run_chains
+            .get(thread_id)
+            .is_some_and(|chains| chains.contains(chain_key))
+            || self
+                .wake_index
+                .get(&(thread_id.to_string(), chain_key.to_string()))
+                .is_some_and(|wakes| {
+                    wakes
+                        .iter()
+                        .any(|(id, seq)| *seq > sequence && Some(id.as_str()) != run_id)
+                })
+    }
 
-            if initial_poll
-                && !emitted_completed
-                && let Some(run_id) = resolve_run_id(&row.event_type, payload)
-            {
-                let boot_key = format!("plan_boot:{thread_id}:{run_id}");
-                if emitted_steps {
-                    self.seen.insert(boot_key);
-                } else if self.seen.insert(boot_key)
-                    && let Some(steps) = lookup_projected_plan(self.connection, &thread_id, run_id)
-                {
-                    self.out.push(StoreEvent {
-                        session: thread_id.clone(),
-                        event: ParsedEvent::StepsUpdated { steps },
-                    });
+    fn emit_turn_events(
+        &mut self,
+        thread_id: &str,
+        run_id: Option<&str>,
+        chain_key: Option<&str>,
+        events: Vec<ParsedEvent>,
+        suppress: bool,
+        initial_poll: bool,
+    ) {
+        let mut emitted_completed = false;
+        let mut emitted_steps = false;
+        for event in events {
+            match &event {
+                ParsedEvent::Completed | ParsedEvent::TerminalCandidate if suppress => {
+                    self.suppressed_completed_threads
+                        .insert(thread_id.to_string());
+                    continue;
                 }
+                ParsedEvent::TaskStarted { .. }
+                | ParsedEvent::Thinking { .. }
+                | ParsedEvent::ToolStarted { .. }
+                | ParsedEvent::TrackedToolStarted { .. }
+                    if suppress =>
+                {
+                    self.running_state_threads.insert(thread_id.to_string());
+                }
+                ParsedEvent::Completed => emitted_completed = true,
+                ParsedEvent::StepsUpdated { .. } => emitted_steps = true,
+                _ => {}
+            }
+            self.out.push(StoreEvent {
+                session: thread_id.to_string(),
+                event,
+            });
+        }
+        if emitted_completed
+            && let Some(chain_key) = chain_key
+            && self
+                .snapshot
+                .active_subagent_waits
+                .get(thread_id)
+                .is_some_and(|wait| {
+                    !wait.suppresses_all_completions && wait.active_chain_keys.contains(chain_key)
+                })
+        {
+            self.seen
+                .insert(format!("passive_wait_claimed_consumed:{thread_id}"));
+        }
+        if initial_poll
+            && !emitted_completed
+            && let Some(run_id) = run_id
+        {
+            let first = self.seen.insert(format!("plan_boot:{thread_id}:{run_id}"));
+            if first
+                && !emitted_steps
+                && let Some(steps) = lookup_projected_plan(self.connection, thread_id, run_id)
+            {
+                self.out.push(StoreEvent {
+                    session: thread_id.to_string(),
+                    event: ParsedEvent::StepsUpdated { steps },
+                });
             }
         }
     }
@@ -776,14 +796,14 @@ impl<'a> PollContext<'a> {
         let mut active_threads: HashSet<String> = HashSet::new();
         let mut pending_rows: Vec<(String, String, String, Option<i64>)> = Vec::new();
         while let Ok(Some(row)) = rows.next() {
-            let Some(req_id) = column_text_opt(row, "runtime_request_id") else {
+            let Some(req_id) = column_text(row, "runtime_request_id") else {
                 continue;
             };
-            let Some(thread_id) = column_text_opt(row, "thread_id") else {
+            let Some(thread_id) = column_text(row, "thread_id") else {
                 continue;
             };
-            let kind = column_text_opt(row, "kind").unwrap_or_default();
-            let created_ms = column_text_opt(row, "created_at")
+            let kind = column_text(row, "kind").unwrap_or_default();
+            let created_ms = column_text(row, "created_at")
                 .as_deref()
                 .and_then(parse_timestamp_str);
             pending_rows.push((req_id, thread_id, kind, created_ms));
@@ -879,10 +899,6 @@ impl<'a> PollContext<'a> {
             if runs.contains(thread_id) {
                 return true;
             }
-            // If this snapshot shows no active run and we suppressed a Completed
-            // event in this same poll (e.g., a short wake run started and ended
-            // inside one 2s poll), let `poll_passive_waits` immediately restore
-            // `Waiting` instead of lingering in `Thinking` for one poll tick.
             if self.suppressed_completed_threads.contains(thread_id) {
                 return false;
             }
@@ -1042,10 +1058,7 @@ fn collect_wake_index(batches: &[Vec<EventRow>]) -> WakeIndex {
             let Some(payload) = row.payload.as_ref() else {
                 continue;
             };
-            if !payload
-                .get("workStartedAt")
-                .is_some_and(|value| !value.is_null())
-            {
+            if payload.get("workStartedAt").is_none_or(Value::is_null) {
                 continue;
             }
             let Some(thread_id) = resolve_thread_id(row, payload) else {
@@ -1075,7 +1088,7 @@ fn load_active_run_threads(connection: &Connection) -> Option<HashSet<String>> {
     let mut rows = stmt.query([]).ok()?;
     let mut active = HashSet::new();
     while let Ok(Some(row)) = rows.next() {
-        if let Some(thread_id) = column_text_opt(row, "thread_id").filter(|s| !s.is_empty()) {
+        if let Some(thread_id) = column_text(row, "thread_id").filter(|s| !s.is_empty()) {
             active.insert(thread_id);
         }
     }
@@ -1097,14 +1110,13 @@ fn load_active_run_state(
     let mut active_threads = HashSet::new();
     let mut active_chains: HashMap<String, HashSet<String>> = HashMap::new();
     while let Ok(Some(row)) = rows.next() {
-        let Some(thread_id) = column_text_opt(row, "thread_id").filter(|s| !s.is_empty()) else {
+        let Some(thread_id) = column_text(row, "thread_id").filter(|s| !s.is_empty()) else {
             continue;
         };
         active_threads.insert(thread_id.clone());
-        let payload = column_text_opt(row, "payload_json")
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let payload = column_json(row, "payload_json");
         let payload_ref = payload.as_ref().unwrap_or(&Value::Null);
-        let run_id = column_text_opt(row, "run_id")
+        let run_id = column_text(row, "run_id")
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 payload_ref
@@ -1113,9 +1125,9 @@ fn load_active_run_state(
                     .map(str::to_string)
             })
             .unwrap_or_default();
-        let work_started = parse_timestamp_column(column_text_opt(row, "work_started_at"))
+        let work_started = parse_timestamp_column(column_text(row, "work_started_at"))
             .or_else(|| payload_ref.get("workStartedAt").and_then(timestamp_ms));
-        let started = parse_timestamp_column(column_text_opt(row, "started_at"))
+        let started = parse_timestamp_column(column_text(row, "started_at"))
             .or_else(|| payload_ref.get("startedAt").and_then(timestamp_ms));
         if let Some(chain_key) = canonical_chain_key(work_started, started, &run_id) {
             active_chains
@@ -1178,21 +1190,19 @@ fn load_thread_projections(connection: &Connection) -> HashMap<String, ThreadPro
         return out;
     };
     while let Ok(Some(row)) = rows.next() {
-        let Some(thread_id) = column_text_opt(row, "thread_id").filter(|s| !s.is_empty()) else {
+        let Some(thread_id) = column_text(row, "thread_id").filter(|s| !s.is_empty()) else {
             continue;
         };
-        let payload = column_text_opt(row, "payload_json")
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let payload = column_json(row, "payload_json");
         let payload_ref = payload.as_ref().unwrap_or(&Value::Null);
-        let updated_at_ms = parse_timestamp_column(column_text_opt(row, "updated_at"))
+        let updated_at_ms = parse_timestamp_column(column_text(row, "updated_at"))
             .or_else(|| payload_ref.get("updatedAt").and_then(timestamp_ms));
-        let archived = column_text_opt(row, "archived_at")
+        let archived = column_text(row, "archived_at")
             .is_some_and(|value| !value.trim().is_empty())
             || payload_ref
                 .get("archivedAt")
                 .is_some_and(|value| !value.is_null());
-        let deleted = column_text_opt(row, "deleted_at")
-            .is_some_and(|value| !value.trim().is_empty())
+        let deleted = column_text(row, "deleted_at").is_some_and(|value| !value.trim().is_empty())
             || payload_ref
                 .get("deletedAt")
                 .is_some_and(|value| !value.is_null());
@@ -1218,10 +1228,9 @@ fn load_run_projections(connection: &Connection) -> Vec<RunProjectionInfo> {
         return out;
     };
     while let Ok(Some(row)) = rows.next() {
-        let payload = column_text_opt(row, "payload_json")
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let payload = column_json(row, "payload_json");
         let payload_ref = payload.as_ref().unwrap_or(&Value::Null);
-        let Some(thread_id) = column_text_opt(row, "thread_id")
+        let Some(thread_id) = column_text(row, "thread_id")
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 payload_ref
@@ -1232,7 +1241,7 @@ fn load_run_projections(connection: &Connection) -> Vec<RunProjectionInfo> {
         else {
             continue;
         };
-        let run_id = column_text_opt(row, "run_id")
+        let run_id = column_text(row, "run_id")
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 payload_ref
@@ -1241,11 +1250,11 @@ fn load_run_projections(connection: &Connection) -> Vec<RunProjectionInfo> {
                     .map(str::to_string)
             })
             .unwrap_or_default();
-        let ordinal = column_text_opt(row, "ordinal")
+        let ordinal = column_text(row, "ordinal")
             .and_then(|raw| raw.trim().parse::<i64>().ok())
             .or_else(|| payload_ref.get("ordinal").and_then(Value::as_i64))
             .unwrap_or(0);
-        let status = column_text_opt(row, "status")
+        let status = column_text(row, "status")
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 payload_ref
@@ -1256,11 +1265,11 @@ fn load_run_projections(connection: &Connection) -> Vec<RunProjectionInfo> {
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        let requested_at_ms = parse_timestamp_column(column_text_opt(row, "requested_at"))
+        let requested_at_ms = parse_timestamp_column(column_text(row, "requested_at"))
             .or_else(|| payload_ref.get("requestedAt").and_then(timestamp_ms));
-        let started_at_ms = parse_timestamp_column(column_text_opt(row, "started_at"))
+        let started_at_ms = parse_timestamp_column(column_text(row, "started_at"))
             .or_else(|| payload_ref.get("startedAt").and_then(timestamp_ms));
-        let work_started_at_ms = parse_timestamp_column(column_text_opt(row, "work_started_at"))
+        let work_started_at_ms = parse_timestamp_column(column_text(row, "work_started_at"))
             .or_else(|| payload_ref.get("workStartedAt").and_then(timestamp_ms));
         out.push(RunProjectionInfo {
             run_id,
@@ -1309,54 +1318,49 @@ fn run_projection_chain_key(run: &RunProjectionInfo) -> Option<String> {
     canonical_chain_key(run.work_started_at_ms, run.started_at_ms, &run.run_id)
 }
 
-fn load_active_subagent_waits(
-    connection: &Connection,
-    subagent_threads: &HashSet<String>,
-    now_ms: i64,
-) -> HashMap<String, ActiveSubagentWait> {
-    let Ok(mut stmt) = connection.prepare("SELECT * FROM orchestration_v2_projection_subagents")
-    else {
-        return HashMap::new();
-    };
-    let Ok(mut rows) = stmt.query([]) else {
-        return HashMap::new();
-    };
+struct ActiveCandidateRow {
+    subagent_id: String,
+    thread_id: String,
+    child_thread_id: String,
+    run_id: String,
+    started_at_ms: Option<i64>,
+    updated_at_ms: Option<i64>,
+    running_active: bool,
+    delivery_pending: bool,
+    delivery_claimed: bool,
+}
 
-    struct ActiveCandidateRow {
-        subagent_id: String,
-        thread_id: String,
-        child_thread_id: String,
-        run_id: String,
-        started_at_ms: Option<i64>,
-        updated_at_ms: Option<i64>,
-        running_active: bool,
-        delivery_pending: bool,
-        delivery_claimed: bool,
-    }
+struct WaitCandidates {
+    candidates: Vec<ActiveCandidateRow>,
+    child_parent: HashMap<String, String>,
+}
 
+fn load_wait_candidates(connection: &Connection) -> Option<WaitCandidates> {
+    let mut stmt = connection
+        .prepare("SELECT * FROM orchestration_v2_projection_subagents")
+        .ok()?;
+    let mut rows = stmt.query([]).ok()?;
     let mut candidates: Vec<ActiveCandidateRow> = Vec::new();
     let mut child_parent: HashMap<String, String> = HashMap::new();
     let mut row_index = 0usize;
     while let Ok(Some(row)) = rows.next() {
-        let col_thread_id = column_text_opt(row, "thread_id").unwrap_or_default();
-        let col_child_id = column_text_opt(row, "child_thread_id").unwrap_or_default();
+        let col_thread_id = column_text(row, "thread_id").unwrap_or_default();
+        let col_child_id = column_text(row, "child_thread_id").unwrap_or_default();
         if !col_child_id.is_empty() && !col_thread_id.is_empty() {
             child_parent
                 .entry(col_child_id.clone())
                 .or_insert_with(|| col_thread_id.clone());
         }
 
-        let col_status = column_text_opt(row, "status")
+        let col_status = column_text(row, "status")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        let col_completed = parse_timestamp_column(column_text_opt(row, "completed_at"));
-        let col_delivery = column_text_opt(row, "completion_delivery_state")
+        let col_completed = parse_timestamp_column(column_text(row, "completed_at"));
+        let col_delivery = column_text(row, "completion_delivery_state")
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim().to_ascii_lowercase());
 
-        // Avoid parsing `payload_json` on every settled historical row unless a
-        // needed column is missing or the row is already an active candidate.
         let raw_payload = if col_status.is_empty()
             || col_delivery.is_none()
             || is_active_subagent_status(&col_status, col_completed.is_some())
@@ -1364,7 +1368,7 @@ fn load_active_subagent_waits(
                 .as_deref()
                 .is_some_and(|s| OUTSTANDING_DELIVERY_STATES.contains(&s))
         {
-            column_text_opt(row, "payload_json")
+            column_text(row, "payload_json")
         } else {
             None
         };
@@ -1412,7 +1416,7 @@ fn load_active_subagent_waits(
             continue;
         }
 
-        let subagent_id = column_text_opt(row, "subagent_id")
+        let subagent_id = column_text(row, "subagent_id")
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 payload_ref
@@ -1444,7 +1448,7 @@ fn load_active_subagent_waits(
                 .entry(child_thread_id.clone())
                 .or_insert_with(|| thread_id.clone());
         }
-        let run_id = column_text_opt(row, "run_id")
+        let run_id = column_text(row, "run_id")
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 payload_ref
@@ -1453,9 +1457,9 @@ fn load_active_subagent_waits(
                     .map(str::to_string)
             })
             .unwrap_or_default();
-        let started_at_ms = parse_timestamp_column(column_text_opt(row, "started_at"))
+        let started_at_ms = parse_timestamp_column(column_text(row, "started_at"))
             .or_else(|| payload_ref.get("startedAt").and_then(timestamp_ms));
-        let updated_at_ms = parse_timestamp_column(column_text_opt(row, "updated_at"))
+        let updated_at_ms = parse_timestamp_column(column_text(row, "updated_at"))
             .or_else(|| payload_ref.get("updatedAt").and_then(timestamp_ms));
 
         candidates.push(ActiveCandidateRow {
@@ -1472,16 +1476,39 @@ fn load_active_subagent_waits(
         row_index += 1;
     }
 
-    if candidates.is_empty() {
-        return HashMap::new();
-    }
+    (!candidates.is_empty()).then_some(WaitCandidates {
+        candidates,
+        child_parent,
+    })
+}
 
+fn load_active_subagent_waits(
+    connection: &Connection,
+    subagent_threads: &HashSet<String>,
+    now_ms: i64,
+) -> HashMap<String, ActiveSubagentWait> {
+    let Some(candidates) = load_wait_candidates(connection) else {
+        return HashMap::new();
+    };
+    let runs = load_run_projections(connection);
+    resolve_active_subagent_waits(connection, subagent_threads, now_ms, candidates, &runs)
+}
+
+fn resolve_active_subagent_waits(
+    connection: &Connection,
+    subagent_threads: &HashSet<String>,
+    now_ms: i64,
+    WaitCandidates {
+        candidates,
+        child_parent,
+    }: WaitCandidates,
+    run_rows: &[RunProjectionInfo],
+) -> HashMap<String, ActiveSubagentWait> {
     let thread_info = load_thread_projections(connection);
-    let run_rows = load_run_projections(connection);
     let mut runs_by_id: HashMap<&str, &RunProjectionInfo> = HashMap::new();
     let mut runs_by_thread: HashMap<&str, Vec<&RunProjectionInfo>> = HashMap::new();
     let mut active_child_run_requested_at: HashMap<&str, i64> = HashMap::new();
-    for run in &run_rows {
+    for run in run_rows {
         if !run.run_id.is_empty() {
             runs_by_id.insert(run.run_id.as_str(), run);
         }
@@ -1690,17 +1717,16 @@ fn load_active_pr_watches(
             continue;
         };
         while let Ok(Some(row)) = rows.next() {
-            let Some(thread_id) = column_text_opt(row, "thread_id").filter(|s| !s.is_empty())
-            else {
+            let Some(thread_id) = column_text(row, "thread_id").filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let Some(payload_json) = column_text_opt(row, "payload_json") else {
+            let Some(payload_json) = column_text(row, "payload_json") else {
                 continue;
             };
             if !payload_json.contains("\"watch\"") {
                 continue;
             }
-            let updated_at = column_text_opt(row, "updated_at");
+            let updated_at = column_text(row, "updated_at");
             raw_rows.push((thread_id, updated_at, payload_json));
         }
         break;
@@ -1874,19 +1900,17 @@ fn read_event_batch(connection: &Connection, table: &str, after_seq: i64) -> Opt
 fn collect_event_rows(mut rows: rusqlite::Rows<'_>) -> Vec<EventRow> {
     let mut out = Vec::new();
     while let Ok(Some(row)) = rows.next() {
-        let Some(event_type) = column_text_opt(row, "event_type") else {
+        let Some(event_type) = column_text(row, "event_type") else {
             continue;
         };
-        let sequence = column_text_opt(row, "sequence")
+        let sequence = column_text(row, "sequence")
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
-        let event_id = column_text_opt(row, "event_id");
-        let stream_id =
-            column_text_opt(row, "thread_id").or_else(|| column_text_opt(row, "stream_id"));
-        let aggregate_kind = column_text_opt(row, "aggregate_kind");
-        let occurred_at = column_text_opt(row, "occurred_at");
-        let payload =
-            column_text_opt(row, "payload_json").and_then(|s| serde_json::from_str(&s).ok());
+        let event_id = column_text(row, "event_id");
+        let stream_id = column_text(row, "thread_id").or_else(|| column_text(row, "stream_id"));
+        let aggregate_kind = column_text(row, "aggregate_kind");
+        let occurred_at = column_text(row, "occurred_at");
+        let payload = column_json(row, "payload_json");
         out.push(EventRow {
             sequence,
             event_id,
@@ -1925,13 +1949,12 @@ fn lookup_projected_plan(
              WHERE thread_id = ?1 AND run_id = ?2 ORDER BY rowid DESC LIMIT 1",
         )
         .ok()?;
-    let raw = stmt
+    let payload = stmt
         .query_row(rusqlite::params![thread_id, run_id], |row| {
-            Ok(column_text_opt(row, "payload_json"))
+            Ok(column_json(row, "payload_json"))
         })
         .ok()
         .flatten()?;
-    let payload: Value = serde_json::from_str(&raw).ok()?;
     payload.get("steps").and_then(parse_steps_array)
 }
 
@@ -1968,15 +1991,13 @@ fn resolve_thread_context(
             continue;
         };
         if let Ok(Some(row)) = rows.next() {
-            project_id = column_text_opt(row, "project_id");
+            project_id = column_text(row, "project_id");
             if let Some(worktree) =
-                column_text_opt(row, "worktree_path").filter(|s| !s.trim().is_empty())
+                column_text(row, "worktree_path").filter(|s| !s.trim().is_empty())
             {
                 ctx.cwd = Some(worktree);
             }
-            if let Some(payload) = column_text_opt(row, "payload_json")
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            {
+            if let Some(payload) = column_json(row, "payload_json") {
                 if is_subagent_lineage(&payload) {
                     ctx.is_subagent = true;
                 }
@@ -1991,9 +2012,7 @@ fn resolve_thread_context(
                 if let Some(sel) = payload.get("modelSelection") {
                     ctx.model = extract_model_label(sel);
                 }
-            } else if let Some(sel) = column_text_opt(row, "model_selection_json")
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            {
+            } else if let Some(sel) = column_json(row, "model_selection_json") {
                 ctx.model = extract_model_label(&sel);
             }
             break;
@@ -2023,7 +2042,7 @@ fn resolve_project_workspace(
         .ok()
         .and_then(|mut stmt| {
             stmt.query_row(rusqlite::params![project_id], |row| {
-                Ok(column_text_opt(row, "workspace_root"))
+                Ok(column_text(row, "workspace_root"))
             })
             .ok()
             .flatten()
@@ -2107,13 +2126,7 @@ fn translate_event(
                         };
                     }
                 }
-                let started_at_ms = payload
-                    .get("workStartedAt")
-                    .and_then(timestamp_ms)
-                    .or_else(|| payload.get("startedAt").and_then(timestamp_ms))
-                    .or_else(|| payload.get("requestedAt").and_then(timestamp_ms))
-                    .or(occurred_ms)
-                    .unwrap_or(now_ms);
+                let started_at_ms = run_started_at_ms(payload).or(occurred_ms).unwrap_or(now_ms);
                 vec![ParsedEvent::TaskStarted { started_at_ms }]
             } else if status == "waiting" {
                 if !run_id.is_empty() {
@@ -2122,10 +2135,7 @@ fn translate_event(
                 vec![ParsedEvent::WaitingForInput {
                     activity: "Waiting for input".to_string(),
                 }]
-            } else if matches!(
-                status.as_str(),
-                "completed" | "failed" | "cancelled" | "interrupted" | "errored" | "stopped"
-            ) {
+            } else if TERMINAL_RUN_STATUSES.contains(&status.as_str()) {
                 if !run_id.is_empty() {
                     seen.remove(&format!("run_waiting:{run_id}"));
                     if !seen.insert(format!("run_completed:{run_id}")) {
@@ -2214,155 +2224,85 @@ fn translate_turn_item(payload: &Value) -> Vec<ParsedEvent> {
         "completed" | "failed" | "cancelled" | "errored" | "stopped"
     );
 
-    match item_type.as_str() {
-        "command_execution" => {
-            if is_active {
-                let command = payload.get("input").and_then(Value::as_str).unwrap_or("");
-                let activity = ToolActivity {
-                    label: classify_tool("shell", command).to_string(),
-                    file: None,
-                    language: None,
-                };
-                match call_id {
-                    Some(id) => vec![ParsedEvent::TrackedToolStarted {
-                        call_id: id.to_string(),
-                        activity,
-                    }],
-                    None => vec![ParsedEvent::ToolStarted { activity }],
-                }
-            } else if is_done {
-                match call_id {
-                    Some(id) => vec![ParsedEvent::TrackedToolFinished {
-                        call_id: id.to_string(),
-                    }],
-                    None => vec![ParsedEvent::ToolFinished],
-                }
-            } else {
-                Vec::new()
-            }
-        }
-        "dynamic_tool" | "mcp_tool" => {
-            if is_active {
-                let name = payload
-                    .get("toolName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_ascii_lowercase();
-                let input = payload.get("input").unwrap_or(&Value::Null);
-                if matches!(
-                    name.as_str(),
-                    "update_steps" | "update_plan" | "todowrite" | "todo_write"
-                ) && let Some(steps) = input
-                    .get("steps")
-                    .or_else(|| input.get("plan"))
-                    .or_else(|| input.get("todos"))
-                    .and_then(parse_steps_array)
-                {
-                    return vec![ParsedEvent::StepsUpdated { steps }];
-                }
-                let command = input
-                    .get("CommandLine")
-                    .or_else(|| input.get("command"))
-                    .or_else(|| input.get("cmd"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let file = extract_file_basename(input);
-                let language = file
-                    .as_deref()
-                    .and_then(language_from_file)
-                    .map(str::to_string);
-                let activity = ToolActivity {
-                    label: classify_tool(&name, command).to_string(),
-                    file,
-                    language,
-                };
-                match call_id {
-                    Some(id) => vec![ParsedEvent::TrackedToolStarted {
-                        call_id: id.to_string(),
-                        activity,
-                    }],
-                    None => vec![ParsedEvent::ToolStarted { activity }],
-                }
-            } else if is_done {
-                match call_id {
-                    Some(id) => vec![ParsedEvent::TrackedToolFinished {
-                        call_id: id.to_string(),
-                    }],
-                    None => vec![ParsedEvent::ToolFinished],
-                }
-            } else {
-                Vec::new()
-            }
-        }
-        "file_search" | "web_search" => {
-            if is_active {
-                let label = if item_type == "web_search" {
-                    "Browsing documentation"
-                } else {
-                    "Searching project"
-                };
-                let activity = ToolActivity {
-                    label: label.to_string(),
-                    file: None,
-                    language: None,
-                };
-                match call_id {
-                    Some(id) => vec![ParsedEvent::TrackedToolStarted {
-                        call_id: id.to_string(),
-                        activity,
-                    }],
-                    None => vec![ParsedEvent::ToolStarted { activity }],
-                }
-            } else if is_done {
-                match call_id {
-                    Some(id) => vec![ParsedEvent::TrackedToolFinished {
-                        call_id: id.to_string(),
-                    }],
-                    None => vec![ParsedEvent::ToolFinished],
-                }
-            } else {
-                Vec::new()
-            }
-        }
-        "file_change" => {
-            if is_active {
-                let file = payload
-                    .get("fileName")
-                    .and_then(Value::as_str)
-                    .and_then(basename)
-                    .or_else(|| payload.get("input").and_then(extract_file_basename));
-                let language = file
-                    .as_deref()
-                    .and_then(language_from_file)
-                    .map(str::to_string);
-                let activity = ToolActivity {
-                    label: "Editing files".to_string(),
-                    file,
-                    language,
-                };
-                match call_id {
-                    Some(id) => vec![ParsedEvent::TrackedToolStarted {
-                        call_id: id.to_string(),
-                        activity,
-                    }],
-                    None => vec![ParsedEvent::ToolStarted { activity }],
-                }
-            } else if is_done {
-                match call_id {
-                    Some(id) => vec![ParsedEvent::TrackedToolFinished {
-                        call_id: id.to_string(),
-                    }],
-                    None => vec![ParsedEvent::ToolFinished],
-                }
-            } else {
-                Vec::new()
-            }
-        }
-        "reasoning" | "assistant_message" if is_active => {
-            vec![ParsedEvent::Thinking { reasoning: None }]
-        }
-        _ => Vec::new(),
+    enum ToolKind {
+        Command,
+        Dynamic,
+        Search(&'static str),
+        FileChange,
     }
+
+    let tool = match item_type.as_str() {
+        "reasoning" | "assistant_message" if is_active => {
+            return vec![ParsedEvent::Thinking { reasoning: None }];
+        }
+        "command_execution" => ToolKind::Command,
+        "dynamic_tool" | "mcp_tool" => ToolKind::Dynamic,
+        "file_search" => ToolKind::Search("Searching project"),
+        "web_search" => ToolKind::Search("Browsing documentation"),
+        "file_change" => ToolKind::FileChange,
+        _ => return Vec::new(),
+    };
+    if is_done {
+        return vec![match call_id {
+            Some(id) => ParsedEvent::TrackedToolFinished {
+                call_id: id.to_string(),
+            },
+            None => ParsedEvent::ToolFinished,
+        }];
+    }
+    if !is_active {
+        return Vec::new();
+    }
+
+    let activity = match tool {
+        ToolKind::Command => {
+            let command = payload.get("input").and_then(Value::as_str).unwrap_or("");
+            ToolActivity::with_file(classify_tool("shell", command), None)
+        }
+        ToolKind::Dynamic => {
+            let name = payload
+                .get("toolName")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_ascii_lowercase();
+            let input = payload.get("input").unwrap_or(&Value::Null);
+            if matches!(
+                name.as_str(),
+                "update_steps" | "update_plan" | "todowrite" | "todo_write"
+            ) && let Some(steps) = input
+                .get("steps")
+                .or_else(|| input.get("plan"))
+                .or_else(|| input.get("todos"))
+                .and_then(parse_steps_array)
+            {
+                return vec![ParsedEvent::StepsUpdated { steps }];
+            }
+            let command = input
+                .get("CommandLine")
+                .or_else(|| input.get("command"))
+                .or_else(|| input.get("cmd"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let file = extract_file_basename(input);
+            ToolActivity::with_file(classify_tool(&name, command), file)
+        }
+        ToolKind::Search(label) => ToolActivity::with_file(label, None),
+        ToolKind::FileChange => {
+            let file = payload
+                .get("fileName")
+                .and_then(Value::as_str)
+                .and_then(basename)
+                .or_else(|| payload.get("input").and_then(extract_file_basename));
+            ToolActivity::with_file("Editing files", file)
+        }
+    };
+    vec![match call_id {
+        Some(id) => ParsedEvent::TrackedToolStarted {
+            call_id: id.to_string(),
+            activity,
+        },
+        None => ParsedEvent::ToolStarted { activity },
+    }]
 }
 
 fn parse_timestamp_str(raw: &str) -> Option<i64> {
@@ -2503,6 +2443,37 @@ mod tests {
         std::fs::write(tmp.dir.join("statev2.sqlite-wal"), b"wal").unwrap();
         std::fs::write(tmp.dir.join("server-owner.sqlite"), b"").unwrap();
         assert_eq!(databases(&tmp.dir), vec![tmp.path.clone()]);
+    }
+
+    #[test]
+    fn only_known_tool_items_emit_lifecycle_events() {
+        let item = |kind: &str, status: &str, id: &str| {
+            translate_turn_item(&serde_json::json!({"type": kind, "status": status, "id": id}))
+        };
+        for kind in [
+            "command_execution",
+            "dynamic_tool",
+            "mcp_tool",
+            "file_search",
+            "web_search",
+            "file_change",
+        ] {
+            assert!(matches!(
+                item(kind, "pending", "").as_slice(),
+                [ParsedEvent::ToolStarted { .. }]
+            ));
+            assert_eq!(item(kind, "stopped", ""), [ParsedEvent::ToolFinished]);
+            assert_eq!(
+                item(kind, "errored", "id"),
+                [ParsedEvent::TrackedToolFinished {
+                    call_id: "id".into()
+                }]
+            );
+            assert!(item(kind, "unknown", "id").is_empty());
+        }
+        for kind in ["reasoning", "assistant_message", "unknown"] {
+            assert!(item(kind, "completed", "id").is_empty());
+        }
     }
 
     #[test]
@@ -2909,7 +2880,6 @@ mod tests {
         )
         .unwrap();
 
-        // Older abandoned run's active projection must NOT be picked up for run-2.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_plans (plan_id, thread_id, run_id, node_id, kind, status, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![
@@ -2960,7 +2930,6 @@ mod tests {
             ]
         )));
 
-        // Subsequent live plan.updated replaces with updated checklist.
         conn.execute(
             "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![
@@ -3037,7 +3006,6 @@ mod tests {
             ParsedEvent::WaitingForInput { activity } if activity == "Waiting for input"
         )));
 
-        // Pending approval runtime request transitions to Needs approval.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, kind, status, created_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![
@@ -3057,7 +3025,6 @@ mod tests {
             ParsedEvent::WaitingForInput { activity } if activity == "Needs approval"
         )));
 
-        // Resolving the request returns the thread to Thinking.
         conn.execute(
             "UPDATE orchestration_v2_projection_runtime_requests SET status = 'resolved' WHERE runtime_request_id = 'req-1'",
             [],
@@ -3153,12 +3120,9 @@ mod tests {
 
         let now = parse_timestamp_str("2026-11-25T10:00:00.000Z").unwrap();
         let mut seen = HashSet::new();
-        // Initial poll skips the 1-hour-old pending request.
         assert!(poll_at(&tmp.path, &mut seen, now).is_empty());
-        // Subsequent poll must keep the same unchanged historical row suppressed.
         assert!(poll_at(&tmp.path, &mut seen, now + 2_000).is_empty());
 
-        // A genuinely new pending request still emits WaitingForInput.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, kind, status, created_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![
@@ -3218,7 +3182,6 @@ mod tests {
         );
         assert_eq!(resumed, vec![ParsedEvent::Thinking { reasoning: None }]);
 
-        // Subsequent duplicate running updates stay silent.
         let duplicate = translate_event(
             "run.updated",
             &serde_json::json!({"id": "run-1", "status": "running"}),
@@ -3228,7 +3191,6 @@ mod tests {
         );
         assert!(duplicate.is_empty());
 
-        // Duplicate post-checkpoint completed updates for the same run emit Completed once.
         let done_first = translate_event(
             "run.updated",
             &serde_json::json!({"id": "run-1", "status": "completed"}),
@@ -3419,7 +3381,6 @@ mod tests {
         let watch_start = parse_timestamp_str("2026-12-06T14:01:06.000Z").unwrap();
         let mut seen = HashSet::new();
 
-        // While the run is active, PR watch does not override running state.
         let initial = poll_at(&tmp.path, &mut seen, t0);
         assert!(
             initial
@@ -3432,7 +3393,6 @@ mod tests {
                 .any(|e| matches!(e.event, ParsedEvent::Waiting { .. }))
         );
 
-        // Turn finishes while PR watch is active -> transitions to Waiting without Completed.
         conn.execute(
             "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run-1'",
             [],
@@ -3462,7 +3422,6 @@ mod tests {
                 if activity == "Watching PR #16" && *started_at_ms == Some(watch_start)
         )));
 
-        // Next 2s poll stays quiet; 60s later emits a keepalive heartbeat.
         assert!(poll_at(&tmp.path, &mut seen, t0 + 7_000).is_empty());
         let heartbeat = poll_at(&tmp.path, &mut seen, t0 + 66_000);
         assert!(heartbeat.iter().any(|e| matches!(
@@ -3470,7 +3429,6 @@ mod tests {
             ParsedEvent::Waiting { activity, .. } if activity == "Watching PR #16"
         )));
 
-        // PR watch wakes a new run -> transitions to TaskStarted without WaitEnded.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, status) VALUES (?1, ?2, ?3)",
             rusqlite::params!["run-2", "thread-1", "running"],
@@ -3499,7 +3457,6 @@ mod tests {
                 .any(|e| matches!(e.event, ParsedEvent::WaitEnded))
         );
 
-        // Wake run completes and watch is still active -> returns to Waiting.
         conn.execute(
             "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run-2'",
             [],
@@ -3528,7 +3485,6 @@ mod tests {
             ParsedEvent::Waiting { activity, .. } if activity == "Watching PR #16"
         )));
 
-        // Stopping the watch while idle emits WaitEnded (not Completed).
         conn.execute(
             "UPDATE orchestration_v2_projection_threads SET payload_json = ?1 WHERE thread_id = 'thread-1'",
             rusqlite::params![
@@ -3558,7 +3514,6 @@ mod tests {
             rusqlite::params!["proj-1", r"C:\Users\Alice\Documents\Discodex"],
         )
         .unwrap();
-        // Active watch started 25m ago but synced 4m ago -> picked up on cold start.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -3568,7 +3523,6 @@ mod tests {
             ],
         )
         .unwrap();
-        // Stale watch synced 2 hours ago -> ignored.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -3578,7 +3532,6 @@ mod tests {
             ],
         )
         .unwrap();
-        // Merged PR -> ignored even if watch object lingers.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -3660,7 +3613,6 @@ mod tests {
                 .iter()
                 .any(|e| matches!(&e.event, ParsedEvent::Waiting { .. }))
         );
-        // Subsequent poll past heartbeat interval must still suppress Waiting while run is waiting.
         let later = poll_at(&tmp.path, &mut seen, now + 90_000);
         assert!(
             !later
@@ -3695,7 +3647,6 @@ mod tests {
             ],
         )
         .unwrap();
-        // Run 15 finished and queued run 16 already started before the 2s poll ran.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, status) VALUES (?1, ?2, ?3)",
             rusqlite::params!["run-16", "thread-1", "running"],
@@ -3766,7 +3717,6 @@ mod tests {
             rusqlite::params!["proj-1", r"C:\Users\Alice\Documents\Discodex"],
         )
         .unwrap();
-        // Parent thread
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -3776,7 +3726,6 @@ mod tests {
             ],
         )
         .unwrap();
-        // User-forked thread (must NOT be suppressed)
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -3786,7 +3735,6 @@ mod tests {
             ],
         )
         .unwrap();
-        // Provider-native subagent thread
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -3796,7 +3744,6 @@ mod tests {
             ],
         )
         .unwrap();
-        // App-owned delegated subagent thread (UUID id, linked via subagents table + lineage)
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -3811,7 +3758,6 @@ mod tests {
             rusqlite::params!["sub-1", "parent-1", "child-uuid-999"],
         )
         .unwrap();
-        // Legacy child with neither a subagent id prefix nor lineage metadata.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?1, ?2, ?3)",
             rusqlite::params!["legacy-child-777", "proj-1", r#"{"id":"legacy-child-777"}"#],
@@ -3823,7 +3769,6 @@ mod tests {
         )
         .unwrap();
 
-        // Pending approval on subagent must not surface as WaitingForInput.
         conn.execute(
             "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, kind, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![
@@ -4057,7 +4002,6 @@ mod tests {
         assert!(!p1.iter().any(|e| matches!(e.event, ParsedEvent::Completed)));
         all.extend(p1);
 
-        // run-1 finishes while both children are still running.
         conn.execute(
             "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run-1'",
             [],
@@ -4094,7 +4038,6 @@ mod tests {
         );
         all.extend(p2);
 
-        // Child 1 finishes and wakes run-2.
         conn.execute(
             "UPDATE orchestration_v2_projection_subagents SET status = 'completed', completed_at = ?1, completion_delivery_state = 'delivered', updated_at = ?1 WHERE subagent_id = 'sub-1'",
             rusqlite::params![iso_ms(t2)],
@@ -4125,7 +4068,6 @@ mod tests {
         );
         all.extend(p3);
 
-        // run-2 finishes while child 2 is still running.
         conn.execute(
             "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run-2'",
             [],
@@ -4162,7 +4104,6 @@ mod tests {
         );
         all.extend(p4);
 
-        // Child 2 finishes and wakes run-3.
         conn.execute(
             "UPDATE orchestration_v2_projection_subagents SET status = 'completed', completed_at = ?1, completion_delivery_state = 'delivered', updated_at = ?1 WHERE subagent_id = 'sub-2'",
             rusqlite::params![iso_ms(t4)],
@@ -4190,7 +4131,6 @@ mod tests {
         }));
         all.extend(p5);
 
-        // Final wake run finishes -> exactly one Completed.
         conn.execute(
             "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run-3'",
             [],
@@ -4635,7 +4575,6 @@ mod tests {
         let watch_start = parse_timestamp_str("2026-12-20T11:59:00.000Z").unwrap();
         let mut seen = HashSet::new();
 
-        // Subagent wait outranks the PR watch.
         let subagent = poll_at(&tmp.path, &mut seen, t0 + 2_000);
         assert!(subagent.iter().any(|e| {
             e.session == "parent-1"
@@ -4650,7 +4589,6 @@ mod tests {
             ParsedEvent::Waiting { activity, .. } if activity == "Watching PR #16"
         )));
 
-        // Subagents finish -> clean transition to PR watch without WaitEnded.
         conn.execute(
             "UPDATE orchestration_v2_projection_subagents SET status = 'completed', completed_at = '2026-12-20T12:00:05.000Z', completion_delivery_state = 'acknowledged' WHERE subagent_id = 'sub-1'",
             [],
@@ -4671,7 +4609,6 @@ mod tests {
                 .any(|e| matches!(e.event, ParsedEvent::WaitEnded))
         );
 
-        // A pending runtime request outranks both passive waits.
         conn.execute(
             "UPDATE orchestration_v2_projection_subagents SET status = 'running', completed_at = NULL, completion_delivery_state = NULL, started_at = '2026-12-20T12:00:12.000Z', updated_at = '2026-12-20T12:00:12.000Z' WHERE subagent_id = 'sub-1'",
             [],
@@ -4692,7 +4629,6 @@ mod tests {
             ParsedEvent::Waiting { .. } | ParsedEvent::WaitEnded
         )));
 
-        // Resolving the request with no parent run restores the subagent wait, not Thinking.
         conn.execute(
             "UPDATE orchestration_v2_projection_runtime_requests SET status = 'resolved' WHERE runtime_request_id = 'req-1'",
             [],
@@ -4764,7 +4700,6 @@ mod tests {
                 )
         }));
 
-        // (a) Intermediate run-1 completion + wake run-2 in the same batch.
         insert_event(
             &conn,
             "evt-a1",
@@ -4815,7 +4750,6 @@ mod tests {
                 && matches!(e.event, ParsedEvent::TaskStarted { started_at_ms } if started_at_ms == t0)
         }));
 
-        // (b) Last subagent ends without waking the parent -> WaitEnded.
         conn.execute(
             "UPDATE orchestration_v2_projection_subagents SET status = 'completed', completed_at = ?1, completion_delivery_state = 'delivered', updated_at = ?1 WHERE subagent_id = 'sub-b'",
             rusqlite::params![iso_ms(t0 + 25_000)],
@@ -5048,8 +4982,6 @@ mod tests {
         assert_eq!(history_claimed[0].started_at_ms, t0);
         assert_eq!(history_claimed[0].completed_at_ms, t3);
 
-        // Settle sub-1, then start Chain 2 (new user turn run-3 with startedAt = t4, no workStartedAt)
-        // which spawns sub-2 and completes run-3 while sub-2 is still running.
         conn.execute(
             "UPDATE orchestration_v2_projection_subagents SET completion_delivery_state = 'delivered' WHERE subagent_id = 'sub-1'",
             [],
@@ -5100,8 +5032,6 @@ mod tests {
             "new user turn wait must start at run-3 startedAt (t4), not Chain 1 workStartedAt (t0): {p2:?}"
         );
 
-        // History must collapse Chain 1 (run-1 + run-2) into 1 entry AND keep Chain 1 visible
-        // while Chain 2 (run-3) is hidden because sub-2 is still running!
         let history = recent_completed_runs(&tmp.dir, 10);
         assert_eq!(
             history.len(),

@@ -1,41 +1,41 @@
 use std::{
     cell::Cell,
     collections::HashMap,
-    fs::File,
-    io::{self, BufRead, BufReader, Cursor, Read},
+    io::{self, BufRead, Cursor},
     path::Path,
 };
 
 use serde_json::Value;
 
 use super::{
-    JSONL_READER_CAPACITY, extract_project_from_fields, for_each_jsonl_value,
-    for_each_jsonl_value_filtered, identity, is_zstd_path, label, number, push_record,
-    read_capped_bytes, read_zstd_bytes, task_id, timestamp_ms,
+    BoundedRecords, extract_project_from_fields, for_each_jsonl_value,
+    for_each_jsonl_value_filtered, identity, is_zstd_path, jsonl_reader, label, number,
+    push_record, read_source_bytes, read_zstd_bytes, record_limit_reached, task_id, timestamp_ms,
+    usage_with_cache,
 };
 use crate::usage::{
     project::{ProjectResolver, resolve_project_name},
-    types::{
-        Context, MAX_FILE_BYTES, MAX_RECORDS, MAX_STREAMING_FILE_BYTES, ParsedFile, Record,
-        RecordKind, TokenUsage,
-    },
+    types::{Context, ParsedFile, Record, RecordKind, TokenUsage},
 };
 
-pub(super) fn parse_codex_file(path: &Path) -> io::Result<ParsedFile> {
+fn parse_rollout(
+    path: &Path,
+    provider: &str,
+    parse: impl FnOnce(&mut dyn BufRead, &mut ParsedFile) -> io::Result<()>,
+) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
     if is_zstd_path(path) {
-        let Some(bytes) = read_zstd_bytes(path, "codex", &mut parsed.warnings)? else {
-            return Ok(parsed);
-        };
-        parse_codex_reader(Cursor::new(bytes), &mut parsed)?;
+        if let Some(bytes) = read_zstd_bytes(path, provider, &mut parsed.warnings)? {
+            parse(&mut Cursor::new(bytes), &mut parsed)?;
+        }
     } else {
-        let reader = BufReader::with_capacity(
-            JSONL_READER_CAPACITY,
-            File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
-        );
-        parse_codex_reader(reader, &mut parsed)?;
+        parse(&mut jsonl_reader(path)?, &mut parsed)?;
     }
     Ok(parsed)
+}
+
+pub(super) fn parse_codex_file(path: &Path) -> io::Result<ParsedFile> {
+    parse_rollout(path, "codex", parse_codex_reader)
 }
 
 fn codex_line_might_match(trimmed: &[u8]) -> bool {
@@ -57,7 +57,34 @@ fn codex_line_might_match(trimmed: &[u8]) -> bool {
         || s.contains("turn_complete")
 }
 
-fn parse_codex_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Result<()> {
+fn codex_event_kind(payload: &Value) -> Option<RecordKind> {
+    match payload["type"].as_str().unwrap_or("") {
+        "token_count" if payload["info"].is_object() => {
+            let info = &payload["info"];
+            Some(RecordKind::CodexUsage {
+                total: info
+                    .get("total_token_usage")
+                    .filter(|v| v.is_object())
+                    .map(TokenUsage::codex),
+                last: info
+                    .get("last_token_usage")
+                    .filter(|v| v.is_object())
+                    .map(TokenUsage::codex),
+            })
+        }
+        "task_started" | "turn_started" => Some(RecordKind::Start {
+            id: task_id(payload),
+        }),
+        "task_complete" | "task_completed" | "turn_complete" | "turn_completed" => {
+            Some(RecordKind::Complete {
+                id: task_id(payload),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_codex_reader(reader: &mut dyn BufRead, parsed: &mut ParsedFile) -> io::Result<()> {
     let mut session = None;
     let mut project = None;
     let mut resolver = ProjectResolver::default();
@@ -73,12 +100,11 @@ fn parse_codex_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Resu
         |sequence, value, warnings| {
             let time = value.get("timestamp").and_then(timestamp_ms).unwrap_or(0);
             let payload = &value["payload"];
-            let kind = match value["type"].as_str().unwrap_or("") {
+            let event = value["type"].as_str().unwrap_or("");
+            let kind = match event {
                 "session_meta" => {
-                    // Forked Codex subagent rollouts emit the child's session_meta on line 1
-                    // followed by a copied parent session_meta on line 2. Keep the file's own
-                    // session identity and fork boundary from the first session_meta that
-                    // establishes a session ID, while still allowing cwd/project fallback.
+                    // A fork can copy the parent's session_meta after the child's.
+                    // Only the first valid ID sets identity and the fork boundary.
                     if session.is_none()
                         && let Some(id) = identity(&payload["id"])
                     {
@@ -92,29 +118,9 @@ fn parse_codex_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Resu
                             warnings.insert("codex forked history excludes inherited records before the fork timestamp. The first post-fork cumulative record requires a baseline or explicit last-request usage; otherwise its attribution remains unknown.".to_owned());
                         }
                     }
-                    if project.is_none() {
-                        project = extract_project_from_fields(
-                            payload,
-                            &["cwd", "workspace", "project_root"],
-                            &mut resolver,
-                        );
-                    }
-                    if let (Some(sess), Some(proj)) = (&session, &project) {
-                        parsed.record_project_label(sess, Some(proj.clone()));
-                    }
                     None
                 }
                 "turn_context" => {
-                    if project.is_none() {
-                        project = extract_project_from_fields(
-                            payload,
-                            &["cwd", "workspace", "project_root"],
-                            &mut resolver,
-                        );
-                    }
-                    if let (Some(sess), Some(proj)) = (&session, &project) {
-                        parsed.record_project_label(sess, Some(proj.clone()));
-                    }
                     context = Context {
                         model: label(&payload["model"], 128),
                         effort: label(
@@ -130,32 +136,21 @@ fn parse_codex_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Resu
                     };
                     None
                 }
-                "event_msg" => match payload["type"].as_str().unwrap_or("") {
-                    "token_count" if payload["info"].is_object() => {
-                        let info = &payload["info"];
-                        Some(RecordKind::CodexUsage {
-                            total: info
-                                .get("total_token_usage")
-                                .filter(|v| v.is_object())
-                                .map(TokenUsage::codex),
-                            last: info
-                                .get("last_token_usage")
-                                .filter(|v| v.is_object())
-                                .map(TokenUsage::codex),
-                        })
-                    }
-                    "task_started" | "turn_started" => Some(RecordKind::Start {
-                        id: task_id(payload),
-                    }),
-                    "task_complete" | "task_completed" | "turn_complete" | "turn_completed" => {
-                        Some(RecordKind::Complete {
-                            id: task_id(payload),
-                        })
-                    }
-                    _ => None,
-                },
+                "event_msg" => codex_event_kind(payload),
                 _ => None,
             };
+            if matches!(event, "session_meta" | "turn_context") {
+                if project.is_none() {
+                    project = extract_project_from_fields(
+                        payload,
+                        &["cwd", "workspace", "project_root"],
+                        &mut resolver,
+                    );
+                }
+                if let (Some(sess), Some(proj)) = (&session, &project) {
+                    parsed.record_project_label(sess, Some(proj.clone()));
+                }
+            }
             if let Some(kind) = kind {
                 let Some(session) = &session else {
                     warnings.insert("codex records without a session ID were excluded because sessions and duplicated usage cannot be identified safely.".to_owned());
@@ -184,10 +179,7 @@ fn parse_codex_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Resu
                 } else {
                     kind
                 };
-                if parsed.records.len() >= MAX_RECORDS {
-                    warnings.insert(format!(
-                    "codex metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."
-                ));
+                if record_limit_reached(parsed.records.len(), "codex", warnings) {
                     return false;
                 }
                 parsed.records.push(Record {
@@ -208,10 +200,7 @@ fn parse_codex_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Resu
 
 pub(super) fn parse_claude_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let reader = BufReader::with_capacity(
-        JSONL_READER_CAPACITY,
-        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
-    );
+    let reader = jsonl_reader(path)?;
     let mut session = None;
     let mut resolver = ProjectResolver::default();
     let mut last_effort = String::new();
@@ -265,8 +254,7 @@ pub(super) fn parse_claude_file(path: &Path) -> io::Result<ParsedFile> {
                                 warnings.insert("claude-code records without a session ID were excluded because sessions and duplicated usage cannot be identified safely.".to_owned());
                                 return true;
                             };
-                            if parsed.records.len() >= MAX_RECORDS {
-                                warnings.insert(format!("claude-code metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."));
+                            if record_limit_reached(parsed.records.len(), "claude-code", warnings) {
                                 return false;
                             }
                             let usage = TokenUsage::claude(&value["message"]["usage"]);
@@ -315,8 +303,7 @@ fn antigravity_session_id(path: &Path, root: &Path) -> String {
                 _ => None,
             })
             .collect();
-        // T3 Code nests transcripts at `<profile_hash>/antigravity-acp/brain/<conversation_id>/...`;
-        // extract `<conversation_id>` after `brain` so each thread stays its own session.
+        // T3 Code stores the conversation ID immediately after `brain/`, below the profile.
         if let Some(brain_idx) = parts.iter().position(|p| p.eq_ignore_ascii_case("brain"))
             && let Some(conv_id) = parts.get(brain_idx + 1)
             && parts.len() > brain_idx + 2
@@ -338,10 +325,7 @@ pub(super) fn parse_antigravity_file(
     provider: &str,
 ) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let reader = BufReader::with_capacity(
-        JSONL_READER_CAPACITY,
-        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
-    );
+    let reader = jsonl_reader(path)?;
     let session = antigravity_session_id(path, root);
     let mut resolver = ProjectResolver::default();
     let mut last_model = String::new();
@@ -397,10 +381,7 @@ pub(super) fn parse_antigravity_file(
             {
                 return true;
             }
-            if parsed.records.len() >= MAX_RECORDS {
-                warnings.insert(format!(
-                    "{provider} metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."
-                ));
+            if record_limit_reached(parsed.records.len(), provider, warnings) {
                 return false;
             }
             let cached = number(&value, "cache_read_tokens");
@@ -441,23 +422,10 @@ pub(super) fn parse_antigravity_file(
 }
 
 pub(super) fn parse_deepseek_file(path: &Path) -> io::Result<ParsedFile> {
-    let mut parsed = ParsedFile::default();
-    if is_zstd_path(path) {
-        let Some(bytes) = read_zstd_bytes(path, "deepseek-harness", &mut parsed.warnings)? else {
-            return Ok(parsed);
-        };
-        parse_deepseek_reader(Cursor::new(bytes), &mut parsed)?;
-    } else {
-        let reader = BufReader::with_capacity(
-            JSONL_READER_CAPACITY,
-            File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
-        );
-        parse_deepseek_reader(reader, &mut parsed)?;
-    }
-    Ok(parsed)
+    parse_rollout(path, "deepseek-harness", parse_deepseek_reader)
 }
 
-fn parse_deepseek_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::Result<()> {
+fn parse_deepseek_reader(reader: &mut dyn BufRead, parsed: &mut ParsedFile) -> io::Result<()> {
     let mut session: Option<String> = None;
     let mut resolver = ProjectResolver::default();
     let mut context = Context::default();
@@ -524,46 +492,31 @@ fn parse_deepseek_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::R
                     context.effort = label(&cfg["reasoningEffort"], 32);
                 }
                 _ if in_seed => {}
-                "turn/start" => {
+                event @ ("turn/start" | "turn/end") => {
                     let Some(session) = &session else {
-                        warnings.insert("deepseek-harness records without a session ID were excluded because sessions and duplicated usage cannot be identified safely.".to_owned());
+                        if event == "turn/start" {
+                            warnings.insert("deepseek-harness records without a session ID were excluded because sessions and duplicated usage cannot be identified safely.".to_owned());
+                        }
                         return true;
                     };
                     if let Some(turn) = value["data"]["turn"].as_u64() {
-                        if parsed.records.len() >= MAX_RECORDS {
-                            warnings.insert(format!("deepseek-harness metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."));
+                        if record_limit_reached(parsed.records.len(), "deepseek-harness", warnings)
+                        {
                             return false;
                         }
+                        let id = format!("turn:{turn}");
+                        let kind = if event == "turn/start" {
+                            RecordKind::Start { id }
+                        } else {
+                            RecordKind::Complete { id }
+                        };
                         parsed.records.push(Record {
                             session: session.clone(),
                             context: context.clone(),
                             time,
                             sequence,
                             forked: false,
-                            kind: RecordKind::Start {
-                                id: format!("turn:{turn}"),
-                            },
-                        });
-                    }
-                }
-                "turn/end" => {
-                    let Some(session) = &session else {
-                        return true;
-                    };
-                    if let Some(turn) = value["data"]["turn"].as_u64() {
-                        if parsed.records.len() >= MAX_RECORDS {
-                            warnings.insert(format!("deepseek-harness metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."));
-                            return false;
-                        }
-                        parsed.records.push(Record {
-                            session: session.clone(),
-                            context: context.clone(),
-                            time,
-                            sequence,
-                            forked: false,
-                            kind: RecordKind::Complete {
-                                id: format!("turn:{turn}"),
-                            },
+                            kind,
                         });
                     }
                 }
@@ -587,20 +540,14 @@ fn parse_deepseek_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::R
                                 .map(|s| format!("seq:{s}"))
                         })
                         .unwrap_or_else(|| format!("line:{sequence}"));
-                    let cached = number(u, "cacheReadTokens").unwrap_or(0);
-                    let written = number(u, "cacheWriteTokens");
-                    let input = number(u, "inputTokens")
-                        .and_then(|i| i.checked_add(cached))
-                        .and_then(|i| i.checked_add(written.unwrap_or(0)));
-                    let usage = TokenUsage {
-                        input_tokens: input,
-                        cached_input_tokens: Some(cached),
-                        cache_write_tokens: written,
-                        output_tokens: number(u, "outputTokens"),
-                        reasoning_tokens: number(u, "reasoningTokens"),
-                    };
-                    if parsed.records.len() >= MAX_RECORDS {
-                        warnings.insert(format!("deepseek-harness metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."));
+                    let usage = usage_with_cache(
+                        number(u, "inputTokens"),
+                        Some(number(u, "cacheReadTokens").unwrap_or(0)),
+                        number(u, "cacheWriteTokens"),
+                        number(u, "outputTokens"),
+                        number(u, "reasoningTokens"),
+                    );
+                    if record_limit_reached(parsed.records.len(), "deepseek-harness", warnings) {
                         return false;
                     }
                     parsed.records.push(Record {
@@ -628,21 +575,33 @@ fn parse_deepseek_reader(reader: impl BufRead, parsed: &mut ParsedFile) -> io::R
     Ok(())
 }
 
+fn usage_with_thoughts(
+    input: Option<u64>,
+    cached: Option<u64>,
+    output: Option<u64>,
+    thoughts: Option<u64>,
+) -> TokenUsage {
+    TokenUsage {
+        input_tokens: input,
+        cached_input_tokens: cached,
+        cache_write_tokens: None,
+        output_tokens: output.and_then(|o| o.checked_add(thoughts.unwrap_or(0))),
+        reasoning_tokens: thoughts,
+    }
+}
+
 fn gemini_record_from_msg(msg: &Value, session: &str, sequence: usize) -> Option<(String, Record)> {
     if msg["type"] != "gemini" || !msg["tokens"].is_object() {
         return None;
     }
     let id = identity(&msg["id"])?;
     let t = &msg["tokens"];
-    let thoughts = number(t, "thoughts");
-    let output = number(t, "output").and_then(|o| o.checked_add(thoughts.unwrap_or(0)));
-    let usage = TokenUsage {
-        input_tokens: number(t, "input"),
-        cached_input_tokens: number(t, "cached"),
-        cache_write_tokens: None,
-        output_tokens: output,
-        reasoning_tokens: thoughts,
-    };
+    let usage = usage_with_thoughts(
+        number(t, "input"),
+        number(t, "cached"),
+        number(t, "output"),
+        number(t, "thoughts"),
+    );
     let model = label(&msg["model"], 128);
     let time = msg.get("timestamp").and_then(timestamp_ms).unwrap_or(0);
     Some((
@@ -677,11 +636,7 @@ pub(super) fn parse_gemini_file(path: &Path) -> io::Result<ParsedFile> {
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
     if is_json {
-        let Some(bytes) = read_capped_bytes(path, MAX_FILE_BYTES)? else {
-            parsed.warnings.insert(format!(
-                "Coverage excludes files larger than {} MiB.",
-                MAX_FILE_BYTES / 1024 / 1024
-            ));
+        let Some(bytes) = read_source_bytes(path, &mut parsed.warnings)? else {
             return Ok(parsed);
         };
         let value: Value = match serde_json::from_slice(&bytes) {
@@ -712,10 +667,7 @@ pub(super) fn parse_gemini_file(path: &Path) -> io::Result<ParsedFile> {
         return Ok(parsed);
     }
 
-    let reader = BufReader::with_capacity(
-        JSONL_READER_CAPACITY,
-        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
-    );
+    let reader = jsonl_reader(path)?;
     let mut session = None;
     let mut resolver = ProjectResolver::default();
     let mut by_id = HashMap::<String, usize>::new();
@@ -752,8 +704,7 @@ pub(super) fn parse_gemini_file(path: &Path) -> io::Result<ParsedFile> {
                     parsed.records[slot] = record;
                     return true;
                 }
-                if parsed.records.len() >= MAX_RECORDS {
-                    warnings.insert(format!("gemini-cli metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."));
+                if record_limit_reached(parsed.records.len(), "gemini-cli", warnings) {
                     return false;
                 }
                 by_id.insert(id, parsed.records.len());
@@ -776,16 +727,13 @@ pub(super) fn parse_gemini_file(path: &Path) -> io::Result<ParsedFile> {
     Ok(parsed)
 }
 
-pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
+pub(in crate::usage) fn parse_qwen_file<const LIMIT: usize>(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let reader = BufReader::with_capacity(
-        JSONL_READER_CAPACITY,
-        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
-    );
+    let reader = jsonl_reader(path)?;
     let mut session = None;
     let mut resolver = ProjectResolver::default();
-    let mut telemetry = Vec::new();
-    let mut fallback = Vec::new();
+    let mut telemetry = BoundedRecords::<LIMIT>::default();
+    let mut fallback = BoundedRecords::<LIMIT>::default();
     let mut warnings = std::mem::take(&mut parsed.warnings);
     for_each_jsonl_value(
         reader,
@@ -815,10 +763,6 @@ pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
                     warnings.insert("qwen-code records without a session ID were excluded because sessions and duplicated usage cannot be identified safely.".to_owned());
                     return true;
                 };
-                if telemetry.len() >= MAX_RECORDS {
-                    warnings.insert(format!("qwen-code metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."));
-                    return false;
-                }
                 let time = ui
                     .get("event.timestamp")
                     .and_then(timestamp_ms)
@@ -826,16 +770,13 @@ pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
                 let id = identity(&ui["response_id"])
                     .or_else(|| identity(&value["uuid"]))
                     .unwrap_or_else(|| format!("line:{sequence}"));
-                let thoughts = number(ui, "thoughts_token_count");
-                let raw_out = number(ui, "output_token_count");
-                let usage = TokenUsage {
-                    input_tokens: number(ui, "input_token_count"),
-                    cached_input_tokens: number(ui, "cached_content_token_count"),
-                    cache_write_tokens: None,
-                    output_tokens: raw_out.and_then(|o| o.checked_add(thoughts.unwrap_or(0))),
-                    reasoning_tokens: thoughts,
-                };
-                telemetry.push(Record {
+                let usage = usage_with_thoughts(
+                    number(ui, "input_token_count"),
+                    number(ui, "cached_content_token_count"),
+                    number(ui, "output_token_count"),
+                    number(ui, "thoughts_token_count"),
+                );
+                return telemetry.push(Record {
                     session: sess.clone(),
                     context: Context {
                         model: label(&ui["model"], 128),
@@ -855,7 +796,7 @@ pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
                     warnings.insert("qwen-code records without a session ID were excluded because sessions and duplicated usage cannot be identified safely.".to_owned());
                     return true;
                 };
-                if fallback.len() < MAX_RECORDS {
+                if !fallback.overflowed {
                     let um = &value["usageMetadata"];
                     let id = identity(&value["uuid"])
                         .or_else(|| identity(&value["messageId"]))
@@ -869,15 +810,12 @@ pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
                             128,
                         );
                     }
-                    let thoughts = number(um, "thoughtsTokenCount");
-                    let raw_out = number(um, "candidatesTokenCount");
-                    let usage = TokenUsage {
-                        input_tokens: number(um, "promptTokenCount"),
-                        cached_input_tokens: number(um, "cachedContentTokenCount"),
-                        cache_write_tokens: None,
-                        output_tokens: raw_out.and_then(|o| o.checked_add(thoughts.unwrap_or(0))),
-                        reasoning_tokens: thoughts,
-                    };
+                    let usage = usage_with_thoughts(
+                        number(um, "promptTokenCount"),
+                        number(um, "cachedContentTokenCount"),
+                        number(um, "candidatesTokenCount"),
+                        number(um, "thoughtsTokenCount"),
+                    );
                     fallback.push(Record {
                         session: sess.clone(),
                         context: Context {
@@ -898,11 +836,9 @@ pub(super) fn parse_qwen_file(path: &Path) -> io::Result<ParsedFile> {
             true
         },
     )?;
-    parsed.records = if telemetry.is_empty() {
-        fallback
-    } else {
-        telemetry
-    };
+    parsed.records = telemetry
+        .or_fallback(fallback)
+        .finish("qwen-code", &mut warnings);
     parsed.warnings = warnings;
     Ok(parsed)
 }

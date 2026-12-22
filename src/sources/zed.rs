@@ -23,12 +23,12 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::{Map, Value};
 
+use super::common::sanitize_id;
 #[cfg(test)]
 use super::open_database;
-use super::{StoreEvent, column_text_opt};
+use super::{StoreEvent, column_text};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
 
 const ROW_LIMIT: i64 = 200;
@@ -82,18 +82,12 @@ pub(crate) fn poll_connection(
     };
 
     let mut events = Vec::new();
-    // The query returns the newest rows first; report them oldest first so the
-    // presence follows the order of the conversations.
     for row in rows.into_iter().rev() {
         events.extend(row_events(&row, seen));
     }
     events
 }
 
-/// Read the newest thread rows, tolerating a changed schema.
-///
-/// The columns are resolved by name, so a column that Zed added or renamed
-/// only removes the fact it carried and never the whole row.
 fn read_rows(connection: &Connection) -> Option<Vec<ThreadRow>> {
     const QUERIES: &[&str] = &[
         "SELECT * FROM threads ORDER BY updated_at DESC LIMIT ?",
@@ -120,22 +114,20 @@ fn read_rows(connection: &Connection) -> Option<Vec<ThreadRow>> {
 }
 
 fn thread_row(row: &rusqlite::Row<'_>) -> Option<ThreadRow> {
-    let id = column_text_opt(row, "id")?;
+    let id = column_text(row, "id")?;
     let data = column_bytes(row, "data")?;
     Some(ThreadRow {
         id,
-        parent_id: column_text_opt(row, "parent_id").filter(|s| !s.trim().is_empty()),
-        folder_paths: column_text_opt(row, "folder_paths"),
-        updated_at: column_text_opt(row, "updated_at"),
-        created_at: column_text_opt(row, "created_at"),
-        data_type: column_text_opt(row, "data_type"),
+        parent_id: column_text(row, "parent_id").filter(|s| !s.trim().is_empty()),
+        folder_paths: column_text(row, "folder_paths"),
+        updated_at: column_text(row, "updated_at"),
+        created_at: column_text(row, "created_at"),
+        data_type: column_text(row, "data_type"),
         data,
     })
 }
 
-/// Read a column as raw bytes.
-///
-/// The thread blob is compressed, so it must not be converted to text.
+/// Compressed threads must stay binary until decoded.
 fn column_bytes(row: &rusqlite::Row<'_>, name: &str) -> Option<Vec<u8>> {
     let index = row.as_ref().column_index(name).ok()?;
     match row.get_ref(index) {
@@ -149,13 +141,10 @@ fn row_events(row: &ThreadRow, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
     if row.parent_id.is_some() {
         return Vec::new();
     }
-    let Some(session) = sanitize_session_id(&row.id) else {
+    let Some(session) = sanitize_id(&row.id) else {
         return Vec::new();
     };
 
-    // The revision of the snapshot is part of the row key, so a row that was
-    // not rewritten is skipped and a rewritten row reports only the new
-    // events of the conversation.
     let revision = format!(
         "{}|{}|{:016x}",
         row.updated_at.as_deref().unwrap_or_default(),
@@ -168,8 +157,6 @@ fn row_events(row: &ThreadRow, seen: &mut HashSet<String>) -> Vec<StoreEvent> {
     }
 
     let Some(snapshot) = decode_snapshot(row.data_type.as_deref(), &row.data) else {
-        // A row that cannot be read is skipped and retried on the next poll.
-        // The cursor is never advanced for a broken row.
         return Vec::new();
     };
     if !known_version(&snapshot) {
@@ -298,7 +285,7 @@ fn tool_started_events(
     let call_id = tool_use
         .get("id")
         .and_then(Value::as_str)
-        .and_then(sanitize_call_id);
+        .and_then(sanitize_id);
 
     match call_id {
         Some(call_id) => {
@@ -333,7 +320,7 @@ fn tool_finished_events(
         .get("tool_use_id")
         .and_then(Value::as_str)
         .or(key)
-        .and_then(sanitize_call_id);
+        .and_then(sanitize_id);
 
     match call_id {
         Some(call_id) => {
@@ -356,11 +343,7 @@ fn tool_finished_events(
     events
 }
 
-/// The arguments of a tool call.
-///
-/// The stored input is either a typed input object or the raw JSON string of
-/// the call. Both are read, but only the file path and the command are used,
-/// and they are reduced to a basename and a fixed label.
+/// Zed can store typed input and raw JSON together.
 fn tool_arguments(tool_use: &Map<String, Value>) -> Vec<Value> {
     let mut candidates = Vec::new();
     if let Some(input) = tool_use.get("input") {
@@ -394,20 +377,10 @@ fn tool_activity(name: &str, arguments: &[Value]) -> ToolActivity {
         .iter()
         .find_map(extract_file_basename)
         .filter(|name| name != "." && name != "..");
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label: classify_tool(&name.to_ascii_lowercase(), command).to_string(),
-        file,
-        language,
-    }
+    ToolActivity::with_file(classify_tool(&name.to_ascii_lowercase(), command), file)
 }
 
-/// The worktree path of a conversation.
-///
-/// The column holds the newline joined paths of the worktrees of the thread.
+/// The column holds newline-separated worktree paths.
 fn workspace_path(folder_paths: Option<&str>) -> Option<String> {
     let text = folder_paths?;
     text.split('\n')
@@ -416,10 +389,7 @@ fn workspace_path(folder_paths: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The moment a user turn started.
-///
-/// The messages of a thread carry no timestamp, so the update time of the
-/// row is used. It is the time of the save that first held the message.
+/// Messages lack timestamps. Use the first save containing the message.
 fn turn_started_ms(row: &ThreadRow) -> i64 {
     row.updated_at
         .as_deref()
@@ -429,7 +399,7 @@ fn turn_started_ms(row: &ThreadRow) -> i64 {
                 .as_deref()
                 .and_then(|text| timestamp_ms(&Value::from(text)))
         })
-        .unwrap_or_else(now_ms)
+        .unwrap_or_else(crate::now_ms)
 }
 
 fn model_id(snapshot: &Value) -> Option<String> {
@@ -442,59 +412,14 @@ fn model_id(snapshot: &Value) -> Option<String> {
             .or_else(|| model.get("provider").and_then(Value::as_str))?,
         _ => return None,
     };
-    sanitize_model_id(raw)
+    sanitize_id(raw)
 }
 
-fn sanitize_model_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
-    }) {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_session_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
-    }) {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_call_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
-    }) {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-/// Decode the thread blob of a row.
-///
-/// Zed compresses the blob and tags the row with the encoding. A tag that is
-/// not known yields no events at all.
 fn decode_snapshot(data_type: Option<&str>, data: &[u8]) -> Option<Value> {
     let kind = data_type.unwrap_or("").trim().to_ascii_lowercase();
     match kind.as_str() {
         "zstd" => decode_zstd(data),
         "json" | "text" => serde_json::from_slice(data).ok(),
-        // A row without a tag is read as JSON first and as a compressed blob
-        // afterwards.
         "" => serde_json::from_slice(data)
             .ok()
             .or_else(|| decode_zstd(data)),
@@ -515,10 +440,6 @@ fn decode_zstd(data: &[u8]) -> Option<Value> {
     serde_json::from_slice(&buffer.bytes).ok()
 }
 
-/// Whether the snapshot has a version this adapter understands.
-///
-/// A version that is not a plain `major.minor.patch` number means the shape of
-/// the blob changed, so the row is skipped instead of guessed.
 fn known_version(snapshot: &Value) -> bool {
     match snapshot.get("version") {
         None => true,
@@ -544,14 +465,6 @@ fn fingerprint(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 struct CappedBuffer {
@@ -934,15 +847,15 @@ mod tests {
             ]
         );
 
-        assert_eq!(sanitize_model_id("gpt 5 codex"), None);
-        assert_eq!(sanitize_model_id(""), None);
-        assert_eq!(sanitize_model_id(&"a".repeat(129)), None);
+        assert_eq!(sanitize_id("gpt 5 codex"), None);
+        assert_eq!(sanitize_id(""), None);
+        assert_eq!(sanitize_id(&"a".repeat(129)), None);
         assert_eq!(
-            sanitize_model_id("openai/gpt-5-codex:v2"),
+            sanitize_id("openai/gpt-5-codex:v2"),
             Some("openai/gpt-5-codex:v2".to_string())
         );
         assert_eq!(
-            sanitize_session_id("01JQZ8H4W9B7VCXK3M2N6P5R8T"),
+            sanitize_id("01JQZ8H4W9B7VCXK3M2N6P5R8T"),
             Some(THREAD_ID.to_string())
         );
 

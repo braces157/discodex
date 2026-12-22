@@ -4,6 +4,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use serde_json::Value;
+
 use crate::{
     events, now_ms,
     provider::{self, Provider, SessionSource, SessionStore},
@@ -69,106 +71,77 @@ fn is_claude_session_released(log_path: &Path) -> bool {
 
 fn is_t3_code_originator(originator: &str) -> bool {
     let normalized = originator.trim().to_ascii_lowercase();
-    normalized == "t3 code"
-        || normalized == "t3-code"
-        || normalized == "t3code"
+    matches!(normalized.as_str(), "t3 code" | "t3-code" | "t3code")
         || normalized.starts_with("t3 code ")
         || normalized.starts_with("t3 code(")
 }
 
-fn is_codex_subagent_session_meta(line: &str) -> bool {
-    if !line.contains("\"session_meta\"") || !line.contains("\"subagent\"") {
-        return false;
+fn codex_session_meta(line: &str) -> Option<Value> {
+    if !line.contains("\"session_meta\"") {
+        return None;
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-        return false;
-    };
-    if value.get("type").and_then(serde_json::Value::as_str) != Some("session_meta") {
-        return false;
-    }
-    match value.pointer("/payload/source") {
-        Some(serde_json::Value::String(s)) => s.trim().eq_ignore_ascii_case("subagent"),
-        Some(serde_json::Value::Object(map)) => map.contains_key("subagent"),
-        _ => false,
-    }
-}
-
-fn is_subagent_log_line(provider: Provider, path: &Path, line: &str) -> bool {
-    match provider {
-        Provider::Codex => is_codex_subagent_session_meta(line),
-        Provider::ClaudeCode => {
-            let is_agent_file = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.to_ascii_lowercase().starts_with("agent-"));
-            if !is_agent_file || !line.contains("\"isSidechain\"") {
-                return false;
-            }
-            serde_json::from_str::<serde_json::Value>(line)
-                .ok()
-                .and_then(|v| v.get("isSidechain").and_then(serde_json::Value::as_bool))
-                .unwrap_or(false)
-        }
-        Provider::DeepSeekHarness => {
-            if !line.contains("subagent/descriptor") {
-                return false;
-            }
-            serde_json::from_str::<serde_json::Value>(line)
-                .ok()
-                .and_then(|v| {
-                    v.get("type")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string)
-                })
-                .is_some_and(|t| t == "subagent/descriptor")
-        }
-        Provider::FactoryDroid => {
-            if !line.contains("\"session_start\"")
-                || (!line.contains("\"parent\"") && !line.contains("\"callingSessionId\""))
-            {
-                return false;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                return false;
-            };
-            if v.get("type").and_then(serde_json::Value::as_str) != Some("session_start") {
-                return false;
-            }
-            v.get("callingSessionId")
-                .or_else(|| v.get("parent"))
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-        }
-        Provider::Cursor => {
-            if !line.contains("parentConversationId") && !line.contains("parent_conversation_id") {
-                return false;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                return false;
-            };
-            v.get("parentConversationId")
-                .or_else(|| v.get("parent_conversation_id"))
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-        }
-        _ => false,
-    }
+    let value: Value = serde_json::from_str(line).ok()?;
+    (value.get("type")?.as_str()? == "session_meta").then_some(value)
 }
 
 fn is_t3_code_codex_session_meta(line: &str) -> bool {
-    if !line.contains("\"session_meta\"") || !line.contains("\"originator\"") {
-        return false;
+    line.contains("\"originator\"")
+        && codex_session_meta(line).is_some_and(|value| {
+            value
+                .pointer("/payload/originator")
+                .and_then(Value::as_str)
+                .is_some_and(is_t3_code_originator)
+        })
+}
+
+fn has_parent_id(record: &Value, key: &str, fallback: &str) -> bool {
+    record
+        .get(key)
+        .or_else(|| record.get(fallback))
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
+fn is_subagent_log_line(provider: Provider, path: &Path, line: &str) -> bool {
+    let parse = || serde_json::from_str::<Value>(line);
+    match provider {
+        Provider::Codex => {
+            line.contains("\"subagent\"")
+                && codex_session_meta(line).is_some_and(|value| {
+                    match value.pointer("/payload/source") {
+                        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("subagent"),
+                        Some(Value::Object(map)) => map.contains_key("subagent"),
+                        _ => false,
+                    }
+                })
+        }
+        Provider::ClaudeCode => {
+            line.contains("\"isSidechain\"")
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.to_ascii_lowercase().starts_with("agent-"))
+                && parse().is_ok_and(|v| v["isSidechain"].as_bool() == Some(true))
+        }
+        Provider::DeepSeekHarness => {
+            line.contains("subagent/descriptor")
+                && parse().is_ok_and(|v| v["type"] == "subagent/descriptor")
+        }
+        Provider::FactoryDroid => {
+            line.contains("\"session_start\"")
+                && (line.contains("\"parent\"") || line.contains("\"callingSessionId\""))
+                && parse().is_ok_and(|v| {
+                    v["type"] == "session_start" && has_parent_id(&v, "callingSessionId", "parent")
+                })
+        }
+        Provider::Cursor => {
+            (line.contains("parentConversationId") || line.contains("parent_conversation_id"))
+                && parse().is_ok_and(|v| {
+                    has_parent_id(&v, "parentConversationId", "parent_conversation_id")
+                })
+        }
+        _ => false,
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-        return false;
-    };
-    if value.get("type").and_then(serde_json::Value::as_str) != Some("session_meta") {
-        return false;
-    }
-    value
-        .pointer("/payload/originator")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(is_t3_code_originator)
 }
 
 #[derive(Debug)]
@@ -462,7 +435,7 @@ impl Ingestion {
                 .map_err(|error| format!("Session read failed ({:?})", error.kind()))?;
             let document = if source.store == SessionStore::JsonFiles {
                 Some(
-                    serde_json::from_str::<serde_json::Value>(&text)
+                    serde_json::from_str::<Value>(&text)
                         .map_err(|_| "Invalid session JSON; retrying".to_string())?,
                 )
             } else {
@@ -1134,7 +1107,7 @@ mod tests {
         std::fs::write(root.join("proj").join(".project_root"), r"C:\work\OldRepo").unwrap();
 
         let chat = chats.join("session-old.jsonl");
-        let old_ts = now_ms() - 86_400_000; // 24h ago
+        let old_ts = now_ms() - 86_400_000;
         let line = serde_json::json!({
             "id": "msg-1",
             "type": "user",
@@ -1194,14 +1167,12 @@ mod tests {
         let first_read_ms = ingestion.observations[&key].last_read_ms;
 
         std::thread::sleep(Duration::from_millis(20));
-        // Unchanged DB must be skipped during periodic store polling and `-shm` watcher noise.
         ingestion.poll_stores(&mut activity);
         assert_eq!(ingestion.observations[&key].last_read_ms, first_read_ms);
 
         ingestion.handle_path(&mut activity, &root.join("db.sqlite-shm"));
         assert_eq!(ingestion.observations[&key].last_read_ms, first_read_ms);
 
-        // A real write to the DB updates metadata and is polled immediately.
         let conn = rusqlite::Connection::open(&db).unwrap();
         let ts = now_ms();
         conn.execute(
@@ -1299,12 +1270,10 @@ mod tests {
         let released = proj.join("a4708a7d-5d51-4f3b-82e4-2160337e4bc6.desktop-released.json");
         std::fs::write(&released, r#"{"v":1,"reason":"delete"}"#).unwrap();
         ingestion.handle_path(&mut activity, &released);
-        // Late notifications for the old log must not revive a released session.
         ingestion.handle_path(&mut activity, &session_a);
         assert_eq!(activity.all_active_live_agents().len(), 1);
         assert!(activity.take_completed_live_agents().is_empty());
 
-        // Deletion during the wrap-up delay must not emit a completion.
         activity.apply(
             &session_b,
             Provider::ClaudeCode,
@@ -1380,7 +1349,6 @@ mod tests {
         assert!(activity.all_active_live_agents().is_empty());
         assert!(activity.take_completed_live_agents().is_empty());
 
-        // A replay of the child stays silent. A non-delegated session still alerts.
         let other = dsh.join("child-other").join("session.v4.jsonl");
         std::fs::create_dir_all(other.parent().unwrap()).unwrap();
         std::fs::write(&other, format!("{start}{end}\n")).unwrap();
@@ -1495,7 +1463,6 @@ mod tests {
         assert_eq!(presences.len(), 1);
         assert_eq!(presences[0].provider, Provider::T3Code);
 
-        // Incremental appends to the suppressed T3-originated Codex log must stay suppressed.
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&t3_child_log)
@@ -1535,7 +1502,6 @@ mod tests {
         assert_eq!(active_after, vec!["t3-code"]);
         assert!(activity.take_completed_live_agents().is_empty());
 
-        // A standalone Codex CLI session running alongside T3 Code must remain visible.
         let standalone_log = codex_root.join("rollout-2026-12-12T03-22-00-standalone.jsonl");
         let standalone_meta = serde_json::json!({
             "timestamp": now_rfc3339,
@@ -1562,7 +1528,6 @@ mod tests {
         both_slugs.sort();
         assert_eq!(both_slugs, vec!["codex", "t3-code"]);
 
-        // Without any T3 Code store present, a T3-originated Codex log still falls back to Codex.
         let fallback_log = codex_root.join("rollout-2026-12-12T03-23-00-fallback.jsonl");
         std::fs::write(&fallback_log, format!("{t3_meta}\n{t3_turn}\n{t3_start}\n")).unwrap();
         let mut codex_only = Ingestion::new(vec![SessionSource {
@@ -1590,7 +1555,6 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
 
-        // 1. Standalone Codex subagent (payload.source = {"subagent": {"thread_spawn": ...}})
         let codex_root = root.join("codex");
         std::fs::create_dir_all(&codex_root).unwrap();
         let codex_sub = codex_root.join("rollout-2026-12-13T10-00-00-sub.jsonl");
@@ -1607,7 +1571,6 @@ mod tests {
         )
         .unwrap();
 
-        // 2. Claude Code subagent under subagents/ AND root agent-*.jsonl with isSidechain
         let claude_root = root.join("claude");
         let claude_nested = claude_root.join("proj").join("sess").join("subagents");
         std::fs::create_dir_all(&claude_nested).unwrap();
@@ -1629,7 +1592,6 @@ mod tests {
         )
         .unwrap();
 
-        // 3. DeepSeek Harness subagent with subagent/descriptor
         let dsh_root = root.join("dsh");
         let dsh_sub_dir = dsh_root.join("child-abc");
         std::fs::create_dir_all(&dsh_sub_dir).unwrap();
@@ -1647,7 +1609,6 @@ mod tests {
         )
         .unwrap();
 
-        // 4. Antigravity subagent recorded in conversation_summaries.db
         let ag_root = root.join("antigravity");
         let ag_brain = ag_root.join("brain");
         let ag_sub_dir = ag_brain

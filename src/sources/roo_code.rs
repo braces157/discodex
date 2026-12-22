@@ -25,8 +25,7 @@ use std::collections::HashSet;
 use serde_json::{Map, Value};
 
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
 
 /// Parse the harness' session document and report only records that were not
@@ -71,10 +70,6 @@ fn parse_messages(items: &[Value], seen: &mut HashSet<String>, events: &mut Vec<
     }
 }
 
-/// True when the record is a ClineMessage.
-///
-/// A record without a `say` or `ask` kind is not a message; it is ignored
-/// instead of being guessed at.
 fn is_message(record: &Map<String, Value>) -> bool {
     let kind = matches!(
         record.get("type").and_then(Value::as_str),
@@ -85,11 +80,7 @@ fn is_message(record: &Map<String, Value>) -> bool {
     kind && has_kind
 }
 
-/// A stable key for a message record.
-///
-/// The index is stable because Roo only appends to the array. The `partial`
-/// marker separates a streamed record from its final form, which Roo rewrites
-/// in place without changing the timestamp.
+/// Roo appends messages but rewrites partial entries with the same timestamp.
 fn message_key(index: usize, record: &Map<String, Value>) -> String {
     let partial = record
         .get("partial")
@@ -127,7 +118,7 @@ fn parse_message(
             started_at_ms: record
                 .get("ts")
                 .and_then(timestamp_ms)
-                .unwrap_or_else(current_time_ms),
+                .unwrap_or_else(crate::now_ms),
         });
     }
 
@@ -166,10 +157,7 @@ fn parse_message(
     }
 }
 
-/// Map a tool request to a safe activity.
-///
-/// The payload of a tool request holds the file body, the diff and the
-/// reason of the tool. Only the tool token and the path are read.
+/// Tool payloads include diffs and file contents. Read only the token and path.
 fn push_tool(record: &Map<String, Value>, events: &mut Vec<ParsedEvent>) {
     let Some(payload) = tool_payload(record) else {
         return;
@@ -188,17 +176,8 @@ fn push_tool(record: &Map<String, Value>, events: &mut Vec<ParsedEvent>) {
     }
 
     let file = tool_file(&payload);
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-
     events.push(ParsedEvent::ToolStarted {
-        activity: ToolActivity {
-            label: tool_label(token).to_string(),
-            file,
-            language,
-        },
+        activity: ToolActivity::with_file(tool_label(token), file),
     });
 }
 
@@ -220,8 +199,6 @@ fn tool_file(payload: &Value) -> Option<String> {
             .and_then(Value::as_str)
     })?;
 
-    // Only the path is handed to the helper, so the file body, the diff and
-    // the reason of the tool can never be read.
     let holder = serde_json::json!({ "path": path });
     extract_file_basename(&holder)
 }
@@ -254,10 +231,6 @@ fn push_command(record: &Map<String, Value>, events: &mut Vec<ParsedEvent>) {
     });
 }
 
-/// Map the task manifest to the session metadata and the running mode.
-///
-/// The manifest also holds the user prompt and the name of the provider
-/// profile; both are deliberately ignored.
 fn parse_history_item(
     record: &Map<String, Value>,
     seen: &mut HashSet<String>,
@@ -283,10 +256,7 @@ fn parse_history_item(
     }
 }
 
-/// The honest stand-in for a model id: the built-in Roo mode.
-///
-/// Roo Code does not persist the selected model, and custom modes are
-/// user-authored, so only the fixed upstream vocabulary is published.
+/// Roo omits model IDs and permits user-authored modes. Publish only built-in modes.
 fn mode_label(mode: &str) -> Option<String> {
     let label = match mode {
         "architect" => "Architect",
@@ -296,28 +266,7 @@ fn mode_label(mode: &str) -> Option<String> {
         "orchestrator" => "Orchestrator",
         _ => return None,
     };
-    sanitize_agent(label)
-}
-
-fn sanitize_agent(value: &str) -> Option<String> {
-    if value.is_empty() || value.len() > 128 {
-        return None;
-    }
-    if !value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"._:/@-".contains(&byte))
-    {
-        return None;
-    }
-    Some(value.to_string())
-}
-
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
+    Some(label.to_string())
 }
 
 #[cfg(test)]

@@ -6,18 +6,22 @@
 //! activity label, a model id and timing. Prompts, assistant responses, tool
 //! arguments, tool output and full paths are never forwarded.
 //!
-//! Harnesses expose their activity in three different shapes, and each shape
-//! needs its own ingestion path:
+//! Each session store has its own ingestion path.
 //!
-//! - [`SessionStore::LogFiles`]: append-only, newline-delimited files that the
-//!   worker tails incrementally.
-//! - [`SessionStore::JsonFiles`]: a JSON document that is rewritten in place;
-//!   the worker re-reads it and reports only records it has not seen before.
-//! - [`SessionStore::Sqlite`]: a database that the worker polls for new rows.
+//! - [`LogFiles`](crate::provider::SessionStore::LogFiles) are append-only logs
+//!   that the worker tails one line at a time.
+//! - [`JsonFiles`](crate::provider::SessionStore::JsonFiles) are rewritten in place.
+//!   The worker reads each document again and reports new records.
+//! - [`JsonLineSnapshot`](crate::provider::SessionStore::JsonLineSnapshot) files
+//!   can contain a full conversation per line. The worker checks each snapshot
+//!   for new records.
+//! - [`Sqlite`](crate::provider::SessionStore::Sqlite) stores are databases
+//!   that the worker polls for new rows.
 
 pub mod aider;
 pub mod amp;
 pub mod cline;
+mod common;
 pub mod continue_dev;
 pub mod copilot_cli;
 pub mod crush;
@@ -235,7 +239,10 @@ pub(crate) fn open_database(db: &Path) -> rusqlite::Result<rusqlite::Connection>
 }
 
 /// Read a column as text, regardless of the declared column type.
-pub(crate) fn column_text(row: &rusqlite::Row<'_>, index: usize) -> Option<String> {
+pub(crate) fn column_text(
+    row: &rusqlite::Row<'_>,
+    index: impl rusqlite::RowIndex,
+) -> Option<String> {
     match row.get_ref(index) {
         Ok(rusqlite::types::ValueRef::Text(bytes)) => {
             Some(String::from_utf8_lossy(bytes).to_string())
@@ -250,12 +257,10 @@ pub(crate) fn column_text(row: &rusqlite::Row<'_>, index: usize) -> Option<Strin
     }
 }
 
-pub(crate) fn column_text_opt(row: &rusqlite::Row<'_>, name: &str) -> Option<String> {
-    let index = row.as_ref().column_index(name).ok()?;
-    column_text(row, index)
-}
-
-pub(crate) fn column_json(row: &rusqlite::Row<'_>, index: usize) -> Option<Value> {
+pub(crate) fn column_json(
+    row: &rusqlite::Row<'_>,
+    index: impl rusqlite::RowIndex,
+) -> Option<Value> {
     let text = column_text(row, index)?;
     serde_json::from_str(&text).ok()
 }
@@ -299,11 +304,6 @@ mod live_tests {
         dirs::home_dir().expect("home directory")
     }
 
-    /// Parse the real session files of the installed harnesses.
-    ///
-    /// The test is ignored by default because it depends on the machine. Run it
-    /// with `cargo test -- --ignored live_` to check the adapters against the
-    /// sessions that are really on disk.
     #[test]
     #[ignore = "depends on the harnesses installed on this machine"]
     fn live_sessions_produce_events() {
@@ -348,8 +348,6 @@ mod live_tests {
             let mut seen = HashSet::new();
             let events = opencode::poll(&path, &mut seen);
             println!("opencode: {} -> {} events", path.display(), events.len());
-            // An installation that never ran a session has no rows. That is
-            // not a failure of the adapter.
             checked += 1;
         }
 

@@ -19,9 +19,9 @@
 
 use serde_json::{Map, Value};
 
+use super::common::{safe_basename, sanitize_id};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
 
 /// Parse one line of the harness' append-only activity log.
@@ -59,10 +59,7 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
     events
 }
 
-/// The session project, when the record names a workspace.
-///
-/// Kiro stores the workspace in an encoded folder key, so the plain project
-/// name is only known when a record names the workspace path itself.
+/// Kiro encodes directory names. Only explicit workspace paths give a usable project.
 fn session_metadata(value: &Value) -> Option<ParsedEvent> {
     let path = workspace_path(value)?;
     let project = project_name(&path)?;
@@ -120,10 +117,6 @@ fn workspace_path(value: &Value) -> Option<String> {
     None
 }
 
-/// The model id, when the record names one.
-///
-/// Internal placeholders such as `auto` or `qdev::auto` are dropped: they
-/// would show a wrong agent in the presence.
 fn detect_model(value: &Value) -> Option<String> {
     let mut candidates: Vec<&Value> = Vec::new();
     for holder in [Some(value), value.get("payload"), value.get("data")] {
@@ -151,20 +144,7 @@ fn detect_model(value: &Value) -> Option<String> {
 }
 
 fn sanitize_model(model: &str) -> Option<String> {
-    let model = model.trim();
-    if model.is_empty() || model.len() > 128 {
-        return None;
-    }
-    if !model
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"-_.:/@".contains(&b))
-    {
-        return None;
-    }
-    if is_internal_model(model) {
-        return None;
-    }
-    Some(model.to_string())
+    sanitize_id(model).filter(|id| !is_internal_model(id))
 }
 
 /// True for the placeholders Kiro uses when no concrete model is selected.
@@ -186,7 +166,7 @@ fn parse_ide_payload(payload: &Map<String, Value>, root: &Value) -> Vec<ParsedEv
                 .get("timestamp")
                 .and_then(timestamp_ms)
                 .or_else(|| payload.get("timestamp").and_then(timestamp_ms))
-                .unwrap_or_else(current_time_ms);
+                .unwrap_or_else(crate::now_ms);
             vec![ParsedEvent::TaskStarted { started_at_ms }]
         }
         "turn_end" => vec![ParsedEvent::Completed],
@@ -205,10 +185,7 @@ fn parse_ide_payload(payload: &Map<String, Value>, root: &Value) -> Vec<ParsedEv
     }
 }
 
-/// Parse a tool call of the IDE / CLI v3 store.
-///
-/// The engine writes one line per action state (`awaiting_approval`,
-/// `executing`, `completed`, `failed`, `denied`).
+/// Kiro writes a separate line for each action state.
 fn parse_ide_tool_call(payload: &Map<String, Value>) -> Vec<ParsedEvent> {
     let failed = match payload.get("status").and_then(Value::as_str) {
         Some("awaiting_approval") => {
@@ -263,7 +240,7 @@ fn parse_cli_record(kind: &str, root: &Value) -> Vec<ParsedEvent> {
 
     match kind {
         "Prompt" => {
-            let started_at_ms = cli_timestamp_ms(data).unwrap_or_else(current_time_ms);
+            let started_at_ms = cli_timestamp_ms(data).unwrap_or_else(crate::now_ms);
             vec![ParsedEvent::TaskStarted { started_at_ms }]
         }
         "AssistantMessage" => {
@@ -326,7 +303,7 @@ fn parse_flat_record(role: &str, root: &Value) -> Vec<ParsedEvent> {
             let started_at_ms = root
                 .get("timestamp")
                 .and_then(timestamp_ms)
-                .unwrap_or_else(current_time_ms);
+                .unwrap_or_else(crate::now_ms);
             vec![ParsedEvent::TaskStarted { started_at_ms }]
         }
         "assistant" => vec![ParsedEvent::TerminalCandidate],
@@ -351,22 +328,10 @@ fn kiro_activity(name: &str, args: Option<&Value>) -> ToolActivity {
     };
 
     let file = kiro_file_basename(args);
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-
-    ToolActivity {
-        label: label.to_string(),
-        file,
-        language,
-    }
+    ToolActivity::with_file(label, file)
 }
 
-/// The file basename of a Kiro tool call.
-///
-/// Kiro uses camelCase keys that the shared extractor does not know and it
-/// passes directories inside an `operations` list.
+/// Kiro adds camelCase keys and nests directories in an operations list.
 fn kiro_file_basename(args: Option<&Value>) -> Option<String> {
     let args = args?;
     if let Some(name) = extract_file_basename(args) {
@@ -375,7 +340,7 @@ fn kiro_file_basename(args: Option<&Value>) -> Option<String> {
 
     for key in ["targetFile", "filePath", "fileName", "absolutePath"] {
         if let Some(path) = args.get(key).and_then(Value::as_str)
-            && let Some(name) = basename_of(path)
+            && let Some(name) = safe_basename(path)
         {
             return Some(name);
         }
@@ -387,7 +352,7 @@ fn kiro_file_basename(args: Option<&Value>) -> Option<String> {
                 continue;
             }
             if let Some(path) = operation.get("path").and_then(Value::as_str)
-                && let Some(name) = basename_of(path)
+                && let Some(name) = safe_basename(path)
             {
                 return Some(name);
             }
@@ -397,22 +362,7 @@ fn kiro_file_basename(args: Option<&Value>) -> Option<String> {
     None
 }
 
-fn basename_of(path: &str) -> Option<String> {
-    let trimmed = path.trim().trim_matches('"');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let normalized = trimmed.replace('\\', "/");
-    let name = normalized.rsplit('/').find(|part| !part.is_empty())?;
-    if name == "." || name == ".." {
-        return None;
-    }
-    Some(name.to_string())
-}
-
-/// The timestamp of a CLI v2 record.
-///
-/// The CLI v2 store keeps float seconds in `data.meta.timestamp`.
+/// CLI v2 stores fractional seconds in data.meta.timestamp.
 fn cli_timestamp_ms(data: &Value) -> Option<i64> {
     let raw = data.get("meta").and_then(|meta| meta.get("timestamp"))?;
     match raw {
@@ -427,14 +377,6 @@ fn cli_timestamp_ms(data: &Value) -> Option<i64> {
         }
         _ => timestamp_ms(raw),
     }
-}
-
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 #[cfg(test)]

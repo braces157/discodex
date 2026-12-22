@@ -26,9 +26,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use super::common::{identifier, sanitize_id};
 use crate::events::{
-    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, language_from_file,
-    project_name, timestamp_ms,
+    ParsedEvent, ToolActivity, classify_tool, extract_file_basename, project_name, timestamp_ms,
 };
 
 /// Parse a whole session file that holds JSON lines, with the path of the file.
@@ -77,13 +77,6 @@ fn project_root_marker(path: &Path) -> Option<PathBuf> {
     Some(project_dir.join(".project_root"))
 }
 
-/// Parse a whole session file that holds JSON lines.
-///
-/// The harness rewrites the conversation in place: it appends a
-/// `{$set: {messages: [...]}}` snapshot for every change, and newer builds
-/// append one message record per line. Both shapes are handled here, and every
-/// message is keyed by its id, so a snapshot never replays a conversation that
-/// was already reported.
 fn is_subagent_snapshot(text: &str) -> bool {
     for line in text.lines() {
         let line = line.trim();
@@ -106,6 +99,8 @@ fn is_subagent_snapshot(text: &str) -> bool {
     false
 }
 
+/// Read both $set snapshots and individual message records. Message IDs in
+/// `seen` prevent replay when a snapshot repeats earlier messages.
 pub fn parse_snapshot(text: &str, seen: &mut HashSet<String>) -> Vec<ParsedEvent> {
     if is_subagent_snapshot(text) {
         return Vec::new();
@@ -214,9 +209,6 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
         return events;
     }
 
-    // {$set: ...} and {$rewindTo: ...} carry no activity. A $set record can
-    // hold a conversation summary, so it is never looked at.
-
     if record.get("id").and_then(Value::as_str).is_none() {
         return Vec::new();
     }
@@ -237,7 +229,7 @@ fn parse_message_record(record: &Map<String, Value>) -> Vec<ParsedEvent> {
             let started_at_ms = record
                 .get("timestamp")
                 .and_then(timestamp_ms)
-                .unwrap_or_else(now_ms);
+                .unwrap_or_else(crate::now_ms);
             events.push(ParsedEvent::TaskStarted { started_at_ms });
         }
         "gemini" => parse_model_turn(record, &mut events),
@@ -246,13 +238,7 @@ fn parse_message_record(record: &Map<String, Value>) -> Vec<ParsedEvent> {
     events
 }
 
-/// Handle the session metadata record.
-///
-/// A main session record carries only a one-way sha256 of the project root, so
-/// the workspace cannot be recovered from the line. No `SessionMetadata` is
-/// invented for it; the project has to be resolved from the sibling
-/// `.project_root` marker file, which is outside of this line. A subagent
-/// record does carry the absolute workspace directories.
+/// Main sessions hash the project path. Only subagents record absolute workspaces.
 fn parse_session_metadata(record: &Map<String, Value>) -> Vec<ParsedEvent> {
     let _ = record;
     Vec::new()
@@ -260,7 +246,7 @@ fn parse_session_metadata(record: &Map<String, Value>) -> Vec<ParsedEvent> {
 
 fn parse_model_turn(record: &Map<String, Value>, events: &mut Vec<ParsedEvent>) {
     if let Some(model) = record.get("model").and_then(Value::as_str)
-        && let Some(agent) = sanitize_model(model)
+        && let Some(agent) = sanitize_id(model)
     {
         events.push(ParsedEvent::AgentDetected { agent });
     }
@@ -272,8 +258,6 @@ fn parse_model_turn(record: &Map<String, Value>, events: &mut Vec<ParsedEvent>) 
 
     if let Some(calls) = tool_calls {
         for call in calls {
-            // A tool call without a name cannot be classified, so it is
-            // skipped instead of reported as a wrong activity.
             let Some(name) = call.get("name").and_then(Value::as_str) else {
                 continue;
             };
@@ -284,14 +268,16 @@ fn parse_model_turn(record: &Map<String, Value>, events: &mut Vec<ParsedEvent>) 
             let args = call.get("args").filter(|args| args.is_object());
             let activity = tool_activity(name, args);
 
-            match call.get("id").and_then(Value::as_str).and_then(sanitize_id) {
+            match call
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(sanitize_call_id)
+            {
                 Some(call_id) => {
                     events.push(ParsedEvent::TrackedToolStarted {
                         call_id: call_id.clone(),
                         activity,
                     });
-                    // Gemini only persists a tool call once it completed, so
-                    // the start and the finish are reported together.
                     events.push(ParsedEvent::TrackedToolFinished { call_id });
                 }
                 None => {
@@ -315,7 +301,11 @@ fn push_tool_finishes(patch: &Value, events: &mut Vec<ParsedEvent>) {
         return;
     };
     for call in calls {
-        if let Some(call_id) = call.get("id").and_then(Value::as_str).and_then(sanitize_id) {
+        if let Some(call_id) = call
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(sanitize_call_id)
+        {
             events.push(ParsedEvent::TrackedToolFinished { call_id });
         }
     }
@@ -323,25 +313,9 @@ fn push_tool_finishes(patch: &Value, events: &mut Vec<ParsedEvent>) {
 
 fn tool_activity(name: &str, args: Option<&Value>) -> ToolActivity {
     let file = args.and_then(extract_file_basename);
-    let language = file
-        .as_deref()
-        .and_then(language_from_file)
-        .map(str::to_string);
-    ToolActivity {
-        label: tool_label(name, args),
-        file,
-        language,
-    }
+    ToolActivity::with_file(tool_label(name, args), file)
 }
 
-/// Map a Gemini tool name to a normalized activity label.
-///
-/// The shared classifier mislabels some Gemini names (`replace` would become
-/// "Using development tools" and `grep_search` "Browsing documentation"), so
-/// the Gemini table is applied first. Only the shell tool falls through to the
-/// shared classifier, and it does so with the raw command so that the
-/// `cargo`/`npm`/`git` special cases keep working. The command itself never
-/// leaves the adapter.
 fn tool_label(name: &str, args: Option<&Value>) -> String {
     let lower = name.trim().to_ascii_lowercase();
     match lower.as_str() {
@@ -378,40 +352,8 @@ fn has_text(content: Option<&Value>) -> bool {
     }
 }
 
-fn sanitize_model(model: &str) -> Option<String> {
-    let trimmed = model.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"._:/@-".contains(&byte))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn sanitize_id(id: &str) -> Option<String> {
-    let trimmed = id.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
+fn sanitize_call_id(raw: &str) -> Option<String> {
+    identifier(raw, 128, b"-_.")
 }
 
 #[cfg(test)]

@@ -1,30 +1,34 @@
 use std::{
     fs::{self, File},
-    io::{self, BufReader, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
 use serde_json::Value;
 
 use super::{
-    JSONL_READER_CAPACITY, extract_project_from_fields, for_each_jsonl_value, identity, label,
-    number, push_record, read_capped_bytes, resolve_project_from_path, system_time_ms,
-    timestamp_ms,
+    BoundedRecords, extract_project_from_fields, for_each_jsonl_value, identity, jsonl_reader,
+    label, number, push_record, read_capped_bytes, read_source_bytes, resolve_project_from_path,
+    system_time_ms, timestamp_ms, usage_with_cache,
 };
 use crate::usage::{
     discovery::fnv1a_64,
     project::ProjectResolver,
-    types::{
-        Context, MAX_FILE_BYTES, MAX_RECORDS, MAX_STREAMING_FILE_BYTES, ParsedFile, Record,
-        RecordKind, TokenUsage,
-    },
+    types::{Context, ParsedFile, Record, RecordKind, TokenUsage},
 };
 
+fn droid_session_name(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let stem_len = name
+        .to_ascii_lowercase()
+        .strip_suffix(".settings.json")?
+        .len();
+    Some(&name[..stem_len])
+}
+
 pub(crate) fn droid_log_path(settings_path: &Path) -> Option<PathBuf> {
-    let name = settings_path.file_name()?.to_str()?;
-    let lower = name.to_ascii_lowercase();
-    let stem_len = lower.strip_suffix(".settings.json")?.len();
-    Some(settings_path.with_file_name(format!("{}.jsonl", &name[..stem_len])))
+    let session = droid_session_name(settings_path)?;
+    Some(settings_path.with_file_name(format!("{session}.jsonl")))
 }
 
 fn droid_last_timestamp(jsonl_path: &Path) -> Option<i64> {
@@ -47,11 +51,7 @@ fn droid_last_timestamp(jsonl_path: &Path) -> Option<i64> {
 
 pub(super) fn parse_droid_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let Some(bytes) = read_capped_bytes(path, MAX_FILE_BYTES)? else {
-        parsed.warnings.insert(format!(
-            "Coverage excludes files larger than {} MiB.",
-            MAX_FILE_BYTES / 1024 / 1024
-        ));
+    let Some(bytes) = read_source_bytes(path, &mut parsed.warnings)? else {
         return Ok(parsed);
     };
     let doc: Value = match serde_json::from_slice(&bytes) {
@@ -76,14 +76,8 @@ pub(super) fn parse_droid_file(path: &Path) -> io::Result<ParsedFile> {
     {
         return Ok(parsed);
     }
-    let Some(session) = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| {
-            let lower = n.to_ascii_lowercase();
-            let len = lower.strip_suffix(".settings.json")?.len();
-            Some(n[..len].to_owned())
-        })
+    let Some(session) = droid_session_name(path)
+        .map(str::to_owned)
         .filter(|s| !s.is_empty() && s.len() <= 256)
     else {
         return Ok(parsed);
@@ -131,16 +125,28 @@ pub(super) fn parse_droid_file(path: &Path) -> io::Result<ParsedFile> {
     Ok(parsed)
 }
 
+// Some logs already include cache tokens in the reported input.
+fn input_with_possible_cache(
+    input: Option<u64>,
+    cached: Option<u64>,
+    written: Option<u64>,
+) -> Option<u64> {
+    let input = input?;
+    let extra = cached.unwrap_or(0).saturating_add(written.unwrap_or(0));
+    if extra > input {
+        input.checked_add(extra)
+    } else {
+        Some(input)
+    }
+}
+
 fn copilot_usage_from_obj(u: &Value) -> TokenUsage {
     let raw_in = number(u, "inputTokens").or_else(|| number(u, "input_tokens"));
     let output = number(u, "outputTokens").or_else(|| number(u, "output_tokens"));
     let cached = number(u, "cacheReadTokens").or_else(|| number(u, "cache_read_input_tokens"));
     let written =
         number(u, "cacheWriteTokens").or_else(|| number(u, "cache_creation_input_tokens"));
-    let input = raw_in.and_then(|i| {
-        let add = cached.unwrap_or(0).saturating_add(written.unwrap_or(0));
-        if add > i { i.checked_add(add) } else { Some(i) }
-    });
+    let input = input_with_possible_cache(raw_in, cached, written);
     TokenUsage {
         input_tokens: input,
         cached_input_tokens: cached,
@@ -150,12 +156,11 @@ fn copilot_usage_from_obj(u: &Value) -> TokenUsage {
     }
 }
 
-pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
+pub(in crate::usage) fn parse_copilot_file<const LIMIT: usize>(
+    path: &Path,
+) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let reader = BufReader::with_capacity(
-        JSONL_READER_CAPACITY,
-        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
-    );
+    let reader = jsonl_reader(path)?;
     let fallback_session = path
         .parent()
         .and_then(|p| p.file_name())
@@ -165,15 +170,15 @@ pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
     let mut session = fallback_session;
     let mut resolver = ProjectResolver::default();
     let mut context = Context::default();
-    let mut task_records = Vec::new();
-    let mut usage_records = Vec::new();
-    let mut shutdown_fallback = Vec::new();
+    let mut task_records = BoundedRecords::<LIMIT>::default();
+    let mut usage_records = BoundedRecords::<LIMIT>::default();
+    let mut shutdown_fallback = BoundedRecords::<LIMIT>::default();
     let mut warnings = std::mem::take(&mut parsed.warnings);
     for_each_jsonl_value(
         reader,
         "copilot-cli",
         &mut warnings,
-        |sequence, value, warnings| {
+        |sequence, value, _| {
             let kind_str = value["type"].as_str().unwrap_or("");
             let data = &value["data"];
             let time = value.get("timestamp").and_then(timestamp_ms).unwrap_or(0);
@@ -203,83 +208,55 @@ pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
                         context.model = m;
                     }
                 }
-                "assistant.turn_start" if !ephemeral => {
-                    let m = label(&data["model"], 128);
-                    if !m.is_empty() {
-                        context.model = m;
+                "assistant.turn_start" | "assistant.turn_end" if !ephemeral => {
+                    let start = kind_str == "assistant.turn_start";
+                    if start {
+                        let model = label(&data["model"], 128);
+                        if !model.is_empty() {
+                            context.model = model;
+                        }
                     }
-                    if let Some(sess) = &session
-                        && task_records.len() < MAX_RECORDS
-                    {
+                    if let Some(sess) = &session {
                         let id = identity(&data["turnId"]).unwrap_or_else(|| "turn".to_owned());
+                        let kind = if start {
+                            RecordKind::Start { id }
+                        } else {
+                            RecordKind::Complete { id }
+                        };
                         task_records.push(Record {
                             session: sess.clone(),
                             context: context.clone(),
                             time,
                             sequence,
                             forked: false,
-                            kind: RecordKind::Start { id },
+                            kind,
                         });
                     }
                 }
-                "assistant.turn_end" if !ephemeral => {
-                    if let Some(sess) = &session
-                        && task_records.len() < MAX_RECORDS
+                "assistant.usage" | "session.usage_checkpoint" | "session.shutdown" => {
+                    let Some(sess) = &session else {
+                        return true;
+                    };
+                    let message_usage = |model, id, usage| Record {
+                        session: sess.clone(),
+                        context: Context {
+                            model,
+                            effort: String::new(),
+                        },
+                        time,
+                        sequence,
+                        forked: false,
+                        kind: RecordKind::MessageUsage {
+                            id,
+                            usage,
+                            write_1h: None,
+                        },
+                    };
+                    let assistant = kind_str == "assistant.usage";
+                    if !assistant
+                        && let Some(metrics) = data.get("modelMetrics").and_then(Value::as_object)
                     {
-                        let id = identity(&data["turnId"]).unwrap_or_else(|| "turn".to_owned());
-                        task_records.push(Record {
-                            session: sess.clone(),
-                            context: context.clone(),
-                            time,
-                            sequence,
-                            forked: false,
-                            kind: RecordKind::Complete { id },
-                        });
-                    }
-                }
-                "assistant.usage" => {
-                    let Some(sess) = &session else {
-                        return true;
-                    };
-                    if usage_records.len() >= MAX_RECORDS {
-                        warnings.insert(format!("copilot-cli metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."));
-                        return false;
-                    }
-                    let u = data.get("usage").filter(|v| v.is_object()).unwrap_or(data);
-                    let mut model = label(&u["model"], 128);
-                    if model.is_empty() {
-                        model = label(&data["model"], 128);
-                    }
-                    if model.is_empty() {
-                        model = context.model.clone();
-                    }
-                    let usage = copilot_usage_from_obj(u);
-                    if usage.any() {
-                        let id =
-                            identity(&value["id"]).unwrap_or_else(|| format!("line:{sequence}"));
-                        usage_records.push(Record {
-                            session: sess.clone(),
-                            context: Context {
-                                model,
-                                effort: String::new(),
-                            },
-                            time,
-                            sequence,
-                            forked: false,
-                            kind: RecordKind::MessageUsage {
-                                id,
-                                usage,
-                                write_1h: None,
-                            },
-                        });
-                    }
-                }
-                "session.usage_checkpoint" | "session.shutdown" => {
-                    let Some(sess) = &session else {
-                        return true;
-                    };
-                    if let Some(metrics) = data.get("modelMetrics").and_then(Value::as_object) {
-                        let mut batch = Vec::new();
+                        let mut batch = BoundedRecords::<LIMIT>::default();
                         for (idx, (model_key, entry)) in metrics.iter().enumerate() {
                             let u = entry
                                 .get("usage")
@@ -288,79 +265,55 @@ pub(super) fn parse_copilot_file(path: &Path) -> io::Result<ParsedFile> {
                             let usage = copilot_usage_from_obj(u);
                             if usage.any() {
                                 let model = label(&Value::String(model_key.clone()), 128);
-                                batch.push(Record {
-                                    session: sess.clone(),
-                                    context: Context {
-                                        model,
-                                        effort: String::new(),
-                                    },
-                                    time,
-                                    sequence,
-                                    forked: false,
-                                    kind: RecordKind::MessageUsage {
-                                        id: format!("shutdown:{idx}"),
-                                        usage,
-                                        write_1h: None,
-                                    },
-                                });
+                                if !batch.push(message_usage(
+                                    model,
+                                    format!("shutdown:{idx}"),
+                                    usage,
+                                )) {
+                                    break;
+                                }
                             }
                         }
-                        if !batch.is_empty() {
+                        if !batch.records.is_empty() {
                             shutdown_fallback = batch;
                         }
-                    } else {
-                        let u = data.get("usage").filter(|v| v.is_object()).unwrap_or(data);
-                        let usage = copilot_usage_from_obj(u);
-                        if usage.any() {
-                            let mut model = label(&u["model"], 128);
-                            if model.is_empty() {
-                                model = context.model.clone();
-                            }
-                            shutdown_fallback = vec![Record {
-                                session: sess.clone(),
-                                context: Context {
-                                    model,
-                                    effort: String::new(),
-                                },
-                                time,
-                                sequence,
-                                forked: false,
-                                kind: RecordKind::MessageUsage {
-                                    id: "shutdown:0".to_owned(),
-                                    usage,
-                                    write_1h: None,
-                                },
-                            }];
-                        }
+                        return true;
                     }
+
+                    let u = data.get("usage").filter(|v| v.is_object()).unwrap_or(data);
+                    let usage = copilot_usage_from_obj(u);
+                    if !usage.any() {
+                        return true;
+                    }
+                    let mut model = label(&u["model"], 128);
+                    if assistant && model.is_empty() {
+                        model = label(&data["model"], 128);
+                    }
+                    if model.is_empty() {
+                        model = context.model.clone();
+                    }
+                    if assistant {
+                        let id =
+                            identity(&value["id"]).unwrap_or_else(|| format!("line:{sequence}"));
+                        return usage_records.push(message_usage(model, id, usage));
+                    }
+                    shutdown_fallback = BoundedRecords::default();
+                    shutdown_fallback.push(message_usage(model, "shutdown:0".to_owned(), usage));
                 }
                 _ => {}
             }
             true
         },
     )?;
-    parsed.records.extend(task_records);
-    if usage_records.is_empty() {
-        parsed.records.extend(shutdown_fallback);
-    } else {
-        parsed.records.extend(usage_records);
-    }
-    if parsed.records.len() > MAX_RECORDS {
-        parsed.records.truncate(MAX_RECORDS);
-        warnings.insert(format!(
-            "copilot-cli metadata records capped at {MAX_RECORDS} per file; coverage is incomplete."
-        ));
-    }
+    task_records.append(usage_records.or_fallback(shutdown_fallback));
+    parsed.records = task_records.finish("copilot-cli", &mut warnings);
     parsed.warnings = warnings;
     Ok(parsed)
 }
 
 pub(super) fn parse_junie_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let reader = BufReader::with_capacity(
-        JSONL_READER_CAPACITY,
-        File::open(path)?.take(MAX_STREAMING_FILE_BYTES + 1),
-    );
+    let reader = jsonl_reader(path)?;
     let dir_session = path
         .parent()
         .and_then(|p| p.file_name())
@@ -456,11 +409,7 @@ fn read_cline_history_model(ui_path: &Path) -> String {
 
 pub(super) fn parse_cline_like_file(path: &Path, provider: &str) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let Some(bytes) = read_capped_bytes(path, MAX_FILE_BYTES)? else {
-        parsed.warnings.insert(format!(
-            "Coverage excludes files larger than {} MiB.",
-            MAX_FILE_BYTES / 1024 / 1024
-        ));
+    let Some(bytes) = read_source_bytes(path, &mut parsed.warnings)? else {
         return Ok(parsed);
     };
     let doc: Value = match serde_json::from_slice(&bytes) {
@@ -515,17 +464,7 @@ pub(super) fn parse_cline_like_file(path: &Path, provider: &str) -> io::Result<P
         if raw_in.is_none() && raw_out.is_none() && cached.is_none() && written.is_none() {
             continue;
         }
-        let input = raw_in.and_then(|i| {
-            i.checked_add(cached.unwrap_or(0))?
-                .checked_add(written.unwrap_or(0))
-        });
-        let usage = TokenUsage {
-            input_tokens: input,
-            cached_input_tokens: cached,
-            cache_write_tokens: written,
-            output_tokens: raw_out,
-            reasoning_tokens: None,
-        };
+        let usage = usage_with_cache(raw_in, cached, written, raw_out, None);
         let mut model = label(&src["model"], 128);
         if model.is_empty() {
             model = label(&src["modelId"], 128);
@@ -619,7 +558,6 @@ fn parse_aider_tokens_line(rest: &str) -> Option<TokenUsage> {
             cache_write = parse_aider_count(num);
             current.clear();
         } else {
-            // Only keep `current` across a comma if it is a pure numeric thousands prefix (e.g. "5" before "244 sent").
             let is_numeric_prefix = !p.is_empty()
                 && p.len() <= 24
                 && p.bytes().all(|b| b.is_ascii_digit() || b == b',');
@@ -631,20 +569,7 @@ fn parse_aider_tokens_line(rest: &str) -> Option<TokenUsage> {
     if sent.is_none() && received.is_none() {
         return None;
     }
-    let input = sent.and_then(|s| {
-        if cache_read.is_some() || cache_write.is_some() {
-            let extra = cache_read
-                .unwrap_or(0)
-                .saturating_add(cache_write.unwrap_or(0));
-            if extra > s {
-                s.checked_add(extra)
-            } else {
-                Some(s)
-            }
-        } else {
-            Some(s)
-        }
-    });
+    let input = input_with_possible_cache(sent, cache_read, cache_write);
     Some(TokenUsage {
         input_tokens: input,
         cached_input_tokens: cache_read,
@@ -656,11 +581,7 @@ fn parse_aider_tokens_line(rest: &str) -> Option<TokenUsage> {
 
 pub(super) fn parse_aider_file(path: &Path) -> io::Result<ParsedFile> {
     let mut parsed = ParsedFile::default();
-    let Some(bytes) = read_capped_bytes(path, MAX_FILE_BYTES)? else {
-        parsed.warnings.insert(format!(
-            "Coverage excludes files larger than {} MiB.",
-            MAX_FILE_BYTES / 1024 / 1024
-        ));
+    let Some(bytes) = read_source_bytes(path, &mut parsed.warnings)? else {
         return Ok(parsed);
     };
     let text = String::from_utf8_lossy(&bytes);

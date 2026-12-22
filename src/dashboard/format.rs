@@ -75,26 +75,6 @@ pub fn effective_stack_breakdown(
     }
 }
 
-pub fn compute_chart_avg(values: &[Option<f64>]) -> (Option<f64>, bool) {
-    let mut sum = 0.0_f64;
-    let mut known = 0usize;
-    let mut partial = false;
-    for value in values {
-        match value {
-            Some(v) => {
-                sum += *v;
-                known += 1;
-            }
-            None => partial = true,
-        }
-    }
-    if known == 0 {
-        (None, partial)
-    } else {
-        (Some(sum / known as f64), partial)
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HeatmapTab {
     Calendar,
@@ -556,16 +536,14 @@ mod tests {
         assert_eq!(mixed_mix.total, (Some(1_550), false));
 
         // Chart average excludes unknown buckets while keeping measured zero buckets.
-        assert_eq!(
-            compute_chart_avg(&[Some(100.0), None, Some(100.0)]),
-            (Some(100.0), true)
-        );
-        assert_eq!(
-            compute_chart_avg(&[Some(100.0), Some(0.0)]),
-            (Some(50.0), false)
-        );
-        assert_eq!(compute_chart_avg(&[None, None]), (None, true));
-        assert_eq!(compute_chart_avg(&[]), (None, false));
+        let avg = |values: &[Option<f64>]| {
+            let summary = crate::dashboard::chart_readout::ChartSummary::compute(values);
+            (summary.average(), summary.has_unknown)
+        };
+        assert_eq!(avg(&[Some(100.0), None, Some(100.0)]), (Some(100.0), true));
+        assert_eq!(avg(&[Some(100.0), Some(0.0)]), (Some(50.0), false));
+        assert_eq!(avg(&[None, None]), (None, true));
+        assert_eq!(avg(&[]), (None, false));
 
         // Effective stack breakdown requires multiple providers and no provider filter.
         assert_eq!(

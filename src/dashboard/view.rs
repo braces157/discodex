@@ -15,14 +15,14 @@ use super::{
         chip_button, icon_button, icon_label_button, render_empty_state, render_footer,
         render_info_drawer, render_notice_pill, segment_button,
     },
-    format::{ChartStyle, LayoutMode, compute_provider_shares},
+    format::{ChartStyle, LayoutMode, ProviderShare, compute_provider_shares},
     heatmap::render_activity_heatmap,
     live::{LiveViewParams, render_live_view},
     models::{ModelsSectionParams, render_models_section},
     presence::render_presence_panel,
     projects::{ProjectsViewParams, render_projects_view},
     providers::render_provider_share,
-    series::{Heatmap84, build_chart_series, build_heatmap_84},
+    series::{ChartPoint, Heatmap84, build_chart_series, build_heatmap_84},
     sessions::{SessionsViewParams, render_sessions_view},
     summary::{render_hero_bento, render_telemetry_strip, render_token_mix},
     theme::{
@@ -32,6 +32,20 @@ use super::{
     },
 };
 use crate::usage::{UsageDay, UsagePeriod, UsageRow, projects_from_sessions};
+
+fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px(px(16.))
+        .py(px(13.))
+}
+
+fn column() -> gpui::Div {
+    div().flex().flex_col().gap(px(10.))
+}
 
 impl Dashboard {
     fn period_selector(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -319,176 +333,131 @@ impl Dashboard {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
-        if self.tab == DashboardTab::Live {
-            let live_now = crate::now_ms();
-            let rates_banner = self
-                .rates_message
-                .clone()
-                .map(|msg| render_rates_banner(msg).into_any_element());
-            let config_error_banner = self
-                .presence
-                .error
-                .clone()
-                .map(|err| render_config_error_banner(err).into_any_element());
-            let body = div()
-                .id("live-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(px(16.))
-                .py(px(13.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .children(config_error_banner)
-                        .children(rates_banner)
-                        .child(render_live_view(
-                            LiveViewParams {
-                                snapshot: self.live_snapshot.as_ref(),
-                                recent_sessions: self
-                                    .bundle
-                                    .as_ref()
-                                    .map(|b| b.week.sessions.as_slice())
-                                    .unwrap_or(&[]),
-                                assets: &self.assets,
-                                notify_on_complete: self
-                                    .presence
-                                    .config
-                                    .notifications
-                                    .notify_on_complete,
-                                min_duration_secs: self
-                                    .presence
-                                    .config
-                                    .notifications
-                                    .min_duration_secs,
-                                now_ms: live_now,
-                                expanded_completed: &self.expanded_completed_steps,
-                            },
-                            cx,
-                        )),
-                )
-                .into_any_element();
-            let live_active = self
-                .live_snapshot
-                .as_ref()
-                .map(|s| s.active.len())
-                .unwrap_or(0);
-            let footer = render_footer(
-                &format!("Live · {live_active} active"),
-                0,
-                None,
-                false,
-                false,
-                cx,
-            )
-            .into_any_element();
-            return (body, footer);
+        match self.tab {
+            DashboardTab::Live => self.live_shell(cx),
+            DashboardTab::Budgets => self.budgets_shell(cx),
+            DashboardTab::Presence => {
+                let is_wide = self.layout == LayoutMode::Wide;
+                let body = scroll("presence-scroll")
+                    .child(render_presence_panel(
+                        &self.presence,
+                        &self.assets,
+                        is_wide,
+                        cx,
+                    ))
+                    .into_any_element();
+                let footer =
+                    render_footer("Live config", 0, None, false, false, cx).into_any_element();
+                (body, footer)
+            }
+            DashboardTab::Projects | DashboardTab::Sessions | DashboardTab::Usage => {
+                self.usage_shell(window, cx)
+            }
         }
+    }
 
-        if self.tab == DashboardTab::Budgets {
-            let rates_banner = self
-                .rates_message
-                .clone()
-                .map(|msg| render_rates_banner(msg).into_any_element());
-            let config_error_banner = self
-                .presence
-                .error
-                .clone()
-                .map(|err| render_config_error_banner(err).into_any_element());
-            let scan_error_banner = self
-                .error
-                .clone()
-                .map(|err| render_error_banner(err, cx).into_any_element());
-            let content = if self.bundle.is_some() {
-                render_budgets_view(
-                    BudgetsViewParams {
-                        bundle: self.bundle.as_ref(),
-                        budgets: &self.presence.config.budgets,
-                        subscriptions: &self.presence.config.subscriptions,
+    fn config_column(&self, scan_error: Option<AnyElement>) -> gpui::Div {
+        let rates_banner = self
+            .rates_message
+            .clone()
+            .map(|msg| render_rates_banner(msg).into_any_element());
+        let config_error_banner = self
+            .presence
+            .error
+            .clone()
+            .map(|err| render_config_error_banner(err).into_any_element());
+
+        column()
+            .children(scan_error)
+            .children(config_error_banner)
+            .children(rates_banner)
+    }
+
+    fn live_shell(&self, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+        let live_now = crate::now_ms();
+        let body = scroll("live-scroll")
+            .child(
+                self.config_column(None).child(render_live_view(
+                    LiveViewParams {
+                        snapshot: self.live_snapshot.as_ref(),
+                        recent_sessions: self
+                            .bundle
+                            .as_ref()
+                            .map(|b| b.week.sessions.as_slice())
+                            .unwrap_or(&[]),
                         assets: &self.assets,
+                        notify_on_complete: self.presence.config.notifications.notify_on_complete,
+                        min_duration_secs: self.presence.config.notifications.min_duration_secs,
+                        now_ms: live_now,
+                        expanded_completed: &self.expanded_completed_steps,
                     },
                     cx,
-                )
-                .into_any_element()
-            } else if self.error.is_some() {
-                render_budgets_placeholder(
+                )),
+            )
+            .into_any_element();
+        let live_active = self
+            .live_snapshot
+            .as_ref()
+            .map(|s| s.active.len())
+            .unwrap_or(0);
+        let footer = render_footer(
+            &format!("Live · {live_active} active"),
+            0,
+            None,
+            false,
+            false,
+            cx,
+        )
+        .into_any_element();
+        (body, footer)
+    }
+
+    fn budgets_shell(&self, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+        let scan_error_banner = self
+            .error
+            .clone()
+            .map(|err| render_error_banner(err, cx).into_any_element());
+        let content = if self.bundle.is_some() {
+            render_budgets_view(
+                BudgetsViewParams {
+                    bundle: self.bundle.as_ref(),
+                    budgets: &self.presence.config.budgets,
+                    subscriptions: &self.presence.config.subscriptions,
+                    assets: &self.assets,
+                },
+                cx,
+            )
+            .into_any_element()
+        } else if self.error.is_some() {
+            render_budgets_placeholder(
                     "Usage scan failed",
                     "Budget gauges and subscription ROI require local usage data. Retry the scan above.",
                 )
                 .into_any_element()
-            } else {
-                render_budgets_placeholder(
-                    "Scanning local usage...",
-                    "Loading recent spend and 30-day API equivalents for your budget gauges.",
-                )
-                .into_any_element()
-            };
-            let body = div()
-                .id("budgets-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(px(16.))
-                .py(px(13.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .children(scan_error_banner)
-                        .children(config_error_banner)
-                        .children(rates_banner)
-                        .child(content),
-                )
-                .into_any_element();
-            let footer =
-                render_footer("Budgets & Plan ROI", 0, None, false, false, cx).into_any_element();
-            return (body, footer);
-        }
+        } else {
+            render_budgets_placeholder(
+                "Scanning local usage...",
+                "Loading recent spend and 30-day API equivalents for your budget gauges.",
+            )
+            .into_any_element()
+        };
 
-        if self.tab == DashboardTab::Presence {
-            let is_wide = self.layout == LayoutMode::Wide;
-            let body = div()
-                .id("presence-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(px(16.))
-                .py(px(13.))
-                .child(render_presence_panel(
-                    &self.presence,
-                    &self.assets,
-                    is_wide,
-                    cx,
-                ))
-                .into_any_element();
-            let footer = render_footer("Live config", 0, None, false, false, cx).into_any_element();
-            return (body, footer);
-        }
+        let body = scroll("budgets-scroll")
+            .child(self.config_column(scan_error_banner).child(content))
+            .into_any_element();
+        let footer =
+            render_footer("Budgets & Plan ROI", 0, None, false, false, cx).into_any_element();
+        (body, footer)
+    }
 
+    fn usage_shell(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, AnyElement) {
         let snapshot = self.current_snapshot();
-        let all_rows: Vec<UsageRow> = snapshot.map(|s| s.rows.clone()).unwrap_or_default();
-        let provider_shares = compute_provider_shares(&all_rows);
-        let distinct_providers: Vec<String> =
-            provider_shares.iter().map(|p| p.slug.clone()).collect();
-
-        let rows: Vec<UsageRow> = all_rows
-            .iter()
-            .filter(|row| {
-                self.provider_filter
-                    .as_ref()
-                    .is_none_or(|filter| &row.provider == filter)
-            })
-            .cloned()
-            .collect();
-        let daily: Vec<UsageDay> = snapshot
-            .map(|s| match &self.provider_filter {
-                Some(filter) => s.daily_by_provider.get(filter).cloned().unwrap_or_default(),
-                None => s.daily.clone(),
-            })
-            .unwrap_or_default();
+        let all_rows = snapshot.map(|s| s.rows.as_slice()).unwrap_or_default();
+        let provider_shares = compute_provider_shares(all_rows);
         let warnings = snapshot.map(|s| s.warnings.clone()).unwrap_or_default();
         let date = snapshot
             .map(|s| s.pricing_checked_at.as_str())
@@ -506,135 +475,137 @@ impl Dashboard {
             .unwrap_or_else(crate::now_ms);
 
         let archive_status = snapshot.map(|s| s.archive.clone());
-        let project_summaries = snapshot.map(|s| s.projects.clone()).unwrap_or_default();
-        let session_summaries = snapshot.map(|s| s.sessions.clone()).unwrap_or_default();
+        let error_banner = self
+            .error
+            .clone()
+            .map(|err| render_error_banner(err, cx).into_any_element());
+        let rates_banner = self
+            .rates_message
+            .clone()
+            .map(|m| render_rates_banner(m).into_any_element());
 
-        if matches!(self.tab, DashboardTab::Projects | DashboardTab::Sessions) {
-            let filtered_sessions: Vec<_> = session_summaries
-                .into_iter()
-                .filter(|s| {
-                    self.provider_filter
-                        .as_ref()
-                        .is_none_or(|f| &s.provider == f)
-                })
-                .collect();
-            let filtered_projects = if self.provider_filter.is_some() {
-                projects_from_sessions(&filtered_sessions)
-            } else {
-                project_summaries
-            };
-            let show_providers = distinct_providers.len() > 1;
-            let providers_strip = show_providers.then(|| {
-                render_provider_share(
-                    &provider_shares,
-                    &self.assets,
-                    self.provider_filter.as_deref(),
-                    cx,
-                )
-                .into_any_element()
-            });
-            let error_banner = self
-                .error
-                .clone()
-                .map(|error| render_error_banner(error, cx).into_any_element());
-            let rates_banner = self
-                .rates_message
-                .clone()
-                .map(|msg| render_rates_banner(msg).into_any_element());
+        let body = if matches!(self.tab, DashboardTab::Projects | DashboardTab::Sessions) {
+            let providers_strip = self.provider_strip(&provider_shares, cx);
             let info_drawer = self
                 .info_open
-                .then(|| render_info_drawer(&date, warnings.clone()).into_any_element());
+                .then(|| render_info_drawer(&date, warnings).into_any_element());
+            column()
+                .children(error_banner)
+                .children(rates_banner)
+                .children(providers_strip)
+                .child(self.activity_table(now_ms, cx))
+                .children(info_drawer)
+        } else {
+            let notice = (!warnings.is_empty())
+                .then(|| render_notice_pill(&warnings, self.info_open, cx).into_any_element());
+            let info_drawer = self
+                .info_open
+                .then(|| render_info_drawer(&date, warnings).into_any_element());
 
-            let content = if snapshot.is_none() && self.refreshing {
-                div()
-                    .bg(rgb(BG_SURFACE))
-                    .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
-                    .rounded(px(10.))
-                    .p(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.))
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("Scanning local AI harness logs...")
-                    .into_any_element()
-            } else if self.tab == DashboardTab::Projects {
-                if filtered_projects.is_empty() {
-                    render_empty_state(self.period, cx).into_any_element()
-                } else {
-                    render_projects_view(
-                        ProjectsViewParams {
-                            projects: &filtered_projects,
-                            assets: &self.assets,
-                            sort: self.project_sort,
-                            now_ms,
-                        },
-                        cx,
-                    )
-                    .into_any_element()
-                }
-            } else if filtered_sessions.is_empty() {
+            let main_content = self.usage_overview(
+                &provider_shares,
+                now_ms,
+                UsageNotes {
+                    notice,
+                    rates_banner,
+                    info_drawer,
+                },
+                window,
+                cx,
+            );
+            column().children(error_banner).child(main_content)
+        };
+        let body = scroll("usage-scroll").child(body).into_any_element();
+        let footer = render_footer(
+            &updated,
+            scanned_files,
+            archive_status.as_ref(),
+            self.confirm_purge,
+            self.info_open,
+            cx,
+        )
+        .into_any_element();
+        (body, footer)
+    }
+
+    fn provider_strip(
+        &self,
+        shares: &[ProviderShare],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        (shares.len() > 1).then(|| {
+            render_provider_share(shares, &self.assets, self.provider_filter.as_deref(), cx)
+                .into_any_element()
+        })
+    }
+
+    fn activity_table(&self, now_ms: i64, cx: &mut Context<Self>) -> AnyElement {
+        let snapshot = self.current_snapshot();
+        let sessions = snapshot.map(|s| s.sessions.as_slice()).unwrap_or_default();
+        let projects = snapshot.map(|s| s.projects.as_slice()).unwrap_or_default();
+        let filtered_sessions;
+        let filtered_projects;
+        let (sessions, projects) = if let Some(filter) = &self.provider_filter {
+            filtered_sessions = sessions
+                .iter()
+                .filter(|s| &s.provider == filter)
+                .cloned()
+                .collect::<Vec<_>>();
+            filtered_projects = projects_from_sessions(&filtered_sessions);
+            (filtered_sessions.as_slice(), filtered_projects.as_slice())
+        } else {
+            (sessions, projects)
+        };
+        if snapshot.is_none() && self.refreshing {
+            div()
+                .bg(rgb(BG_SURFACE))
+                .border_1()
+                .border_color(rgba(BORDER_SUBTLE))
+                .rounded(px(10.))
+                .p(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .text_color(rgb(TEXT_MUTED))
+                .child("Scanning local AI harness logs...")
+                .into_any_element()
+        } else if self.tab == DashboardTab::Projects {
+            if projects.is_empty() {
                 render_empty_state(self.period, cx).into_any_element()
             } else {
-                render_sessions_view(
-                    SessionsViewParams {
-                        sessions: &filtered_sessions,
-                        projects: &filtered_projects,
+                render_projects_view(
+                    ProjectsViewParams {
+                        projects,
                         assets: &self.assets,
-                        project_filter: self.project_filter.as_deref(),
-                        sort: self.session_sort,
-                        expanded: &self.expanded_sessions,
-                        visible_limit: self.session_visible_limit,
+                        sort: self.project_sort,
                         now_ms,
                     },
                     cx,
                 )
                 .into_any_element()
-            };
-
-            let body = div()
-                .id("usage-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(px(16.))
-                .py(px(13.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .children(error_banner)
-                        .children(rates_banner)
-                        .children(providers_strip)
-                        .child(content)
-                        .children(info_drawer),
-                )
-                .into_any_element();
-            let footer = render_footer(
-                &updated,
-                scanned_files,
-                archive_status.as_ref(),
-                self.confirm_purge,
-                self.info_open,
+            }
+        } else if sessions.is_empty() {
+            render_empty_state(self.period, cx).into_any_element()
+        } else {
+            render_sessions_view(
+                SessionsViewParams {
+                    sessions,
+                    projects,
+                    assets: &self.assets,
+                    project_filter: self.project_filter.as_deref(),
+                    sort: self.session_sort,
+                    expanded: &self.expanded_sessions,
+                    visible_limit: self.session_visible_limit,
+                    now_ms,
+                },
                 cx,
             )
-            .into_any_element();
-            return (body, footer);
+            .into_any_element()
         }
+    }
 
-        let (chart_points, truncated, is_hourly) = snapshot
-            .map(|snap| {
-                build_chart_series(
-                    snap,
-                    self.period,
-                    self.provider_filter.as_deref(),
-                    &distinct_providers,
-                )
-            })
-            .unwrap_or_default();
-        let has_snapshot = snapshot.is_some();
+    fn advance_chart(&mut self, chart_points: &[ChartPoint], window: &mut Window) -> f32 {
         self.last_chart_len = chart_points.len();
         if self
             .hovered_chart_idx
@@ -699,15 +670,11 @@ impl Dashboard {
         if reveal_moving || x_moving || y_moving {
             window.request_animation_frame();
         }
-        let cursor_norm_x = self
-            .cursor_x_spring
-            .initialized
-            .then_some(self.cursor_x_spring.value);
-        let cursor_norm_y = self
-            .cursor_y_spring
-            .initialized
-            .then_some(self.cursor_y_spring.value);
 
+        reveal_t
+    }
+
+    fn activity_heatmap(&self, cx: &mut Context<Self>) -> AnyElement {
         let heatmap: Heatmap84 = self
             .bundle
             .as_ref()
@@ -744,13 +711,69 @@ impl Dashboard {
                 }
             })
             .unwrap_or([[0; 24]; 7]);
+        render_activity_heatmap(
+            &heatmap,
+            &weekday_hour,
+            self.display_theme(),
+            self.heatmap_tab,
+            self.hovered_heatmap.as_ref(),
+            cx,
+        )
+        .into_any_element()
+    }
+
+    fn usage_overview(
+        &mut self,
+        provider_shares: &[ProviderShare],
+        now_ms: i64,
+        notes: UsageNotes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let snapshot = self.current_snapshot();
+        let all_rows = snapshot.map(|s| s.rows.as_slice()).unwrap_or_default();
+        let is_empty = snapshot.is_some() && all_rows.is_empty();
+        let distinct_providers: Vec<String> =
+            provider_shares.iter().map(|p| p.slug.clone()).collect();
+
+        let rows: Vec<UsageRow> = all_rows
+            .iter()
+            .filter(|row| {
+                self.provider_filter
+                    .as_ref()
+                    .is_none_or(|filter| &row.provider == filter)
+            })
+            .cloned()
+            .collect();
+        let daily: Vec<UsageDay> = snapshot
+            .map(|s| match &self.provider_filter {
+                Some(filter) => s.daily_by_provider.get(filter).cloned().unwrap_or_default(),
+                None => s.daily.clone(),
+            })
+            .unwrap_or_default();
+        let (chart_points, truncated, is_hourly) = snapshot
+            .map(|snap| {
+                build_chart_series(
+                    snap,
+                    self.period,
+                    self.provider_filter.as_deref(),
+                    &distinct_providers,
+                )
+            })
+            .unwrap_or_default();
+        let has_snapshot = snapshot.is_some();
+
+        let reveal_t = self.advance_chart(&chart_points, window);
+        let cursor_norm_x = self
+            .cursor_x_spring
+            .initialized
+            .then_some(self.cursor_x_spring.value);
+        let cursor_norm_y = self
+            .cursor_y_spring
+            .initialized
+            .then_some(self.cursor_y_spring.value);
 
         let is_loading = !has_snapshot && self.error.is_none();
-        let is_empty = has_snapshot && all_rows.is_empty();
-        let show_providers = !is_loading && !is_empty && provider_shares.len() > 1;
-        let show_provider_name = show_providers && self.provider_filter.is_none();
-        let is_wide = self.layout == LayoutMode::Wide;
-
         let hero = render_hero_bento(
             &rows,
             &daily,
@@ -761,190 +784,103 @@ impl Dashboard {
         )
         .into_any_element();
 
-        let error_banner = self
-            .error
-            .clone()
-            .map(|err| render_error_banner(err, cx).into_any_element());
-        let notice = (!warnings.is_empty())
-            .then(|| render_notice_pill(&warnings, self.info_open, cx).into_any_element());
-        let rates_banner = self
-            .rates_message
-            .clone()
-            .map(|m| render_rates_banner(m).into_any_element());
-        let info_drawer = self
-            .info_open
-            .then(|| render_info_drawer(&date, warnings).into_any_element());
-
-        let main_content = if is_loading {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(hero)
-                .child(
-                    div()
-                        .bg(rgb(BG_SURFACE))
-                        .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
-                        .rounded(px(11.))
-                        .py(px(28.))
-                        .px(px(16.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child("Reading local session logs..."),
-                )
-                .children(notice)
-                .children(rates_banner)
-                .children(info_drawer)
-                .into_any_element()
-        } else if is_empty {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(hero)
-                .child(render_empty_state(self.period, cx))
-                .children(notice)
-                .children(rates_banner)
-                .children(info_drawer)
-                .into_any_element()
-        } else {
-            let telemetry = render_telemetry_strip(&rows).into_any_element();
-            let chart = render_chart_card(
-                ChartParams {
-                    points: &chart_points,
-                    accent: self.display_theme().accent,
-                    truncated,
-                    is_hourly,
-                    metric: self.metric,
-                    chart_style: self.chart_style,
-                    stack_by: self.stack_by,
-                    provider_filter: self.provider_filter.as_deref(),
-                    provider_count: distinct_providers.len(),
-                    hovered_idx: self.hovered_chart_idx,
-                    pinned_idx: self.pinned_baseline_idx,
-                    selected_range: self.selected_range,
-                    cursor_norm_x,
-                    cursor_norm_y,
-                    reveal_t,
-                    plot_bounds: self.plot_bounds.clone(),
-                },
-                cx,
-            )
-            .into_any_element();
-            let heatmap_el = render_activity_heatmap(
-                &heatmap,
-                &weekday_hour,
-                self.display_theme(),
-                self.heatmap_tab,
-                self.hovered_heatmap.as_ref(),
-                cx,
-            )
-            .into_any_element();
-            let token_mix = render_token_mix(&rows).into_any_element();
-            let providers = show_providers.then(|| {
-                render_provider_share(
-                    &provider_shares,
-                    &self.assets,
-                    self.provider_filter.as_deref(),
-                    cx,
-                )
-                .into_any_element()
-            });
-            let models = render_models_section(
-                ModelsSectionParams {
-                    rows: &rows,
-                    assets: &self.assets,
-                    show_provider_name,
-                    sort: self.model_sort,
-                    expanded: &self.expanded_models,
-                    now_ms,
-                },
-                cx,
-            )
-            .into_any_element();
-
-            if is_wide {
+        if is_loading || is_empty {
+            let content = if is_loading {
                 div()
+                    .bg(rgb(BG_SURFACE))
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .rounded(px(11.))
+                    .py(px(28.))
+                    .px(px(16.))
                     .flex()
-                    .items_start()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.))
-                            .child(hero)
-                            .child(telemetry)
-                            .child(chart)
-                            .child(heatmap_el),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.))
-                            .children(providers)
-                            .child(token_mix)
-                            .child(models)
-                            .children(notice)
-                            .children(rates_banner)
-                            .children(info_drawer),
-                    )
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("Reading local session logs...")
                     .into_any_element()
             } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .children(providers)
-                    .child(hero)
-                    .child(telemetry)
-                    .child(chart)
-                    .child(heatmap_el)
-                    .child(token_mix)
-                    .child(models)
-                    .children(notice)
-                    .children(rates_banner)
-                    .children(info_drawer)
-                    .into_any_element()
-            }
-        };
-
-        let body = div()
-            .id("usage-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(16.))
-            .py(px(13.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .children(error_banner)
-                    .child(main_content),
-            )
-            .into_any_element();
-
-        let footer = render_footer(
-            &updated,
-            scanned_files,
-            archive_status.as_ref(),
-            self.confirm_purge,
-            self.info_open,
+                render_empty_state(self.period, cx).into_any_element()
+            };
+            return notes
+                .append_to(column().child(hero).child(content))
+                .into_any_element();
+        }
+        let telemetry = render_telemetry_strip(&rows).into_any_element();
+        let chart = render_chart_card(
+            ChartParams {
+                points: &chart_points,
+                accent: self.display_theme().accent,
+                truncated,
+                is_hourly,
+                metric: self.metric,
+                chart_style: self.chart_style,
+                stack_by: self.stack_by,
+                provider_filter: self.provider_filter.as_deref(),
+                provider_count: distinct_providers.len(),
+                hovered_idx: self.hovered_chart_idx,
+                pinned_idx: self.pinned_baseline_idx,
+                selected_range: self.selected_range,
+                cursor_norm_x,
+                cursor_norm_y,
+                reveal_t,
+                plot_bounds: self.plot_bounds.clone(),
+            },
             cx,
         )
         .into_any_element();
-        (body, footer)
+
+        let heatmap_el = self.activity_heatmap(cx);
+        let token_mix = render_token_mix(&rows).into_any_element();
+        let providers = self.provider_strip(provider_shares, cx);
+        let models = render_models_section(
+            ModelsSectionParams {
+                rows: &rows,
+                assets: &self.assets,
+                show_provider_name: providers.is_some() && self.provider_filter.is_none(),
+                sort: self.model_sort,
+                expanded: &self.expanded_models,
+                now_ms,
+            },
+            cx,
+        )
+        .into_any_element();
+
+        let metrics = |column: gpui::Div| {
+            column
+                .child(hero)
+                .child(telemetry)
+                .child(chart)
+                .child(heatmap_el)
+        };
+        let details = |column: gpui::Div| notes.append_to(column.child(token_mix).child(models));
+        if self.layout == LayoutMode::Wide {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(12.))
+                .child(metrics(column().flex_1().min_w_0()))
+                .child(details(column().flex_1().min_w_0().children(providers)))
+                .into_any_element()
+        } else {
+            details(metrics(column().children(providers))).into_any_element()
+        }
+    }
+}
+
+struct UsageNotes {
+    notice: Option<AnyElement>,
+    rates_banner: Option<AnyElement>,
+    info_drawer: Option<AnyElement>,
+}
+
+impl UsageNotes {
+    fn append_to(self, column: gpui::Div) -> gpui::Div {
+        column
+            .children(self.notice)
+            .children(self.rates_banner)
+            .children(self.info_drawer)
     }
 }
 

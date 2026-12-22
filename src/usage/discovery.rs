@@ -303,227 +303,189 @@ pub(crate) fn collect_source(
             return;
         }
     }
+    let mut discovery = Discovery {
+        source,
+        provider,
+        files,
+        entries,
+        warnings,
+    };
     if source.store == SessionStore::Sqlite {
-        for db in crate::sources::databases(source.provider, &source.root) {
+        discovery.databases();
+    } else {
+        discovery.walk();
+    }
+}
+
+struct Discovery<'a> {
+    source: &'a SessionSource,
+    provider: &'a str,
+    files: &'a mut BTreeMap<(String, PathBuf), DiscoveredSource>,
+    entries: &'a mut usize,
+    warnings: &'a mut BTreeSet<String>,
+}
+
+impl Discovery<'_> {
+    fn count_entry(&mut self) -> bool {
+        *self.entries += 1;
+        if *self.entries <= MAX_ENTRIES {
+            return true;
+        }
+        self.warnings.insert(format!(
+            "Coverage traversal capped at {MAX_ENTRIES} directory entries."
+        ));
+        false
+    }
+
+    fn insert(&mut self, path: PathBuf, meta: fs::Metadata, sidecar: Option<PathBuf>) {
+        let (extra_bytes, extra_modified) =
+            sidecar.as_deref().map(sidecar_meta).unwrap_or_default();
+        self.files.insert(
+            (self.provider.to_owned(), path),
+            DiscoveredSource {
+                fingerprint: Fingerprint {
+                    bytes: meta.len(),
+                    modified: meta.modified().ok(),
+                    extra_bytes,
+                    extra_modified,
+                },
+                root: self.source.root.clone(),
+                store: self.source.store,
+            },
+        );
+    }
+
+    fn databases(&mut self) {
+        for db in crate::sources::databases(self.source.provider, &self.source.root) {
             if !db.is_file() {
                 continue;
             }
-            *entries += 1;
-            if *entries > MAX_ENTRIES {
-                warnings.insert(format!(
-                    "Coverage traversal capped at {MAX_ENTRIES} directory entries."
-                ));
+            if !self.count_entry() {
                 return;
             }
-            match fs::metadata(&db) {
-                Ok(meta) => {
-                    let mut wal = db.as_os_str().to_os_string();
-                    wal.push("-wal");
-                    let (extra_bytes, extra_modified) = sidecar_meta(Path::new(&wal));
-                    files.insert(
-                        (provider.to_owned(), db),
-                        DiscoveredSource {
-                            fingerprint: Fingerprint {
-                                bytes: meta.len(),
-                                modified: meta.modified().ok(),
-                                extra_bytes,
-                                extra_modified,
-                            },
-                            root: source.root.clone(),
-                            store: SessionStore::Sqlite,
-                        },
-                    );
-                }
-                Err(_) => {
-                    warnings.insert(format!(
-                        "{provider} database metadata could not be read; coverage is incomplete."
-                    ));
-                }
-            }
-        }
-        return;
-    }
-
-    let max_depth = if provider == "aider" {
-        AIDER_MAX_DIR_DEPTH
-    } else {
-        usize::MAX
-    };
-    let mut pending = vec![(source.root.clone(), 0usize)];
-    while let Some((directory, depth)) = pending.pop() {
-        // At max depth for Aider, probe `.aider.chat.history.md` directly with 1 stat
-        // instead of enumerating every source file inside every workspace subdirectory.
-        if provider == "aider" && depth == max_depth {
-            let candidate = directory.join(".aider.chat.history.md");
-            if let Ok(meta) = fs::metadata(&candidate)
-                && meta.is_file()
-            {
-                *entries += 1;
-                if *entries > MAX_ENTRIES {
-                    warnings.insert(format!(
-                        "Coverage traversal capped at {MAX_ENTRIES} directory entries."
-                    ));
-                    return;
-                }
-                files.insert(
-                    (provider.to_owned(), candidate),
-                    DiscoveredSource {
-                        fingerprint: Fingerprint {
-                            bytes: meta.len(),
-                            modified: meta.modified().ok(),
-                            extra_bytes: 0,
-                            extra_modified: None,
-                        },
-                        root: source.root.clone(),
-                        store: source.store,
-                    },
-                );
-            }
-            continue;
-        }
-        let children = match fs::read_dir(directory) {
-            Ok(children) => children,
-            Err(_) => {
-                warnings.insert(format!(
-                    "{provider} directories could not be read; coverage is incomplete."
-                ));
-                continue;
-            }
-        };
-        let limit = MAX_ENTRIES.saturating_sub(*entries) + 1;
-        let mut ordered = BTreeMap::new();
-        for entry in children {
-            match entry {
-                Ok(entry) => {
-                    ordered.insert(entry.path(), entry);
-                    if ordered.len() > limit {
-                        ordered.pop_last();
-                    }
-                }
-                Err(_) => {
-                    warnings.insert(format!(
-                        "{provider} directory entries could not be read; coverage is incomplete."
-                    ));
-                }
-            }
-        }
-        for child in ordered.into_values() {
-            *entries += 1;
-            if *entries > MAX_ENTRIES {
-                warnings.insert(format!(
-                    "Coverage traversal capped at {MAX_ENTRIES} directory entries."
-                ));
-                return;
-            }
-            let Ok(kind) = child.file_type() else {
-                warnings.insert(format!(
-                    "{provider} file metadata could not be read; coverage is incomplete."
+            let Ok(meta) = fs::metadata(&db) else {
+                self.warnings.insert(format!(
+                    "{} database metadata could not be read; coverage is incomplete.",
+                    self.provider
                 ));
                 continue;
             };
-            if kind.is_symlink() {
+            let mut wal = db.as_os_str().to_os_string();
+            wal.push("-wal");
+            self.insert(db, meta, Some(wal.into()));
+        }
+    }
+
+    fn children(&mut self, directory: PathBuf) -> BTreeMap<PathBuf, fs::DirEntry> {
+        let mut ordered = BTreeMap::new();
+        let Ok(children) = fs::read_dir(directory) else {
+            self.warnings.insert(format!(
+                "{} directories could not be read; coverage is incomplete.",
+                self.provider
+            ));
+            return ordered;
+        };
+        let remaining = MAX_ENTRIES.saturating_sub(*self.entries);
+        let limit_with_truncation_sentinel = remaining + 1;
+        for entry in children {
+            let Ok(entry) = entry else {
+                self.warnings.insert(format!(
+                    "{} directory entries could not be read; coverage is incomplete.",
+                    self.provider
+                ));
+                continue;
+            };
+            ordered.insert(entry.path(), entry);
+            if ordered.len() > limit_with_truncation_sentinel {
+                ordered.pop_last();
+            }
+        }
+        ordered
+    }
+
+    fn walk(&mut self) {
+        let provider = self.provider;
+        let mut pending = vec![(self.source.root.clone(), 0usize)];
+        while let Some((directory, depth)) = pending.pop() {
+            if provider == "aider" && depth == AIDER_MAX_DIR_DEPTH {
+                let path = directory.join(".aider.chat.history.md");
+                if let Ok(meta) = fs::metadata(&path)
+                    && meta.is_file()
+                {
+                    if !self.count_entry() {
+                        return;
+                    }
+                    self.insert(path, meta, None);
+                }
                 continue;
             }
-            let child_path = child.path();
-            if kind.is_dir() && depth < max_depth && !should_skip_dir(provider, &child_path) {
-                if matches!(provider, "antigravity" | "t3-code") {
-                    let is_sysgen = child_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case(".system_generated"));
-                    if is_sysgen {
-                        let candidate = child_path.join("logs").join("transcript.jsonl");
-                        if let Ok(meta) = fs::metadata(&candidate)
+            for (path, child) in self.children(directory) {
+                if !self.count_entry() {
+                    return;
+                }
+                let Ok(kind) = child.file_type() else {
+                    self.file_metadata_warning();
+                    continue;
+                };
+                if kind.is_symlink() {
+                    continue;
+                }
+                if kind.is_dir() && !should_skip_dir(provider, &path) {
+                    if let Some(transcript) = transcript_path(provider, &path, depth) {
+                        if let Ok(meta) = fs::metadata(&transcript)
                             && meta.is_file()
                         {
-                            files.insert(
-                                (provider.to_owned(), candidate),
-                                DiscoveredSource {
-                                    fingerprint: Fingerprint {
-                                        bytes: meta.len(),
-                                        modified: meta.modified().ok(),
-                                        extra_bytes: 0,
-                                        extra_modified: None,
-                                    },
-                                    root: source.root.clone(),
-                                    store: source.store,
-                                },
-                            );
+                            self.insert(transcript, meta, None);
                         }
+                    } else {
+                        pending.push((path, depth + 1));
+                    }
+                } else if kind.is_file() && is_matching_file(provider, &path, &self.source.root) {
+                    // Windows directory entries can carry stale sizes while a log writer is open.
+                    let Ok(meta) = fs::metadata(&path) else {
+                        self.file_metadata_warning();
                         continue;
-                    }
-                    // For standard Antigravity conversation folders under `brain/`, probe
-                    // `.system_generated/logs/transcript.jsonl` directly instead of calling
-                    // `read_dir` on thousands of artifact/step/media directories.
-                    if provider == "antigravity" && depth == 0 {
-                        let sysgen = child_path.join(".system_generated");
-                        if sysgen.is_dir() {
-                            let candidate = sysgen.join("logs").join("transcript.jsonl");
-                            if let Ok(meta) = fs::metadata(&candidate)
-                                && meta.is_file()
-                            {
-                                files.insert(
-                                    (provider.to_owned(), candidate),
-                                    DiscoveredSource {
-                                        fingerprint: Fingerprint {
-                                            bytes: meta.len(),
-                                            modified: meta.modified().ok(),
-                                            extra_bytes: 0,
-                                            extra_modified: None,
-                                        },
-                                        root: source.root.clone(),
-                                        store: source.store,
-                                    },
-                                );
-                            }
-                            continue;
-                        }
-                    }
-                }
-                pending.push((child_path, depth + 1));
-                continue;
-            }
-            if kind.is_file() && is_matching_file(provider, &child_path, &source.root) {
-                // Windows directory entries can carry stale sizes while a log writer is open.
-                match fs::metadata(&child_path) {
-                    Ok(meta) => {
-                        let (extra_bytes, extra_modified) = match provider {
-                            "cline" | "roo-code" => {
-                                sidecar_meta(&child_path.with_file_name("history_item.json"))
-                            }
-                            "factory-droid" => droid_log_path(&child_path)
-                                .map(|p| sidecar_meta(&p))
-                                .unwrap_or((0, None)),
-                            "gemini-cli" => child_path
-                                .parent()
-                                .and_then(|chats| chats.parent())
-                                .map(|proj_dir| sidecar_meta(&proj_dir.join(".project_root")))
-                                .unwrap_or((0, None)),
-                            _ => (0, None),
-                        };
-                        files.insert(
-                            (provider.to_owned(), child_path),
-                            DiscoveredSource {
-                                fingerprint: Fingerprint {
-                                    bytes: meta.len(),
-                                    modified: meta.modified().ok(),
-                                    extra_bytes,
-                                    extra_modified,
-                                },
-                                root: source.root.clone(),
-                                store: source.store,
-                            },
-                        );
-                    }
-                    Err(_) => {
-                        warnings.insert(format!(
-                            "{provider} file metadata could not be read; coverage is incomplete."
-                        ));
-                    }
+                    };
+                    let sidecar = match provider {
+                        "cline" | "roo-code" => Some(path.with_file_name("history_item.json")),
+                        "factory-droid" => droid_log_path(&path),
+                        "gemini-cli" => path
+                            .parent()
+                            .and_then(Path::parent)
+                            .map(|project| project.join(".project_root")),
+                        _ => None,
+                    };
+                    self.insert(path, meta, sidecar);
                 }
             }
         }
     }
+
+    fn file_metadata_warning(&mut self) {
+        self.warnings.insert(format!(
+            "{} file metadata could not be read; coverage is incomplete.",
+            self.provider
+        ));
+    }
+}
+
+fn transcript_path(provider: &str, path: &Path, depth: usize) -> Option<PathBuf> {
+    if !matches!(provider, "antigravity" | "t3-code") {
+        return None;
+    }
+    if path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(".system_generated"))
+    {
+        return Some(path.join("logs").join("transcript.jsonl"));
+    }
+    if provider == "antigravity" && depth == 0 {
+        let generated = path.join(".system_generated");
+        if generated.is_dir() {
+            return Some(generated.join("logs").join("transcript.jsonl"));
+        }
+    }
+    None
 }
 
 pub(crate) fn sidecar_meta(path: &Path) -> (u64, Option<SystemTime>) {

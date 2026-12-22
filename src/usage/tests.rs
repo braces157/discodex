@@ -833,7 +833,6 @@ fn deepseek_harness_zstd_frames_seed_filtering_turn_time_and_official_pricing() 
     assert_eq!(maxed.output_tokens, Some(100_000));
     assert_eq!(maxed.reasoning_tokens, Some(20_000));
     assert_eq!(maxed.task_time_ms, Some(5_000));
-    // 0.4M * 0.30 + 0.6M * 0.006 + 0.1M * 1.20 = 0.12 + 0.0036 + 0.12 = 0.2436
     assert!((maxed.estimated_cost_usd.unwrap() - 0.2436).abs() < 1e-12);
 
     let post = snap.rows.iter().find(|r| r.effort.is_empty()).unwrap();
@@ -865,7 +864,6 @@ fn deepseek_harness_tracks_model_selection_cwd_change_and_gateway_rates() {
     );
 
     let snap = f.scanner(Provider::DeepSeekHarness).scan();
-    // No empty-model ghost row because model/selection populated context before turn/start.
     assert_eq!(snap.rows.len(), 1);
     let row = &snap.rows[0];
     assert_eq!(row.model, "workbuddy-ai/deepseek-v4.1-flash-sg");
@@ -944,7 +942,6 @@ fn gemini_cli_json_and_jsonl_snapshots_normalize_thoughts_and_official_rates() {
     assert_eq!(flash.cached_input_tokens, Some(500_000));
     assert_eq!(flash.output_tokens, Some(100_000));
     assert_eq!(flash.reasoning_tokens, Some(20_000));
-    // 0.5M * 0.50 + 0.5M * 0.05 + 0.1M * 3.00 = 0.25 + 0.025 + 0.30 = 0.575
     assert!((flash.estimated_cost_usd.unwrap() - 0.575).abs() < 1e-12);
 
     let pro = snap
@@ -955,6 +952,126 @@ fn gemini_cli_json_and_jsonl_snapshots_normalize_thoughts_and_official_rates() {
     assert_eq!(pro.requests, 1);
     assert_eq!(pro.cached_input_tokens, Some(200));
     assert_eq!(pro.output_tokens, Some(200));
+}
+
+#[test]
+fn qwen_warns_only_when_the_selected_stream_drops_records() {
+    let f = Fixture::new();
+    let parse = |values: &[Value]| {
+        f.write("qwen.jsonl", values);
+        parsers::parse_qwen_file::<2>(&f.0.join("qwen.jsonl")).unwrap()
+    };
+    let fallback =
+        json!({"type":"assistant","sessionId":"s","usageMetadata":{"promptTokenCount":1}});
+    let telemetry = json!({"type":"system","subtype":"ui_telemetry","sessionId":"s",
+        "systemPayload":{"uiEvent":{"event.name":"qwen-code.api_response","input_token_count":2}}});
+    let mut values = vec![fallback.clone(), fallback.clone()];
+    let full = parse(&values);
+    assert_eq!(full.records.len(), 2);
+    assert!(full.warnings.is_empty());
+    values.push(fallback);
+    let capped = parse(&values);
+    assert_eq!(capped.records.len(), 2);
+    assert_eq!(capped.warnings.len(), 1);
+    assert!(
+        capped
+            .warnings
+            .contains("qwen-code metadata records capped at 2 per file; coverage is incomplete.")
+    );
+
+    values.push(telemetry.clone());
+    let preferred = parse(&values);
+    assert!(preferred.warnings.is_empty());
+    assert_eq!(preferred.records.len(), 1);
+    assert_eq!(preferred.records[0].sequence, 4);
+    values.extend([telemetry.clone(), telemetry]);
+    assert_eq!(parse(&values).warnings, capped.warnings);
+}
+
+#[test]
+fn copilot_caps_turns_and_combined_usage_in_task_first_order() {
+    let f = Fixture::new();
+    let parse = |values: &[Value]| {
+        f.write("events.jsonl", values);
+        parsers::parse_copilot_file::<2>(&f.0.join("events.jsonl")).unwrap()
+    };
+    let start = json!({"type":"assistant.turn_start","data":{"turnId":"t","model":"first"}});
+    let end = json!({"type":"assistant.turn_end","data":{"turnId":"t","model":"ignored"}});
+    let mut values = vec![
+        start.clone(),
+        json!({"type":"assistant.turn_end","ephemeral":true}),
+        end,
+    ];
+    let full = parse(&values);
+    assert!(full.warnings.is_empty());
+    assert_eq!(full.records.len(), 2);
+    assert_eq!(full.records[1].context.model, "first");
+    assert_eq!(full.records[1].sequence, 3);
+
+    values.push(start);
+    let overflow = parse(&values);
+    assert_eq!(overflow.records.len(), 2);
+    assert_eq!(overflow.warnings.len(), 1);
+    assert!(
+        overflow
+            .warnings
+            .contains("copilot-cli metadata records capped at 2 per file; coverage is incomplete.")
+    );
+    values.pop();
+    values.insert(
+        0,
+        json!({"type":"assistant.usage","data":{"inputTokens":1}}),
+    );
+    let combined = parse(&values);
+    assert_eq!(combined.warnings, overflow.warnings);
+    assert_eq!(combined.records.len(), 2);
+    assert_eq!(combined.records[0].sequence, 2);
+    assert_eq!(combined.records[1].sequence, 4);
+}
+
+#[test]
+fn copilot_prefers_assistant_usage_over_the_last_nonempty_checkpoint() {
+    let f = Fixture::new();
+    let parse = |values: &[Value]| {
+        f.write("events.jsonl", values);
+        parsers::parse_copilot_file::<1>(&f.0.join("events.jsonl")).unwrap()
+    };
+    let mut values = vec![
+        json!({"type":"session.usage_checkpoint","data":{"inputTokens":1}}),
+        json!({"type":"session.shutdown","data":{"modelMetrics":{"a":{"inputTokens":1},"b":{"inputTokens":2}}}}),
+        json!({"type":"session.shutdown","data":{"modelMetrics":{}}}),
+    ];
+    let fallback = parse(&values);
+    assert_eq!(fallback.warnings.len(), 1);
+    assert_eq!(fallback.records[0].sequence, 2);
+    assert!(
+        matches!(&fallback.records[0].kind, types::RecordKind::MessageUsage { id, .. } if id == "shutdown:0")
+    );
+    values.push(json!({"type":"assistant.usage","data":{"inputTokens":3}}));
+    values.push(json!({"type":"assistant.usage","data":{}}));
+    let preferred = parse(&values);
+    assert!(preferred.warnings.is_empty());
+    assert_eq!(preferred.records.len(), 1);
+    assert_eq!(preferred.records[0].sequence, 4);
+}
+
+#[test]
+fn zcode_projects_fall_back_to_workspace_path_when_cwd_is_null() {
+    let f = Fixture::new();
+    let db = f.0.join("db.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE sessions (id TEXT, cwd TEXT, workspace_path TEXT);")
+        .unwrap();
+    let project = f.0.join("Workspace");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    conn.execute(
+        "INSERT INTO sessions VALUES ('s', NULL, ?1)",
+        [project.to_str().unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+    let parsed = parse_source(&db, &f.0, "zcode", SessionStore::Sqlite).unwrap();
+    assert_eq!(parsed.session_projects["s"], "Workspace");
 }
 
 #[test]
@@ -1259,7 +1376,6 @@ fn factory_droid_copilot_junie_cline_roo_zed_crush_and_aider_parse_correctly() {
 #[test]
 fn cross_harness_official_pricing_custom_overrides_daily_by_provider_and_missing_dirs() {
     let f = Fixture::new();
-    // OpenCode uses official Claude model automatically, plus custom override for Gemini CLI.
     let db_path = f.0.join("opencode.db");
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     conn.execute_batch(
@@ -1464,7 +1580,6 @@ fn opencode_zero_v2_falls_back_to_usable_v1_and_qwen4_max_cache_write_prices() {
 
 #[test]
 fn crush_mixed_models_and_zed_undated_and_aider_cache_hit_and_overlong_lines() {
-    // Crush multi-model session leaves model unknown rather than attributing all tokens to the last model.
     let f_crush = Fixture::new();
     let crush_db = f_crush.0.join("crush.db");
     let cconn = rusqlite::Connection::open(&crush_db).unwrap();
@@ -1484,7 +1599,6 @@ fn crush_mixed_models_and_zed_undated_and_aider_cache_hit_and_overlong_lines() {
     assert_eq!(crush_snap.rows.len(), 1);
     assert_eq!(crush_snap.rows[0].model, "");
 
-    // Zed request_token_usage without per-request timestamps stays in All totals without distorting daily charts.
     let f_zed = Fixture::new();
     let zed_db = f_zed.0.join("threads.db");
     let zconn = rusqlite::Connection::open(&zed_db).unwrap();
@@ -1512,7 +1626,6 @@ fn crush_mixed_models_and_zed_undated_and_aider_cache_hit_and_overlong_lines() {
     assert_eq!(zed_snap.rows.len(), 1);
     assert!(zed_snap.daily.is_empty());
 
-    // Aider: cache hit before received, overlong malformed line ignored, and undated (daily empty).
     let f_aider = Fixture::new();
     let malformed = format!("> Tokens: {}\n", "foo,".repeat(200));
     f_aider.write_text(
@@ -1898,7 +2011,6 @@ fn cache_savings_computes_priced_and_effort_suffixed_models_and_keeps_unpriced_n
     let snap = scanner.scan();
 
     let priced = snap.rows.iter().find(|r| r.model == "gpt-5.4").unwrap();
-    // gpt-5.4: input 2.50, cached 0.25 -> diff 2.25/1M * 1M cached = $2.25
     assert!((priced.cache_savings_usd.unwrap() - 2.25).abs() < 1e-6);
 
     let suffixed = snap
@@ -1906,7 +2018,6 @@ fn cache_savings_computes_priced_and_effort_suffixed_models_and_keeps_unpriced_n
         .iter()
         .find(|r| r.model == "gemini-4-neon-medium")
         .unwrap();
-    // gemini-4-neon: input 3.00, cached 0.15 -> diff 2.85/1M * 1M cached = $2.85
     assert!((suffixed.cache_savings_usd.unwrap() - 2.85).abs() < 1e-6);
 
     let unpriced = snap
@@ -1949,7 +2060,6 @@ fn hourly_and_weekday_hour_aggregate_across_local_buckets_and_providers() {
     assert_eq!(h9.requests, 1);
 
     let h14 = snap.hourly.iter().find(|h| h.hour == 14).unwrap();
-    // Cumulative delta: 2_500 - 1_000 = 1_500 in, 700 - 200 = 500 out
     assert_eq!(h14.input_tokens, Some(1_500));
     assert_eq!(h14.output_tokens, Some(500));
     assert_eq!(h14.requests, 1);
@@ -1996,15 +2106,11 @@ fn zcode_sqlite_parses_tokens_cache_savings_task_time_and_official_glm_pricing()
     )
     .unwrap();
     let ts = 1_795_920_000_000_i64;
-    // 1,000,000 inclusive input (800,000 cached + 100,000 cache-write + 100,000 uncached)
-    // + 100,000 output on GLM-5.3-Flash:
-    // Cost = 0.1 * 0.15 + 0.1 * 0.15 + 0.8 * 0.03 + 0.1 * 0.50 = 0.015 + 0.015 + 0.024 + 0.050 = $0.104
     conn.execute(
         "INSERT INTO model_usage VALUES ('req-1', 's1', 'GLM-5.3-Flash', 'max', 'completed', ?1, ?2, 1000000, 100000, 0, 100000, 800000)",
         [ts, ts + 10_000],
     )
     .unwrap();
-    // Zero-token cancelled row must be ignored.
     conn.execute(
         "INSERT INTO model_usage VALUES ('req-2', 's1', 'GLM-5.3-Flash', 'max', 'cancelled', ?1, ?2, 0, 0, 0, 0, 0)",
         [ts + 11_000, ts + 12_000],
@@ -2150,7 +2256,6 @@ fn sqlite_store_hydrates_without_disk_reparse_and_never_stores_raw_paths() {
     assert_eq!(bundle1.all.sessions[0].project, "Discodex");
     assert!(!bundle1.all.sessions[0].archived);
 
-    // Cold-start a brand-new scanner pointed at the same rates/db directory.
     let mut second = fixture.scanner(Provider::Codex);
     let bundle2 = second.scan_all_periods();
     assert_eq!(
@@ -2168,7 +2273,6 @@ fn sqlite_store_hydrates_without_disk_reparse_and_never_stores_raw_paths() {
     );
     assert_eq!(bundle2.all.projects[0].project, "Discodex");
 
-    // Privacy invariant: raw absolute path must never appear anywhere in discodex.db.
     let db_bytes = fs::read(second.db_path()).expect("read discodex.db");
     let db_lossy = String::from_utf8_lossy(&db_bytes);
     assert!(
@@ -2245,7 +2349,6 @@ fn save_snapshot_retains_deleted_logs_without_double_counting_live_and_purge_cle
     assert_eq!(live.all.rows[0].input_tokens, Some(1_000));
     assert_eq!(live.all.archive.saved_sessions, 0);
 
-    // Save snapshot while live: totals MUST NOT double-count!
     let saved = scanner.save_snapshot().expect("save snapshot");
     assert_eq!(saved.all.rows[0].input_tokens, Some(1_000));
     assert_eq!(saved.all.sessions.len(), 1);
@@ -2253,7 +2356,6 @@ fn save_snapshot_retains_deleted_logs_without_double_counting_live_and_purge_cle
     assert_eq!(saved.all.archive.saved_sessions, 1);
     assert_eq!(saved.all.archive.saved_only_sessions, 0);
 
-    // Delete the upstream log file: archived session survives!
     fs::remove_file(fixture.0.join("rollout-a.jsonl")).unwrap();
     let after_delete = scanner.scan_all_periods();
     assert_eq!(after_delete.all.rows.len(), 1);
@@ -2264,7 +2366,6 @@ fn save_snapshot_retains_deleted_logs_without_double_counting_live_and_purge_cle
     assert_eq!(after_delete.all.archive.saved_only_sessions, 1);
     assert_eq!(after_delete.all.projects[0].project, "MyApp");
 
-    // Purge archive: deleted log disappears completely.
     let purged = scanner.purge_archive().expect("purge archive");
     assert!(purged.all.rows.is_empty());
     assert!(purged.all.sessions.is_empty());
@@ -2404,7 +2505,6 @@ fn claude_resumed_session_deduplicates_against_archived_original_and_zcode_singu
     let mut scanner = fixture.scanner(Provider::ClaudeCode);
     scanner.save_snapshot().expect("save original claude");
 
-    // Rotate original and create a resumed session containing the exact same (msg, req) ID.
     fs::remove_file(fixture.0.join("orig.jsonl")).unwrap();
     fixture.write(
         "resumed.jsonl",
@@ -2428,7 +2528,6 @@ fn claude_resumed_session_deduplicates_against_archived_original_and_zcode_singu
     );
     assert_eq!(snap.rows[0].input_tokens, Some(300));
 
-    // ZCode singular `session` table project attribution.
     let zf = Fixture::new();
     let repo = zf.0.join("ZRepo");
     fs::create_dir_all(repo.join(".git")).unwrap();
@@ -2572,7 +2671,6 @@ fn codex_forked_subagent_preserves_fork_boundary_and_falls_back_to_parent_cwd() 
             "cwd": cwd
         }
     });
-    // Pre-fork inherited record must become a baseline, not counted usage, even after line 2.
     let inherited_pre_fork = total("2026-12-13T12:41:50.000Z", 500_000, 500);
     let post_fork = total("2026-12-13T12:42:40.000Z", 520_000, 540);
     f.write(
@@ -2835,7 +2933,6 @@ fn codex_prefilter_skips_response_items_and_preserves_usage_and_malformed_warnin
     let f = Fixture::new();
     let path = f.0.join("rollout-prefilter.jsonl");
     let mut file = fs::File::create(&path).unwrap();
-    // Standard Codex timestamp-first response_item (including text that mentions token_count)
     writeln!(
         file,
         r#"{{"timestamp":"2026-12-19T01:00:00Z","type":"session_meta","payload":{{"id":"sess-pre","timestamp":"2026-12-19T01:00:00Z"}}}}"#
@@ -2858,7 +2955,6 @@ fn codex_prefilter_skips_response_items_and_preserves_usage_and_malformed_warnin
     .unwrap();
     // Alphabetical key ordering (as produced by serde_json::json!) still matches
     writeln!(file, "{}", total("2026-12-19T01:00:04Z", 12_000, 345)).unwrap();
-    // Truncated trailing write must still trigger malformed warning
     writeln!(
         file,
         r#"{{"timestamp":"2026-12-19T01:00:05Z","type":"event_msg""#

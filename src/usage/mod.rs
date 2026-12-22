@@ -262,17 +262,17 @@ impl UsageScanner {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn scan(&mut self) -> UsageSnapshot {
         self.scan_period(UsagePeriod::All)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn scan_period(&mut self, period: UsagePeriod) -> UsageSnapshot {
         self.scan_at(period, now_ms())
     }
@@ -284,7 +284,7 @@ impl UsageScanner {
     }
 
     /// Scans all four usage periods in a single pass, aborting early if `cancel` is set.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn scan_all_periods_cancellable(&mut self, cancel: &AtomicBool) -> Option<UsageBundle> {
         self.scan_all_periods_at(now_ms(), Some(cancel))
     }
@@ -369,7 +369,7 @@ impl UsageScanner {
         Ok(self.store.as_mut().expect("store initialized"))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn scan_at(&mut self, period: UsagePeriod, refreshed_at_ms: i64) -> UsageSnapshot {
         let prepared = self
             .prepare_scan(None)
@@ -384,16 +384,7 @@ impl UsageScanner {
             last_saved_at_ms,
             archive_revision,
         };
-        aggregate_period(
-            &sessions,
-            period,
-            refreshed_at_ms,
-            prepared.scanned_files,
-            &prepared.pricing_checked_at,
-            &prepared.rates,
-            prepared.base_warnings,
-            archive,
-        )
+        aggregate_period(&sessions, period, refreshed_at_ms, &prepared, archive)
     }
 
     fn scan_all_periods_at(
@@ -520,9 +511,6 @@ impl UsageScanner {
             base_warnings.insert(format!("Coverage capped at {MAX_FILES} most recent files."));
         }
 
-        // Hydrate matching sources lazily in newest-first candidate order after byte/cancellation
-        // checks so scan limits and cancellation stop SQLite decoding immediately without starving
-        // recent sessions or later providers.
         let candidates: Vec<_> = ordered_candidates(files)
             .into_iter()
             .take(MAX_FILES)
@@ -657,34 +645,15 @@ fn build_bundle(
     archive: &ArchiveStatus,
     cancel: Option<&AtomicBool>,
 ) -> Option<UsageBundle> {
-    let periods = [
-        UsagePeriod::Last24h,
-        UsagePeriod::Week,
-        UsagePeriod::Month,
-        UsagePeriod::All,
-    ];
-    let mut snapshots = Vec::with_capacity(periods.len());
-    for period in periods {
-        if is_cancelled(cancel) {
-            return None;
-        }
-        snapshots.push(aggregate_period(
-            sessions,
-            period,
-            refreshed_at_ms,
-            prepared.scanned_files,
-            &prepared.pricing_checked_at,
-            &prepared.rates,
-            prepared.base_warnings.clone(),
-            archive.clone(),
-        ));
-    }
-    let mut iter = snapshots.into_iter();
+    let snapshot = |period| {
+        (!is_cancelled(cancel))
+            .then(|| aggregate_period(sessions, period, refreshed_at_ms, prepared, archive.clone()))
+    };
     Some(UsageBundle {
-        last_24h: iter.next().unwrap_or_default(),
-        week: iter.next().unwrap_or_default(),
-        month: iter.next().unwrap_or_default(),
-        all: iter.next().unwrap_or_default(),
+        last_24h: snapshot(UsagePeriod::Last24h)?,
+        week: snapshot(UsagePeriod::Week)?,
+        month: snapshot(UsagePeriod::Month)?,
+        all: snapshot(UsagePeriod::All)?,
         sources_fingerprint: prepared.sources_fingerprint.clone(),
     })
 }

@@ -4,7 +4,7 @@ use gpui::{
 };
 
 use super::{
-    chart_canvas::{PlotCanvasSpec, paint_dashed_hline},
+    chart_canvas::{Plot, paint_dashed_hline},
     chart_math::{
         CubicSegment, ease_out_quart, last_known_index, monotone_cubic_segments, peak_index,
         sample_segments_y,
@@ -13,7 +13,6 @@ use super::{
     theme::{ACCENT_AMBER, ACCENT_ERR, ACCENT_POS, BG_RECESSED, with_alpha},
 };
 
-/// Visual styling for a clean, flat shadcn/Apple monotone curve.
 #[derive(Clone, Copy, Debug)]
 pub struct CurveStyle {
     pub color: u32,
@@ -22,7 +21,6 @@ pub struct CurveStyle {
     pub dim_factor: f32,
 }
 
-/// Paints a crisp 4× MSAA monotone cubic curve with flat translucent fill and clean solid stroke.
 /// Each overlapping path is isolated in its own `paint_layer` for artifact-free DX11 compositing.
 pub fn paint_monotone_area_and_stroke(
     clip_bounds: Bounds<Pixels>,
@@ -91,19 +89,15 @@ fn paint_cubic_stroke(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn paint_area_series(
-    origin: Point<Pixels>,
-    w: f32,
-    h: f32,
-    base_y: Pixels,
-    slot_w: f32,
-    spec: &PlotCanvasSpec,
-    pinned_val: Option<f64>,
-    x_for: &impl Fn(usize) -> Pixels,
-    y_for: &impl Fn(f64) -> Pixels,
-    window: &mut Window,
-) {
+pub(super) fn paint_area_series(plot: &Plot<'_>, window: &mut Window) {
+    let Plot {
+        spec,
+        origin,
+        w,
+        h,
+        pinned_val,
+        ..
+    } = *plot;
     let reveal_w = (w * ease_out_quart(spec.reveal_t)).max(1.0);
     let clip_bounds = Bounds::new(origin, size(px(reveal_w), px(h)));
 
@@ -114,31 +108,23 @@ pub fn paint_area_series(
         |window| {
             window.paint_layer(clip_bounds, |window| {
                 if !spec.area_layers.is_empty() && pinned_val.is_none() {
-                    paint_multi_series_area(
-                        origin, reveal_w, h, base_y, spec, x_for, y_for, window,
-                    );
+                    paint_multi_series_area(plot, reveal_w, window);
                 } else {
-                    paint_single_area_series(
-                        origin, w, reveal_w, h, base_y, slot_w, spec, pinned_val, x_for, y_for,
-                        window,
-                    );
+                    paint_single_area_series(plot, reveal_w, window);
                 }
             });
         },
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_multi_series_area(
-    origin: Point<Pixels>,
-    w: f32,
-    h: f32,
-    base_y: Pixels,
-    spec: &PlotCanvasSpec,
-    x_for: &impl Fn(usize) -> Pixels,
-    y_for: &impl Fn(f64) -> Pixels,
-    window: &mut Window,
-) {
+fn paint_multi_series_area(plot: &Plot<'_>, w: f32, window: &mut Window) {
+    let Plot {
+        spec,
+        origin,
+        h,
+        base_y,
+        ..
+    } = *plot;
     let paint_layers = |clip: Bounds<Pixels>, dim_factor: f32, window: &mut Window| {
         let dot_alpha = ((255.0 * dim_factor).clamp(0.0, 255.0)) as u8;
         window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
@@ -148,7 +134,7 @@ fn paint_multi_series_area(
                     if run.len() >= 2 {
                         let pts: Vec<Point<Pixels>> = run
                             .iter()
-                            .map(|&(i, v)| point(x_for(i), y_for(v)))
+                            .map(|&(i, v)| point(plot.x(i), plot.y(v)))
                             .collect();
                         paint_monotone_area_and_stroke(
                             clip,
@@ -163,8 +149,8 @@ fn paint_multi_series_area(
                             window,
                         );
                     } else if let Some(&(idx, v)) = run.first() {
-                        let x = x_for(idx);
-                        let y = y_for(v);
+                        let x = plot.x(idx);
+                        let y = plot.y(v);
                         let mut dot = fill(
                             Bounds::new(point(x - px(2.6), y - px(2.6)), size(px(5.2), px(5.2))),
                             rgba(with_alpha(layer.color, dot_alpha)),
@@ -181,8 +167,8 @@ fn paint_multi_series_area(
     if let Some((a, b)) = spec.selected_range {
         let lo = a.min(b);
         let hi = a.max(b);
-        let x_lo = f32::from(x_for(lo) - origin.x).clamp(0.0, w);
-        let x_hi = f32::from(x_for(hi) - origin.x).clamp(x_lo, w);
+        let x_lo = f32::from(plot.x(lo) - origin.x).clamp(0.0, w);
+        let x_hi = f32::from(plot.x(hi) - origin.x).clamp(x_lo, w);
         paint_layers(full_clip, 0.28, window);
         let range_clip = Bounds::new(
             point(origin.x + px(x_lo), origin.y),
@@ -193,7 +179,7 @@ fn paint_multi_series_area(
         let split_x = spec
             .cursor_norm_x
             .map(|nx| (nx.clamp(0.0, 1.0) * w).clamp(1.0, w))
-            .unwrap_or_else(|| f32::from(x_for(h_idx) - origin.x).clamp(1.0, w));
+            .unwrap_or_else(|| f32::from(plot.x(h_idx) - origin.x).clamp(1.0, w));
         let left_clip = Bounds::new(origin, size(px(split_x), px(h)));
         let right_clip = Bounds::new(
             point(origin.x + px(split_x), origin.y),
@@ -202,10 +188,10 @@ fn paint_multi_series_area(
         paint_layers(left_clip, 1.0, window);
         paint_layers(right_clip, 0.28, window);
 
-        let x = x_for(h_idx);
+        let x = plot.x(h_idx);
         for layer in &spec.area_layers {
             if let Some(Some(v)) = layer.values.get(h_idx) {
-                let y = y_for(*v);
+                let y = plot.y(*v);
                 for (r, bg) in [
                     (4.4_f32, rgba((BG_RECESSED << 8) | 0xFF)),
                     (2.8, rgba((layer.color << 8) | 0xFF)),
@@ -224,34 +210,31 @@ fn paint_multi_series_area(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_single_area_series(
-    origin: Point<Pixels>,
-    full_w: f32,
-    reveal_w: f32,
-    h: f32,
-    base_y: Pixels,
-    slot_w: f32,
-    spec: &PlotCanvasSpec,
-    pinned_val: Option<f64>,
-    x_for: &impl Fn(usize) -> Pixels,
-    y_for: &impl Fn(f64) -> Pixels,
-    window: &mut Window,
-) {
+fn paint_single_area_series(plot: &Plot<'_>, reveal_w: f32, window: &mut Window) {
+    let Plot {
+        spec,
+        origin,
+        w: full_w,
+        h,
+        base_y,
+        slot_w,
+        pinned_val,
+        ..
+    } = *plot;
     let n = spec.values.len();
     let runs = contiguous_known_runs(&spec.values);
     let mut isolated_known = vec![false; n];
     let pin_split = spec
         .pinned_idx
         .zip(pinned_val)
-        .map(|(idx, val)| (x_for(idx), y_for(val)));
+        .map(|(idx, val)| (plot.x(idx), plot.y(val)));
 
     let paint_runs = |clip: Bounds<Pixels>, dim_factor: f32, window: &mut Window| {
         for run in &runs {
             if run.len() >= 2 {
                 let pts: Vec<Point<Pixels>> = run
                     .iter()
-                    .map(|&(i, v)| point(x_for(i), y_for(v)))
+                    .map(|&(i, v)| point(plot.x(i), plot.y(v)))
                     .collect();
                 paint_monotone_area_and_stroke(
                     clip,
@@ -283,7 +266,7 @@ fn paint_single_area_series(
             if run.len() >= 2 {
                 let pts: Vec<Point<Pixels>> = run
                     .iter()
-                    .map(|&(i, v)| point(x_for(i), y_for(v)))
+                    .map(|&(i, v)| point(plot.x(i), plot.y(v)))
                     .collect();
                 paint_baseline_split_curve(full_clip, &pts, pin_x, pin_y, base_y, window);
             }
@@ -291,8 +274,8 @@ fn paint_single_area_series(
     } else if let Some((a, b)) = spec.selected_range {
         let lo = a.min(b);
         let hi = a.max(b);
-        let x_lo = f32::from(x_for(lo) - origin.x).clamp(0.0, reveal_w);
-        let x_hi = f32::from(x_for(hi) - origin.x).clamp(x_lo, reveal_w);
+        let x_lo = f32::from(plot.x(lo) - origin.x).clamp(0.0, reveal_w);
+        let x_hi = f32::from(plot.x(hi) - origin.x).clamp(x_lo, reveal_w);
         paint_runs(full_clip, 0.25, window);
         let range_clip = Bounds::new(
             point(origin.x + px(x_lo), origin.y),
@@ -303,7 +286,7 @@ fn paint_single_area_series(
         let split_x = spec
             .cursor_norm_x
             .map(|nx| (nx.clamp(0.0, 1.0) * full_w).clamp(1.0, reveal_w))
-            .unwrap_or_else(|| f32::from(x_for(h_idx) - origin.x).clamp(1.0, reveal_w));
+            .unwrap_or_else(|| f32::from(plot.x(h_idx) - origin.x).clamp(1.0, reveal_w));
         let left_clip = Bounds::new(origin, size(px(split_x), px(h)));
         let right_clip = Bounds::new(
             point(origin.x + px(split_x), origin.y),
@@ -318,7 +301,7 @@ fn paint_single_area_series(
     let peak_idx = peak_index(&spec.values);
     let last_idx = last_known_index(&spec.values);
     for (i, val) in spec.values.iter().enumerate() {
-        let x = x_for(i);
+        let x = plot.x(i);
         let is_hovered = spec.hovered_idx == Some(i);
         let is_pinned = spec.pinned_idx == Some(i);
         match *val {
@@ -326,18 +309,8 @@ fn paint_single_area_series(
                 if is_hovered || is_pinned {
                     continue;
                 }
-                let y = y_for(v);
-                let dot_color = if let Some(pv) = pinned_val {
-                    if spec.pinned_idx.is_some_and(|pi| i < pi) {
-                        0x71717A
-                    } else if v >= pv {
-                        ACCENT_POS
-                    } else {
-                        ACCENT_ERR
-                    }
-                } else {
-                    spec.metric_color
-                };
+                let y = plot.y(v);
+                let dot_color = plot.dot_color(i, v);
 
                 if last_idx == Some(i)
                     && spec.hovered_idx.is_none()

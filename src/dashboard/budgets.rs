@@ -220,21 +220,6 @@ pub fn render_budgets_view(
     let (week_spend, week_partial) = period_spend(params.bundle, BudgetSlot::Weekly);
     let (month_spend, month_partial) = period_spend(params.bundle, BudgetSlot::Monthly);
 
-    let projected_30d = (week_spend / 7.0) * 30.0;
-    let total_sub_cost: f64 = params.subscriptions.iter().map(|s| s.monthly_usd).sum();
-    let mut counted_providers = std::collections::HashSet::new();
-    let total_sub_value: f64 = params
-        .subscriptions
-        .iter()
-        .filter(|s| counted_providers.insert(s.provider.as_str()))
-        .map(|s| provider_month_value(params.bundle, &s.provider))
-        .sum();
-    let portfolio_roi = if total_sub_cost > 0.0 {
-        Some(total_sub_value / total_sub_cost)
-    } else {
-        None
-    };
-
     let gauges = div()
         .flex()
         .gap(px(10.))
@@ -266,7 +251,34 @@ pub fn render_budgets_view(
             cx,
         ));
 
-    let forecast_card = div()
+    let forecast_card = forecast(&params, week_spend);
+    let subs_card = subscriptions(&params, cx);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(gauges)
+        .child(forecast_card)
+        .child(subs_card)
+}
+
+fn forecast(params: &BudgetsViewParams<'_>, week_spend: f64) -> gpui::Div {
+    let projected_30d = (week_spend / 7.0) * 30.0;
+    let total_sub_cost: f64 = params.subscriptions.iter().map(|s| s.monthly_usd).sum();
+    let mut counted_providers = std::collections::HashSet::new();
+    let total_sub_value: f64 = params
+        .subscriptions
+        .iter()
+        .filter(|s| counted_providers.insert(s.provider.as_str()))
+        .map(|s| provider_month_value(params.bundle, &s.provider))
+        .sum();
+    let portfolio_roi = if total_sub_cost > 0.0 {
+        Some(total_sub_value / total_sub_cost)
+    } else {
+        None
+    };
+
+    div()
         .bg(rgb(BG_SURFACE))
         .border_1()
         .border_color(rgba(BORDER_SUBTLE))
@@ -327,8 +339,10 @@ pub fn render_budgets_view(
                             None => "Add a plan below".to_owned(),
                         }),
                 ),
-        );
+        )
+}
 
+fn subscriptions(params: &BudgetsViewParams<'_>, cx: &mut Context<Dashboard>) -> gpui::Div {
     let presets: [(&str, &str, &str, f64); 4] = [
         (
             "preset-antigravity",
@@ -361,129 +375,12 @@ pub fn render_budgets_view(
         }
     }
 
-    let mut sub_rows = Vec::with_capacity(params.subscriptions.len());
-    for (idx, sub) in params.subscriptions.iter().enumerate() {
-        let api_val = provider_month_value(params.bundle, &sub.provider);
-        let roi = if sub.monthly_usd > 0.0 {
-            api_val / sub.monthly_usd
-        } else {
-            0.0
-        };
-        let net = api_val - sub.monthly_usd;
-        let roi_color = if roi >= 1.0 { ACCENT_POS } else { ACCENT_AMBER };
-        let icon = params.assets.provider_icon(&sub.provider);
-        let net_label = if net >= 0.0 {
-            format!("+{} net value", money(net))
-        } else {
-            format!("-{} under sub", money(-net))
-        };
-
-        sub_rows.push(
-            div()
-                .border_t_1()
-                .border_color(rgba(BORDER_SUBTLE))
-                .px(px(12.))
-                .py(px(10.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(9.))
-                        .when_some(icon, |row, src| {
-                            row.child(
-                                img(src)
-                                    .size(px(18.))
-                                    .rounded(px(4.))
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(TEXT_PRIMARY))
-                                        .truncate()
-                                        .child(sub.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(TEXT_MUTED))
-                                        .truncate()
-                                        .child(format!(
-                                            "{} · {}/mo · {} API value (30d)",
-                                            provider_display(&sub.provider),
-                                            money(sub.monthly_usd),
-                                            money(api_val),
-                                        )),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .items_end()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(roi_color))
-                                        .child(format!("{roi:.1}x ROI")),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(10.))
-                                        .text_color(rgb(TEXT_SECONDARY))
-                                        .child(net_label),
-                                ),
-                        )
-                        .child({
-                            let remove_plan = sub.clone();
-                            div()
-                                .id(("remove-sub", idx))
-                                .size(px(24.))
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family(FONT_ICON)
-                                .text_size(px(10.))
-                                .text_color(rgb(TEXT_MUTED))
-                                .hover(|s| s.bg(rgba(BG_HOVER)).text_color(rgb(ACCENT_ERR)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.act(Action::RemoveSubscription(remove_plan.clone()), cx);
-                                }))
-                                .child("\u{E711}")
-                        }),
-                ),
-        );
-    }
-
-    let subs_card = div()
+    let sub_rows = params
+        .subscriptions
+        .iter()
+        .enumerate()
+        .map(|(idx, sub)| subscription_row(idx, sub, params, cx));
+    div()
         .bg(rgb(BG_SURFACE))
         .border_1()
         .border_color(rgba(BORDER_SUBTLE))
@@ -549,13 +446,129 @@ pub fn render_budgets_view(
                     )
                     .children(preset_chips),
             )
-        });
+        })
+}
+
+fn subscription_row(
+    idx: usize,
+    sub: &SubscriptionPlan,
+    params: &BudgetsViewParams<'_>,
+    cx: &mut Context<Dashboard>,
+) -> gpui::Div {
+    let api_val = provider_month_value(params.bundle, &sub.provider);
+    let roi = if sub.monthly_usd > 0.0 {
+        api_val / sub.monthly_usd
+    } else {
+        0.0
+    };
+    let net = api_val - sub.monthly_usd;
+    let roi_color = if roi >= 1.0 { ACCENT_POS } else { ACCENT_AMBER };
+    let icon = params.assets.provider_icon(&sub.provider);
+    let net_label = if net >= 0.0 {
+        format!("+{} net value", money(net))
+    } else {
+        format!("-{} under sub", money(-net))
+    };
 
     div()
+        .border_t_1()
+        .border_color(rgba(BORDER_SUBTLE))
+        .px(px(12.))
+        .py(px(10.))
         .flex()
-        .flex_col()
+        .items_center()
+        .justify_between()
         .gap(px(10.))
-        .child(gauges)
-        .child(forecast_card)
-        .child(subs_card)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .when_some(icon, |row, src| {
+                    row.child(
+                        img(src)
+                            .size(px(18.))
+                            .rounded(px(4.))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .truncate()
+                                .child(sub.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .text_color(rgb(TEXT_MUTED))
+                                .truncate()
+                                .child(format!(
+                                    "{} · {}/mo · {} API value (30d)",
+                                    provider_display(&sub.provider),
+                                    money(sub.monthly_usd),
+                                    money(api_val),
+                                )),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(roi_color))
+                                .child(format!("{roi:.1}x ROI")),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.))
+                                .text_color(rgb(TEXT_SECONDARY))
+                                .child(net_label),
+                        ),
+                )
+                .child({
+                    let remove_plan = sub.clone();
+                    div()
+                        .id(("remove-sub", idx))
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family(FONT_ICON)
+                        .text_size(px(10.))
+                        .text_color(rgb(TEXT_MUTED))
+                        .hover(|s| s.bg(rgba(BG_HOVER)).text_color(rgb(ACCENT_ERR)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.act(Action::RemoveSubscription(remove_plan.clone()), cx);
+                        }))
+                        .child("\u{E711}")
+                }),
+        )
 }

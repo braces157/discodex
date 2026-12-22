@@ -16,10 +16,8 @@
 //! never forwarded, and a record shape that is not known yields no event at
 //! all instead of a guess.
 //!
-//! The adapter is stateless: it is called once per line and never counts
-//! records, so the "first record of the file" proxy of the research report
-//! cannot be used here. A new user turn is detected from the transcript
-//! record instead.
+//! Only transcript records establish a new turn. The first line of a
+//! partially read log can belong to an existing turn.
 
 use chrono::DateTime;
 use serde_json::Value;
@@ -50,11 +48,6 @@ pub fn parse_line(line: &str) -> Vec<ParsedEvent> {
     }
 }
 
-/// The kind of a record.
-///
-/// Amp writes the server message kind into the flattened `type` property.
-/// `kind` is accepted as an alias so that a renamed field degrades to "no
-/// activity" instead of to a wrong presence.
 fn record_kind(value: &Value) -> Option<&str> {
     value
         .get("type")
@@ -62,12 +55,7 @@ fn record_kind(value: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// A server tool lease: a tool of the agent is running.
-///
-/// The log keeps the tool name but not the arguments, so the activity has no
-/// file and no language. A lease that the CLI sent to the server is not a
-/// running tool and is ignored, and a tool name that is not a plain name is
-/// dropped instead of being classified.
+/// Only server leases indicate a running tool. Amp redacts the arguments.
 fn tool_lease_events(value: &Value) -> Vec<ParsedEvent> {
     if let Some(direction) = value.get("direction").and_then(Value::as_str)
         && direction != "receive"
@@ -86,7 +74,6 @@ fn tool_lease_events(value: &Value) -> Vec<ParsedEvent> {
         ParsedEvent::ToolStarted {
             activity: ToolActivity {
                 label: label.to_string(),
-                // Amp redacts the tool arguments, so no file is known.
                 file: None,
                 language: None,
             },
@@ -95,10 +82,6 @@ fn tool_lease_events(value: &Value) -> Vec<ParsedEvent> {
     ]
 }
 
-/// An assistant delta while the model is generating.
-///
-/// The delta text is never part of the redacted log, so the reasoning stays
-/// empty.
 fn delta_events(value: &Value) -> Vec<ParsedEvent> {
     let role = value.get("role").and_then(Value::as_str);
     let state = value.get("state").and_then(Value::as_str);
@@ -108,11 +91,7 @@ fn delta_events(value: &Value) -> Vec<ParsedEvent> {
     Vec::new()
 }
 
-/// A new message in the thread transcript.
-///
-/// A user message is a new user turn and starts the elapsed timer. A user
-/// message that carries a tool result is the answer of a tool and not a turn
-/// of the user, so it does not start a task.
+/// Amp also uses the user role for tool results, which continue the current turn.
 fn message_added_events(value: &Value) -> Vec<ParsedEvent> {
     if value.get("role").and_then(Value::as_str) != Some("user") {
         return Vec::new();
@@ -121,7 +100,7 @@ fn message_added_events(value: &Value) -> Vec<ParsedEvent> {
         return Vec::new();
     }
     vec![ParsedEvent::TaskStarted {
-        started_at_ms: record_timestamp_ms(value).unwrap_or_else(current_time_ms),
+        started_at_ms: record_timestamp_ms(value).unwrap_or_else(crate::now_ms),
     }]
 }
 
@@ -147,24 +126,12 @@ fn record_timestamp_ms(value: &Value) -> Option<i64> {
         .map(|time| time.timestamp_millis())
 }
 
-/// Whether a tool name is a plain name that may be classified.
-///
-/// Only `[A-Za-z0-9._-]` and at most 64 characters are allowed, so a name
-/// that carries a path, a space or control characters is dropped.
 fn is_safe_tool_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_TOOL_NAME_LEN
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }
 
 #[cfg(test)]
@@ -194,8 +161,6 @@ mod tests {
             ]
         );
 
-        // The wire names of Amp are mapped by the shared classifier, the tool
-        // name is never used as a label of its own.
         for (tool, label) in [
             ("Read", "Reading project files"),
             ("edit_file", "Editing files"),

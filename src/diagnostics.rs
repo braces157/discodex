@@ -1,4 +1,8 @@
-use std::{collections::HashMap, fmt::Write, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fmt::Write,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     config::AppConfig,
@@ -101,19 +105,7 @@ impl DiagnosticSnapshot<'_> {
                 };
                 let accessible = candidates
                     .iter()
-                    .filter(|path| {
-                        if source.store == SessionStore::Sqlite {
-                            sources::open_database(path)
-                                .and_then(|connection| {
-                                    connection.query_row("PRAGMA schema_version", [], |row| {
-                                        row.get::<_, i64>(0)
-                                    })
-                                })
-                                .is_ok()
-                        } else {
-                            std::fs::File::open(path).is_ok()
-                        }
-                    })
+                    .filter(|path| is_readable(path, source.store))
                     .count();
                 let _ = writeln!(
                     report,
@@ -165,6 +157,17 @@ impl DiagnosticSnapshot<'_> {
         }
         report
     }
+}
+
+fn is_readable(path: &Path, store: SessionStore) -> bool {
+    if store != SessionStore::Sqlite {
+        return std::fs::File::open(path).is_ok();
+    }
+    sources::open_database(path)
+        .and_then(|connection| {
+            connection.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+        })
+        .is_ok()
 }
 
 fn timestamp(value: Option<i64>) -> String {

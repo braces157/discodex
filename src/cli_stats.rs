@@ -143,6 +143,50 @@ fn is_cache_fresh_for_cli(
     cached.bundle.sources_fingerprint.as_deref() == Some(live_fp.as_str())
 }
 
+fn cost_label(cost: Option<f64>) -> String {
+    cost.map(|c| format!("${c:.2}"))
+        .unwrap_or_else(|| "Unpriced".to_owned())
+}
+
+fn overview(snap: &UsageSnapshot, period: UsagePeriod) -> StatsOverviewJson<'_> {
+    let empty_total = snap.rows.is_empty().then_some(0.0);
+    let mut stats = StatsOverviewJson {
+        period: period_label(period),
+        refreshed_at_ms: snap.refreshed_at_ms,
+        scanned_files: snap.scanned_files,
+        total_input_tokens: 0,
+        total_cached_input_tokens: 0,
+        total_output_tokens: 0,
+        total_requests: 0,
+        estimated_cost_usd: empty_total,
+        cost_partial: false,
+        cache_savings_usd: empty_total,
+        projects: &snap.projects,
+        top_sessions: &snap.sessions[..snap.sessions.len().min(20)],
+    };
+    for row in &snap.rows {
+        stats.total_input_tokens = stats
+            .total_input_tokens
+            .saturating_add(row.input_tokens.unwrap_or(0));
+        stats.total_cached_input_tokens = stats
+            .total_cached_input_tokens
+            .saturating_add(row.cached_input_tokens.unwrap_or(0));
+        stats.total_output_tokens = stats
+            .total_output_tokens
+            .saturating_add(row.output_tokens.unwrap_or(0));
+        stats.total_requests = stats.total_requests.saturating_add(row.requests);
+        if let Some(cost) = row.estimated_cost_usd {
+            *stats.estimated_cost_usd.get_or_insert(0.0) += cost;
+        } else {
+            stats.cost_partial = true;
+        }
+        if let Some(saved) = row.cache_savings_usd {
+            *stats.cache_savings_usd.get_or_insert(0.0) += saved;
+        }
+    }
+    stats
+}
+
 fn format_snapshot_output(
     snap: &UsageSnapshot,
     opts: StatsCliOptions,
@@ -158,10 +202,7 @@ fn format_snapshot_output(
                 snap.projects.len()
             );
             for p in snap.projects.iter().take(20) {
-                let cost = p
-                    .estimated_cost_usd
-                    .map(|c| format!("${c:.2}"))
-                    .unwrap_or_else(|| "Unpriced".to_owned());
+                let cost = cost_label(p.estimated_cost_usd);
                 let tok = p
                     .input_tokens
                     .unwrap_or(0)
@@ -183,10 +224,7 @@ fn format_snapshot_output(
                 snap.sessions.len()
             );
             for s in snap.sessions.iter().take(20) {
-                let cost = s
-                    .estimated_cost_usd
-                    .map(|c| format!("${c:.2}"))
-                    .unwrap_or_else(|| "Unpriced".to_owned());
+                let cost = cost_label(s.estimated_cost_usd);
                 out.push_str(&format!(
                     "  {:12} {:18} {:20} {:>9}  {} calls\n",
                     s.provider, s.project, s.primary_model, cost, s.requests
@@ -195,93 +233,28 @@ fn format_snapshot_output(
             Ok(out)
         }
         StatsTarget::Overview => {
-            let total_in: u64 = snap
-                .rows
-                .iter()
-                .filter_map(|r| r.input_tokens)
-                .fold(0u64, u64::saturating_add);
-            let total_cached: u64 = snap
-                .rows
-                .iter()
-                .filter_map(|r| r.cached_input_tokens)
-                .fold(0u64, u64::saturating_add);
-            let total_out: u64 = snap
-                .rows
-                .iter()
-                .filter_map(|r| r.output_tokens)
-                .fold(0u64, u64::saturating_add);
-            let total_reqs: u64 = snap
-                .rows
-                .iter()
-                .map(|r| r.requests)
-                .fold(0u64, u64::saturating_add);
-            let (total_cost, cost_partial) = if snap.rows.is_empty() {
-                (Some(0.0), false)
-            } else {
-                let mut sum = 0.0f64;
-                let mut any_priced = false;
-                let mut any_unpriced = false;
-                for row in &snap.rows {
-                    match row.estimated_cost_usd {
-                        Some(cost) => {
-                            sum += cost;
-                            any_priced = true;
-                        }
-                        None => any_unpriced = true,
-                    }
-                }
-                if any_priced {
-                    (Some(sum), any_unpriced)
-                } else {
-                    (None, true)
-                }
-            };
-            let total_saved = if snap.rows.is_empty() {
-                Some(0.0)
-            } else {
-                let mut sum = 0.0f64;
-                let mut any = false;
-                for row in &snap.rows {
-                    if let Some(saved) = row.cache_savings_usd {
-                        sum += saved;
-                        any = true;
-                    }
-                }
-                any.then_some(sum)
-            };
+            let mut stats = overview(snap, opts.period);
             if opts.json {
-                let payload = StatsOverviewJson {
-                    period: period_label(opts.period),
-                    refreshed_at_ms: snap.refreshed_at_ms,
-                    scanned_files: snap.scanned_files,
-                    total_input_tokens: total_in,
-                    total_cached_input_tokens: total_cached,
-                    total_output_tokens: total_out,
-                    total_requests: total_reqs,
-                    estimated_cost_usd: total_cost.map(|c| (c * 100.0).round() / 100.0),
-                    cost_partial,
-                    cache_savings_usd: total_saved.map(|s| (s * 100.0).round() / 100.0),
-                    projects: &snap.projects,
-                    top_sessions: &snap.sessions[..snap.sessions.len().min(20)],
-                };
-                return Ok(serde_json::to_string_pretty(&payload)?);
+                let cents = |v: f64| (v * 100.0).round() / 100.0;
+                stats.estimated_cost_usd = stats.estimated_cost_usd.map(cents);
+                stats.cache_savings_usd = stats.cache_savings_usd.map(cents);
+                return Ok(serde_json::to_string_pretty(&stats)?);
             }
-            let cost_label = match (total_cost, cost_partial) {
-                (Some(cost), true) => format!("${cost:.2}*"),
-                (Some(cost), false) => format!("${cost:.2}"),
-                (None, _) => "Unpriced".to_owned(),
-            };
-            let saved_label = match total_saved {
+            let mut cost_label = cost_label(stats.estimated_cost_usd);
+            if stats.cost_partial && stats.estimated_cost_usd.is_some() {
+                cost_label.push('*');
+            }
+            let saved_label = match stats.cache_savings_usd {
                 Some(saved) => format!("${saved:.2}"),
                 None => "Unknown".to_owned(),
             };
             Ok(format!(
                 "Discodex usage ({})\n  Tokens: {} in ({} cached) / {} out\n  Calls: {}\n  Est. API Cost: {} (Cache Saved: {})\n  Projects: {} | Sessions: {}\n",
-                period_label(opts.period),
-                total_in,
-                total_cached,
-                total_out,
-                total_reqs,
+                stats.period,
+                stats.total_input_tokens,
+                stats.total_cached_input_tokens,
+                stats.total_output_tokens,
+                stats.total_requests,
                 cost_label,
                 saved_label,
                 snap.projects.len(),
@@ -420,8 +393,6 @@ mod tests {
             now_ms
         ));
 
-        // Append more usage while restoring the exact same mtime AND run a new scan that updates
-        // `discodex.db` WITHOUT publishing `usage-cache.json` yet.
         std::fs::write(&log, format!("{line1}\n{line1}\n")).unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
         file.set_modified(fixed_mtime).unwrap();
@@ -430,8 +401,6 @@ mod tests {
         let mut scanner2 = UsageScanner::new(sources.clone(), rates_path.clone());
         let _updated_in_db_only = scanner2.scan_all_periods();
 
-        // Even though `discodex.db` now matches disk, `old_cached` is bound to the old source
-        // fingerprint and MUST be rejected so CLI rescans cleanly.
         assert!(!is_cache_fresh_for_cli(
             &old_cached,
             &sources,
