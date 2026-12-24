@@ -304,10 +304,13 @@ impl ActivityState {
     }
 
     pub(crate) fn mark_t3_delegated(&mut self, path: &Path) {
-        self.sessions
-            .entry(path.to_path_buf())
-            .or_default()
-            .t3_delegated = true;
+        let session = self.sessions.entry(path.to_path_buf()).or_default();
+        session.t3_delegated = true;
+        let id = crate::live_agents::opaque_live_id(
+            session.provider.logo_slug(),
+            &path.to_string_lossy(),
+        );
+        self.completed_runs.retain(|entry| entry.id != id);
     }
 
     fn is_suppressed_subagent(&self, provider: Provider, path_lower: &str) -> bool {
@@ -357,14 +360,26 @@ impl ActivityState {
                 if !id_lower.is_empty() && !path_lower.contains(&id_lower) {
                     self.suppressed_subagents
                         .insert((provider, id_lower.clone()));
+                    let mut removed_ids = HashSet::new();
                     self.sessions.retain(|sess_path, sess| {
-                        sess_path == path
+                        let keep = sess_path == path
                             || sess.provider != provider
                             || !sess_path
                                 .to_string_lossy()
                                 .to_ascii_lowercase()
-                                .contains(&id_lower)
+                                .contains(&id_lower);
+                        if !keep {
+                            removed_ids.insert(crate::live_agents::opaque_live_id(
+                                sess.provider.logo_slug(),
+                                &sess_path.to_string_lossy(),
+                            ));
+                        }
+                        keep
                     });
+                    if !removed_ids.is_empty() {
+                        self.completed_runs
+                            .retain(|entry| !removed_ids.contains(&entry.id));
+                    }
                 }
             }
             ParsedEvent::SessionMetadata { project, cwd } => {
@@ -495,12 +510,15 @@ impl ActivityState {
                     .terminal_deadline_ms
                     .is_some_and(|deadline| now_ms >= deadline)
             {
-                self.completed_runs
-                    .push(build_completed_entry(path, session, now_ms));
-                session.clear_steps();
-                session.active = false;
-                session.stale_expired = false;
-                session.terminal_deadline_ms = None;
+                let suppress_completion = session.t3_delegated
+                    || (session.provider == Provider::DeepSeekHarness
+                        && session.deepseek_subagent_work);
+                if !suppress_completion {
+                    self.completed_runs
+                        .push(build_completed_entry(path, session, now_ms));
+                }
+                session.end_run(now_ms);
+                session.deepseek_subagent_work = false;
             }
         }
     }
@@ -522,7 +540,13 @@ impl ActivityState {
     /// Removes a session whose backing log file was deleted or explicitly released,
     /// clearing it from active presence without emitting a false completion alert.
     pub fn remove_session(&mut self, path: &Path) {
-        self.sessions.remove(path);
+        if let Some(session) = self.sessions.remove(path) {
+            let id = crate::live_agents::opaque_live_id(
+                session.provider.logo_slug(),
+                &path.to_string_lossy(),
+            );
+            self.completed_runs.retain(|entry| entry.id != id);
+        }
     }
 
     pub fn active_session_paths(&self) -> Vec<(PathBuf, Provider)> {
@@ -577,7 +601,11 @@ impl ActivityState {
         }
 
         let mut best_by_provider: HashMap<Provider, &SessionState> = HashMap::new();
-        for session in self.sessions.values().filter(|session| session.active) {
+        for session in self
+            .sessions
+            .values()
+            .filter(|session| session.active && !session.t3_delegated)
+        {
             let replace = best_by_provider.get(&session.provider).is_none_or(|cur| {
                 (session.phase.priority_rank(), session.last_activity_ms)
                     > (cur.phase.priority_rank(), cur.last_activity_ms)
@@ -631,9 +659,7 @@ impl ActivityState {
         let mut entries: Vec<crate::live_agents::LiveAgentEntry> = self
             .sessions
             .iter()
-            .filter(|(_, session)| {
-                session.active && (!session.t3_delegated || session.phase == Phase::WaitingForInput)
-            })
+            .filter(|(_, session)| session.active && !session.t3_delegated)
             .map(|(path, session)| {
                 let slug = session.provider.logo_slug();
                 let id = crate::live_agents::opaque_live_id(slug, &path.to_string_lossy());
@@ -1241,6 +1267,9 @@ mod tests {
         let live = state.all_active_live_agents();
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].provider_slug, "t3-code");
+        let presences = state.selected_presences(2, &[], None);
+        assert_eq!(presences.len(), 1);
+        assert_eq!(presences[0].provider, Provider::T3Code);
 
         state.apply(
             child_path,
@@ -1250,14 +1279,23 @@ mod tests {
             },
             2_000,
         );
-        assert_eq!(state.all_active_live_agents().len(), 2);
-        state.apply(t3_path, Provider::T3Code, ParsedEvent::Completed, 3_000);
         assert_eq!(state.all_active_live_agents().len(), 1);
+        assert_eq!(state.selected_presences(2, &[], None).len(), 1);
+        state.apply(t3_path, Provider::T3Code, ParsedEvent::Completed, 3_000);
+        assert!(state.all_active_live_agents().is_empty());
+        assert!(state.selected_presences(2, &[], None).is_empty());
+        state.apply(
+            child_path,
+            Provider::DeepSeekHarness,
+            ParsedEvent::TerminalCandidate,
+            30_000,
+        );
+        state.expire_terminal_candidates(35_000);
         state.apply(
             child_path,
             Provider::DeepSeekHarness,
             ParsedEvent::Completed,
-            35_000,
+            36_000,
         );
         let completed = state.take_completed_live_agents();
         assert_eq!(completed.len(), 1);

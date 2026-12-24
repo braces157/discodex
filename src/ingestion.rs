@@ -108,11 +108,16 @@ fn is_subagent_log_line(provider: Provider, path: &Path, line: &str) -> bool {
         Provider::Codex => {
             line.contains("\"subagent\"")
                 && codex_session_meta(line).is_some_and(|value| {
-                    match value.pointer("/payload/source") {
+                    let source_subagent = match value.pointer("/payload/source") {
                         Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("subagent"),
                         Some(Value::Object(map)) => map.contains_key("subagent"),
                         _ => false,
-                    }
+                    };
+                    let thread_source_subagent = value
+                        .pointer("/payload/thread_source")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("subagent"));
+                    source_subagent || thread_source_subagent
                 })
         }
         Provider::ClaudeCode => {
@@ -368,6 +373,13 @@ impl Ingestion {
                 let suppress_subagent_line = lines
                     .iter()
                     .any(|line| is_subagent_log_line(source.provider, path, line));
+                let suppress_t3_deepseek_child = source.provider == Provider::DeepSeekHarness
+                    && !lines.is_empty()
+                    && self.has_t3_code_database()
+                    && lines
+                        .iter()
+                        .any(|line| is_deepseek_delegation_boundary(line))
+                    && is_t3_delegated_deepseek_log(&self.sources, path);
                 let suppress_antigravity_subagent = source.provider == Provider::Antigravity
                     && !lines.is_empty()
                     && !self.antigravity_main_sessions.contains(path)
@@ -379,7 +391,11 @@ impl Ingestion {
                         }
                         AntigravitySubagentLookup::Unknown => false,
                     };
-                if suppress_t3_child || suppress_subagent_line || suppress_antigravity_subagent {
+                if suppress_t3_child
+                    || suppress_subagent_line
+                    || suppress_t3_deepseek_child
+                    || suppress_antigravity_subagent
+                {
                     self.tailer.remove(path);
                     self.suppressed_logs.insert(path.to_path_buf());
                     activity.remove_session(path);
@@ -543,7 +559,9 @@ impl Ingestion {
                     }
                     count
                 });
-            if let Some(stamp) = sqlite_file_stamp(&database).or(current_stamp) {
+            // Store the pre-read stamp so any WAL commit arriving during the read
+            // still differs on the next poll instead of being swallowed.
+            if let Some(stamp) = current_stamp.or_else(|| sqlite_file_stamp(&database)) {
                 self.db_stamps.insert(database.clone(), (stamp, now_ms()));
             }
             self.observe(&database, source, result);
@@ -559,6 +577,29 @@ pub fn recent_logs(source: &SessionSource) -> Vec<PathBuf> {
     }
 }
 
+fn is_deepseek_delegation_boundary(line: &str) -> bool {
+    line.contains("turn/start")
+        || line.contains("step/start")
+        || line.contains("approval/asked")
+        || line.contains("turn/end")
+        || line.contains("session/end-seed")
+        || (line.contains("\"session\"") && line.contains("\"version\""))
+}
+
+fn is_t3_delegated_deepseek_log(sources: &[SessionSource], path: &Path) -> bool {
+    let Some(id) = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|id| id.to_str())
+    else {
+        return false;
+    };
+    sources.iter().any(|source| {
+        source.provider == Provider::T3Code
+            && sources::t3_code::is_delegated_deepseek_session(&source.root, id)
+    })
+}
+
 fn apply_lines(
     activity: &mut ActivityState,
     path: &Path,
@@ -569,8 +610,7 @@ fn apply_lines(
     sources: &[SessionSource],
 ) -> usize {
     let mut count = 0;
-    let mut check_delegation =
-        provider == Provider::DeepSeekHarness && !activity.is_t3_delegated(path);
+    let mut checked_non_terminal = false;
     for line in lines {
         let observed = if historical {
             events::line_timestamp_ms(&line).unwrap_or(observed)
@@ -578,27 +618,21 @@ fn apply_lines(
             observed
         };
         for event in sources::parse_log_line_at(provider, path, &line) {
-            // The T3 binding can arrive after turn/start. Retry at step boundaries
-            // and before queuing a completion, even if the parent already stopped.
-            if check_delegation
-                && matches!(
+            if provider == Provider::DeepSeekHarness && !activity.is_t3_delegated(path) {
+                let is_completed = matches!(event, events::ParsedEvent::Completed);
+                let is_boundary = matches!(
                     event,
                     events::ParsedEvent::TaskStarted { .. }
                         | events::ParsedEvent::Thinking { reasoning: None }
-                        | events::ParsedEvent::Completed
-                )
-            {
-                check_delegation = false;
-                if let Some(id) = path
-                    .parent()
-                    .and_then(Path::file_name)
-                    .and_then(|id| id.to_str())
-                    && sources.iter().any(|source| {
-                        source.provider == Provider::T3Code
-                            && sources::t3_code::is_delegated_deepseek_session(&source.root, id)
-                    })
+                        | events::ParsedEvent::WaitingForInput { .. }
+                );
+                if (is_completed || (is_boundary && !checked_non_terminal))
+                    && is_t3_delegated_deepseek_log(sources, path)
                 {
                     activity.mark_t3_delegated(path);
+                }
+                if is_boundary {
+                    checked_non_terminal = true;
                 }
             }
             activity.apply(path, provider, event, observed);
@@ -1347,7 +1381,23 @@ mod tests {
         .unwrap();
         ingestion.handle_path(&mut activity, &child);
         assert!(activity.all_active_live_agents().is_empty());
+        assert!(activity.selected_presences(2, &[], None).is_empty());
         assert!(activity.take_completed_live_agents().is_empty());
+        assert!(ingestion.suppressed_logs.contains(&child));
+
+        // Approval frames on a T3-delegated DeepSeek ACP child must stay silent too.
+        let child_approval = dsh.join("child").join("session.v4.jsonl");
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&child_approval)
+                .unwrap(),
+            r#"{{"type":"approval/asked","data":{{"id":"apr-1","toolName":"pwsh"}}}}"#
+        )
+        .unwrap();
+        ingestion.handle_path(&mut activity, &child_approval);
+        assert!(activity.all_active_live_agents().is_empty());
+        assert!(activity.selected_presences(2, &[], None).is_empty());
 
         let other = dsh.join("child-other").join("session.v4.jsonl");
         std::fs::create_dir_all(other.parent().unwrap()).unwrap();
@@ -1644,7 +1694,7 @@ mod tests {
         let mut ingestion = Ingestion::new(vec![
             SessionSource {
                 provider: Provider::Codex,
-                root: codex_root,
+                root: codex_root.clone(),
                 store: SessionStore::LogFiles,
             },
             SessionSource {
@@ -1684,6 +1734,23 @@ mod tests {
             activity.take_completed_live_agents().is_empty(),
             "subagent logs must not emit completions"
         );
+
+        let codex_thread_source = codex_root.join("rollout-thread-source-subagent.jsonl");
+        std::fs::write(
+            &codex_thread_source,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"sub-ts","originator":"codex_cli_rs","source":"vscode","thread_source":"subagent","cwd":"C:\\work\\app"}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"task_started"}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        ingestion.handle_path(&mut activity, &codex_thread_source);
+        assert!(activity.all_active_live_agents().is_empty());
+        assert!(activity.take_completed_live_agents().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }
