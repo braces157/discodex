@@ -393,7 +393,11 @@ impl RangeSummary {
                 call_sum = call_sum.saturating_add(req);
             }
         }
-        let avg = (known_count > 0).then(|| total / known_count as f64);
+        let avg = if known_count == 0 {
+            None
+        } else {
+            Some(total / known_count as f64)
+        };
         let delta = match (first_val, last_val) {
             (Some(s), Some(e)) if end > start && known_count >= 2 => {
                 Some(ValueDelta::between(e, s))

@@ -190,7 +190,11 @@ impl ChartSummary {
     }
 
     pub fn average(&self) -> Option<f64> {
-        (self.known_count > 0).then(|| self.total / self.known_count as f64)
+        if self.known_count == 0 {
+            None
+        } else {
+            Some(self.total / self.known_count as f64)
+        }
     }
 }
 
