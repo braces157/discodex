@@ -35,12 +35,14 @@ const PR_WATCH_STALE_MS: i64 = 2_700_000;
 
 const SUBAGENT_WAIT_STALE_MS: i64 = 2_700_000;
 
+const BACKGROUND_TASK_WAIT_STALE_MS: i64 = 2_700_000;
+
 const PASSIVE_WAIT_HEARTBEAT_MS: i64 = 60_000;
 
 const ACTIVE_SUBAGENT_STATUSES: &[&str] =
     &["preparing", "starting", "pending", "running", "waiting"];
 
-const ACTIVE_RUN_STATUSES: &[&str] = &["preparing", "starting", "running", "waiting"];
+const ACTIVE_RUN_STATUSES: &[&str] = &["queued", "preparing", "starting", "running", "waiting"];
 
 const TERMINAL_RUN_STATUSES: &[&str] = &[
     "completed",
@@ -134,6 +136,13 @@ struct ActiveSubagentWait {
     active_chain_keys: HashSet<String>,
 }
 
+#[derive(Clone, Debug)]
+struct ActiveBackgroundTaskWait {
+    activity: String,
+    started_at_ms: Option<i64>,
+    active_chain_keys: HashSet<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct RunProjectionInfo {
     run_id: String,
@@ -182,9 +191,12 @@ pub(crate) fn is_delegated_deepseek_session(root: &Path, session_id: &str) -> bo
         let Ok(connection) = open_database(&db) else {
             return false;
         };
+        let _read_tx = connection.unchecked_transaction().ok();
         let Ok(mut stmt) = connection.prepare(
             "SELECT thread_id FROM orchestration_v2_projection_provider_threads
-             WHERE provider = 'acpRegistry_deepseek_harness_dsh'
+             WHERE (provider LIKE '%deepseek%' OR provider LIKE '%dsh%'
+                    OR (json_valid(payload_json)
+                        AND json_extract(payload_json, '$.nativeThreadRef.driver') = 'acpRegistry'))
                AND CASE WHEN json_valid(payload_json)
                         THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END = ?1",
         ) else {
@@ -193,8 +205,12 @@ pub(crate) fn is_delegated_deepseek_session(root: &Path, session_id: &str) -> bo
         let Ok(rows) = stmt.query_map([session_id], |row| row.get::<_, String>(0)) else {
             return false;
         };
+        let mut subagents: Option<HashSet<String>> = None;
         rows.flatten().any(|id| {
-            is_subagent_thread_id(&id) || load_subagent_threads(&connection).contains(&id)
+            is_subagent_thread_id(&id)
+                || subagents
+                    .get_or_insert_with(|| load_subagent_threads(&connection))
+                    .contains(&id)
         })
     })
 }
@@ -302,7 +318,33 @@ fn collect_recent_completed_from_db(
             resolve_active_subagent_waits(connection, &subagent_threads, now_ms, candidates, &runs)
         })
         .unwrap_or_default();
+    let active_background_task_waits = load_background_task_candidates(connection)
+        .map(|candidates| {
+            resolve_active_background_task_waits(
+                connection,
+                &subagent_threads,
+                now_ms,
+                candidates,
+                &runs,
+            )
+        })
+        .unwrap_or_default();
     let active_run_chains = history_active_chains(connection, &runs);
+    let mut latest_chain_ordinal: HashMap<(String, String), i64> = HashMap::new();
+    let mut run_ordinals: HashMap<String, i64> = HashMap::new();
+    for run in &runs {
+        if run.ordinal > 0 {
+            if !run.run_id.is_empty() {
+                run_ordinals.insert(run.run_id.clone(), run.ordinal);
+            }
+            if let Some(chain_key) = run_projection_chain_key(run) {
+                latest_chain_ordinal
+                    .entry((run.thread_id.clone(), chain_key))
+                    .and_modify(|max| *max = (*max).max(run.ordinal))
+                    .or_insert(run.ordinal);
+            }
+        }
+    }
     let mut thread_cache: HashMap<String, ThreadContext> = HashMap::new();
     let mut project_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut seen_runs: HashSet<String> = HashSet::new();
@@ -353,6 +395,18 @@ fn collect_recent_completed_from_db(
                 continue;
             }
             let chain_key = run_chain_key(&payload, run_id);
+            let run_ordinal = payload
+                .get("ordinal")
+                .and_then(Value::as_i64)
+                .or_else(|| run_ordinals.get(run_id).copied())
+                .unwrap_or(0);
+            if run_ordinal > 0
+                && latest_chain_ordinal
+                    .get(&(thread_id.clone(), chain_key.clone()))
+                    .is_some_and(|&max_ord| max_ord > run_ordinal)
+            {
+                continue;
+            }
             if active_subagent_waits.get(&thread_id).is_some_and(|wait| {
                 if wait.suppresses_all_completions {
                     wait.active_chain_keys.is_empty() || wait.active_chain_keys.contains(&chain_key)
@@ -360,6 +414,14 @@ fn collect_recent_completed_from_db(
                     wait.claimed_owning_run_ids.contains(run_id)
                 }
             }) {
+                continue;
+            }
+            if active_background_task_waits
+                .get(&thread_id)
+                .is_some_and(|wait| {
+                    wait.active_chain_keys.is_empty() || wait.active_chain_keys.contains(&chain_key)
+                })
+            {
                 continue;
             }
             if active_run_chains.get(&thread_id).is_some_and(|chains| {
@@ -420,11 +482,19 @@ pub(crate) fn poll_connection(
 struct PollSnapshot {
     active_pr_watches: HashMap<String, ActivePrWatch>,
     active_subagent_waits: HashMap<String, ActiveSubagentWait>,
+    active_background_task_waits: HashMap<String, ActiveBackgroundTaskWait>,
     active_run_threads: Option<HashSet<String>>,
+    active_run_ids: HashMap<String, HashSet<String>>,
     active_run_chains: HashMap<String, HashSet<String>>,
 }
 
 type WakeIndex = HashMap<(String, String), Vec<(String, i64)>>;
+
+#[derive(Default)]
+struct ThreadChainOrdinals {
+    max_by_chain: HashMap<String, i64>,
+    by_run_id: HashMap<String, i64>,
+}
 
 struct PollContext<'a> {
     connection: &'a Connection,
@@ -434,6 +504,7 @@ struct PollContext<'a> {
     running_state_threads: HashSet<String>,
     wake_index: WakeIndex,
     snapshot: PollSnapshot,
+    thread_chain_ordinals: HashMap<String, ThreadChainOrdinals>,
     thread_cache: HashMap<String, ThreadContext>,
     project_cache: HashMap<String, Option<String>>,
     out: Vec<StoreEvent>,
@@ -545,9 +616,16 @@ impl<'a> PollContext<'a> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                let ev_run_id = resolve_run_id(&row.event_type, payload);
+                let has_other_active_run = self
+                    .snapshot
+                    .active_run_ids
+                    .get(&thread_id)
+                    .is_some_and(|ids| ids.iter().any(|id| Some(id.as_str()) != ev_run_id));
                 if ACTIVE_RUN_STATUSES.contains(&status.as_str()) {
                     self.seen.insert(format!("run_active:{thread_id}"));
-                } else if TERMINAL_RUN_STATUSES.contains(&status.as_str()) {
+                } else if TERMINAL_RUN_STATUSES.contains(&status.as_str()) && !has_other_active_run
+                {
                     self.seen.remove(&format!("run_active:{thread_id}"));
                 }
             }
@@ -558,10 +636,21 @@ impl<'a> PollContext<'a> {
                 translate_event(&row.event_type, payload, occurred_ms, now_ms, self.seen);
             let run_id = resolve_run_id(&row.event_type, payload);
             let chain_key = run_id.map(|id| run_chain_key(payload, id));
+            let payload_ordinal = payload.get("ordinal").and_then(Value::as_i64);
+            let has_terminal_event = translated
+                .iter()
+                .any(|ev| matches!(ev, ParsedEvent::Completed | ParsedEvent::TerminalCandidate));
             let suppress = latest_subagent
                 .get(&thread_id)
                 .is_some_and(|seq| *seq > row.sequence)
-                || self.suppress_completion(&thread_id, run_id, chain_key.as_deref(), row.sequence);
+                || self.suppress_completion(
+                    &thread_id,
+                    run_id,
+                    chain_key.as_deref(),
+                    row.sequence,
+                    has_terminal_event,
+                    payload_ordinal,
+                );
             self.emit_turn_events(
                 &thread_id,
                 run_id,
@@ -573,29 +662,68 @@ impl<'a> PollContext<'a> {
         }
     }
 
+    fn is_superseded_chain_run(
+        &mut self,
+        thread_id: &str,
+        run_id: &str,
+        chain_key: &str,
+        payload_ordinal: Option<i64>,
+    ) -> bool {
+        let entry = self
+            .thread_chain_ordinals
+            .entry(thread_id.to_string())
+            .or_insert_with(|| load_thread_chain_ordinals(self.connection, thread_id));
+        let ordinal = payload_ordinal
+            .or_else(|| entry.by_run_id.get(run_id).copied())
+            .unwrap_or(0);
+        ordinal > 0
+            && entry
+                .max_by_chain
+                .get(chain_key)
+                .is_some_and(|&max_ord| max_ord > ordinal)
+    }
+
     fn suppress_completion(
-        &self,
+        &mut self,
         thread_id: &str,
         run_id: Option<&str>,
         chain_key: Option<&str>,
         sequence: i64,
+        has_terminal_event: bool,
+        payload_ordinal: Option<i64>,
     ) -> bool {
         if self.snapshot.active_pr_watches.contains_key(thread_id)
+            || self
+                .snapshot
+                .active_background_task_waits
+                .contains_key(thread_id)
             || self
                 .snapshot
                 .active_subagent_waits
                 .get(thread_id)
                 .is_some_and(|wait| {
                     wait.suppresses_all_completions
+                        || run_id.is_none()
                         || run_id.is_some_and(|id| wait.claimed_owning_run_ids.contains(id))
                 })
         {
             return true;
         }
+        if self
+            .snapshot
+            .active_run_ids
+            .get(thread_id)
+            .is_some_and(|ids| ids.iter().any(|id| Some(id.as_str()) != run_id))
+        {
+            return true;
+        }
         let Some(chain_key) = chain_key else {
-            return false;
+            return self.wake_index.iter().any(|((tid, _), wakes)| {
+                tid == thread_id && wakes.iter().any(|(_, seq)| *seq > sequence)
+            });
         };
-        self.snapshot
+        if self
+            .snapshot
             .active_run_chains
             .get(thread_id)
             .is_some_and(|chains| chains.contains(chain_key))
@@ -607,6 +735,16 @@ impl<'a> PollContext<'a> {
                         .iter()
                         .any(|(id, seq)| *seq > sequence && Some(id.as_str()) != run_id)
                 })
+        {
+            return true;
+        }
+        if has_terminal_event
+            && let Some(run_id) = run_id
+            && self.is_superseded_chain_run(thread_id, run_id, chain_key, payload_ordinal)
+        {
+            return true;
+        }
+        false
     }
 
     fn emit_turn_events(
@@ -702,8 +840,36 @@ fn poll_connection_at(
         }
     }
     let active_pr_watches = load_active_pr_watches(connection, &subagent_threads, now_ms);
-    let active_subagent_waits = load_active_subagent_waits(connection, &subagent_threads, now_ms);
-    let (active_run_threads, active_run_chains) = load_active_run_state(connection);
+    let subagent_candidates = load_wait_candidates(connection);
+    let background_candidates = load_background_task_candidates(connection);
+    let shared_runs = if subagent_candidates.is_some() || background_candidates.is_some() {
+        load_run_projections(connection)
+    } else {
+        Vec::new()
+    };
+    let active_subagent_waits = subagent_candidates
+        .map(|candidates| {
+            resolve_active_subagent_waits(
+                connection,
+                &subagent_threads,
+                now_ms,
+                candidates,
+                &shared_runs,
+            )
+        })
+        .unwrap_or_default();
+    let active_background_task_waits = background_candidates
+        .map(|candidates| {
+            resolve_active_background_task_waits(
+                connection,
+                &subagent_threads,
+                now_ms,
+                candidates,
+                &shared_runs,
+            )
+        })
+        .unwrap_or_default();
+    let (active_run_threads, active_run_ids, active_run_chains) = load_active_run_state(connection);
     let mut ctx = PollContext {
         connection,
         seen,
@@ -714,9 +880,12 @@ fn poll_connection_at(
         snapshot: PollSnapshot {
             active_pr_watches,
             active_subagent_waits,
+            active_background_task_waits,
             active_run_threads,
+            active_run_ids,
             active_run_chains,
         },
+        thread_chain_ordinals: HashMap::new(),
         thread_cache: HashMap::new(),
         project_cache: HashMap::new(),
         out: Vec::new(),
@@ -879,6 +1048,10 @@ impl<'a> PollContext<'a> {
                 if !already_updated {
                     let has_passive_wait =
                         self.snapshot.active_subagent_waits.contains_key(thread_id)
+                            || self
+                                .snapshot
+                                .active_background_task_waits
+                                .contains_key(thread_id)
                             || self.snapshot.active_pr_watches.contains_key(thread_id);
                     if has_passive_wait && !self.has_active_run(thread_id) {
                         continue;
@@ -944,6 +1117,7 @@ impl<'a> PollContext<'a> {
         });
         let mut threads: Vec<String> = Vec::new();
         threads.extend(self.snapshot.active_subagent_waits.keys().cloned());
+        threads.extend(self.snapshot.active_background_task_waits.keys().cloned());
         threads.extend(self.snapshot.active_pr_watches.keys().cloned());
         for key in self.seen.iter() {
             if let Some(thread_id) = key.strip_prefix("passive_wait_tracked:") {
@@ -959,25 +1133,33 @@ impl<'a> PollContext<'a> {
                 continue;
             }
 
-            if self
+            let claimed_consumed = self
                 .seen
-                .contains(&format!("passive_wait_claimed_consumed:{thread_id}"))
-            {
-                clear_passive_wait_keys(self.seen, &thread_id);
-                continue;
-            }
-
-            let passive = self
-                .snapshot
-                .active_subagent_waits
-                .get(&thread_id)
-                .map(|wait| (wait.activity.clone(), wait.started_at_ms))
+                .contains(&format!("passive_wait_claimed_consumed:{thread_id}"));
+            let passive = (!claimed_consumed)
+                .then(|| {
+                    self.snapshot
+                        .active_subagent_waits
+                        .get(&thread_id)
+                        .map(|wait| (wait.activity.clone(), wait.started_at_ms))
+                })
+                .flatten()
+                .or_else(|| {
+                    self.snapshot
+                        .active_background_task_waits
+                        .get(&thread_id)
+                        .map(|wait| (wait.activity.clone(), wait.started_at_ms))
+                })
                 .or_else(|| {
                     self.snapshot
                         .active_pr_watches
                         .get(&thread_id)
                         .map(|watch| (watch.activity.clone(), watch.started_at_ms))
                 });
+            if claimed_consumed && passive.is_none() {
+                clear_passive_wait_keys(self.seen, &thread_id);
+                continue;
+            }
 
             let active_prefix = format!("passive_wait_active:{thread_id}:");
             let hb_prefix = format!("passive_wait_hb:{thread_id}:");
@@ -1082,7 +1264,7 @@ fn load_active_run_threads(connection: &Connection) -> Option<HashSet<String>> {
     let mut stmt = connection
         .prepare(
             "SELECT DISTINCT thread_id FROM orchestration_v2_projection_runs \
-             WHERE status IN ('preparing', 'starting', 'running', 'waiting')",
+             WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')",
         )
         .ok()?;
     let mut rows = stmt.query([]).ok()?;
@@ -1095,19 +1277,24 @@ fn load_active_run_threads(connection: &Connection) -> Option<HashSet<String>> {
     Some(active)
 }
 
-fn load_active_run_state(
-    connection: &Connection,
-) -> (Option<HashSet<String>>, HashMap<String, HashSet<String>>) {
+type ActiveRunState = (
+    Option<HashSet<String>>,
+    HashMap<String, HashSet<String>>,
+    HashMap<String, HashSet<String>>,
+);
+
+fn load_active_run_state(connection: &Connection) -> ActiveRunState {
     let Ok(mut stmt) = connection.prepare(
         "SELECT * FROM orchestration_v2_projection_runs \
-         WHERE status IN ('preparing', 'starting', 'running', 'waiting')",
+         WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')",
     ) else {
-        return (None, HashMap::new());
+        return (None, HashMap::new(), HashMap::new());
     };
     let Ok(mut rows) = stmt.query([]) else {
-        return (None, HashMap::new());
+        return (None, HashMap::new(), HashMap::new());
     };
     let mut active_threads = HashSet::new();
+    let mut active_ids: HashMap<String, HashSet<String>> = HashMap::new();
     let mut active_chains: HashMap<String, HashSet<String>> = HashMap::new();
     while let Ok(Some(row)) = rows.next() {
         let Some(thread_id) = column_text(row, "thread_id").filter(|s| !s.is_empty()) else {
@@ -1125,6 +1312,12 @@ fn load_active_run_state(
                     .map(str::to_string)
             })
             .unwrap_or_default();
+        if !run_id.is_empty() {
+            active_ids
+                .entry(thread_id.clone())
+                .or_default()
+                .insert(run_id.clone());
+        }
         let work_started = parse_timestamp_column(column_text(row, "work_started_at"))
             .or_else(|| payload_ref.get("workStartedAt").and_then(timestamp_ms));
         let started = parse_timestamp_column(column_text(row, "started_at"))
@@ -1136,7 +1329,53 @@ fn load_active_run_state(
                 .insert(chain_key);
         }
     }
-    (Some(active_threads), active_chains)
+    (Some(active_threads), active_ids, active_chains)
+}
+
+fn load_thread_chain_ordinals(connection: &Connection, thread_id: &str) -> ThreadChainOrdinals {
+    let mut out = ThreadChainOrdinals::default();
+    let Ok(mut stmt) =
+        connection.prepare("SELECT * FROM orchestration_v2_projection_runs WHERE thread_id = ?1")
+    else {
+        return out;
+    };
+    let Ok(mut rows) = stmt.query([thread_id]) else {
+        return out;
+    };
+    while let Ok(Some(row)) = rows.next() {
+        let payload = column_json(row, "payload_json");
+        let payload_ref = payload.as_ref().unwrap_or(&Value::Null);
+        let ordinal = column_text(row, "ordinal")
+            .and_then(|raw| raw.trim().parse::<i64>().ok())
+            .or_else(|| payload_ref.get("ordinal").and_then(Value::as_i64))
+            .unwrap_or(0);
+        if ordinal <= 0 {
+            continue;
+        }
+        let run_id = column_text(row, "run_id")
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                payload_ref
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        if !run_id.is_empty() {
+            out.by_run_id.insert(run_id.clone(), ordinal);
+        }
+        let work_started = parse_timestamp_column(column_text(row, "work_started_at"))
+            .or_else(|| payload_ref.get("workStartedAt").and_then(timestamp_ms));
+        let started = parse_timestamp_column(column_text(row, "started_at"))
+            .or_else(|| payload_ref.get("startedAt").and_then(timestamp_ms));
+        if let Some(chain_key) = canonical_chain_key(work_started, started, &run_id) {
+            out.max_by_chain
+                .entry(chain_key)
+                .and_modify(|max| *max = (*max).max(ordinal))
+                .or_insert(ordinal);
+        }
+    }
+    out
 }
 
 fn is_active_subagent_status(status: &str, completed: bool) -> bool {
@@ -1155,12 +1394,12 @@ fn subagent_payload_suppresses_completion(payload: &Value) -> bool {
         Some(Value::String(raw)) if raw.trim().is_empty() => false,
         Some(_) => true,
     };
-    let delivery_pending = payload
+    let delivery_outstanding = payload
         .pointer("/completionDelivery/state")
         .and_then(Value::as_str)
         .map(|raw| raw.trim().to_ascii_lowercase())
-        .is_some_and(|state| state == "pending");
-    is_active_subagent_status(&status, completed) || delivery_pending
+        .is_some_and(|state| OUTSTANDING_DELIVERY_STATES.contains(&state.as_str()));
+    is_active_subagent_status(&status, completed) || delivery_outstanding
 }
 
 fn parse_timestamp_column(raw: Option<String>) -> Option<i64> {
@@ -1482,6 +1721,7 @@ fn load_wait_candidates(connection: &Connection) -> Option<WaitCandidates> {
     })
 }
 
+#[cfg(test)]
 fn load_active_subagent_waits(
     connection: &Connection,
     subagent_threads: &HashSet<String>,
@@ -1492,6 +1732,382 @@ fn load_active_subagent_waits(
     };
     let runs = load_run_projections(connection);
     resolve_active_subagent_waits(connection, subagent_threads, now_ms, candidates, &runs)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackgroundTaskSource {
+    ProviderThread,
+    TurnItem,
+}
+
+struct BackgroundTaskCandidate {
+    thread_id: String,
+    task_id: String,
+    kind: String,
+    run_id: Option<String>,
+    last_run_ordinal: Option<i64>,
+    updated_at_ms: Option<i64>,
+    source: BackgroundTaskSource,
+}
+
+fn load_background_task_candidates(
+    connection: &Connection,
+) -> Option<Vec<BackgroundTaskCandidate>> {
+    let mut candidates = Vec::new();
+
+    // Matches `orchestration_v2_projection_provider_threads_pending_tasks_idx`.
+    if let Ok(mut stmt) = connection.prepare(
+        "SELECT * FROM orchestration_v2_projection_provider_threads \
+         WHERE CASE WHEN json_valid(payload_json) \
+           THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0 \
+           ELSE 0 END",
+    ) && let Ok(mut rows) = stmt.query([])
+    {
+        let mut row_idx = 0usize;
+        while let Ok(Some(row)) = rows.next() {
+            let Some(payload) = column_json(row, "payload_json") else {
+                row_idx += 1;
+                continue;
+            };
+            let owner_node = column_text(row, "owner_node_id")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    payload
+                        .get("ownerNodeId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                });
+            if owner_node.is_some() {
+                row_idx += 1;
+                continue;
+            }
+            let Some(thread_id) = column_text(row, "thread_id")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    payload
+                        .get("appThreadId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                })
+            else {
+                row_idx += 1;
+                continue;
+            };
+            let provider_thread_id = column_text(row, "provider_thread_id")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| format!("pt:{row_idx}"));
+            let updated_at_ms = parse_timestamp_column(column_text(row, "updated_at"))
+                .or_else(|| payload.get("updatedAt").and_then(timestamp_ms));
+            let last_run_ordinal = column_text(row, "last_run_ordinal")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .or_else(|| payload.get("lastRunOrdinal").and_then(Value::as_i64));
+            if let Some(tasks) = payload
+                .get("pendingBackgroundTasks")
+                .and_then(Value::as_array)
+            {
+                for (task_idx, task) in tasks.iter().enumerate() {
+                    if task.get("awaited").and_then(Value::as_bool) == Some(false) {
+                        continue;
+                    }
+                    let task_id = task
+                        .get("taskId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{provider_thread_id}:{task_idx}"));
+                    let kind = task
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("command")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let run_id = task
+                        .get("runId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string);
+                    candidates.push(BackgroundTaskCandidate {
+                        thread_id: thread_id.clone(),
+                        task_id,
+                        kind,
+                        run_id,
+                        last_run_ordinal,
+                        updated_at_ms,
+                        source: BackgroundTaskSource::ProviderThread,
+                    });
+                }
+            }
+            row_idx += 1;
+        }
+    }
+
+    // Matches `orchestration_v2_projection_turn_items_recovery_idx` so Codex background
+    // commands (`completionWake: "always"`) that outlive a turn keep the thread waiting.
+    if let Ok(mut stmt) = connection.prepare(
+        "SELECT * FROM orchestration_v2_projection_turn_items \
+         WHERE type IN ('command_execution', 'dynamic_tool', 'subagent') \
+           AND status IN ('pending', 'running', 'waiting')",
+    ) && let Ok(mut rows) = stmt.query([])
+    {
+        let mut row_idx = 0usize;
+        while let Ok(Some(row)) = rows.next() {
+            let item_type = column_text(row, "type")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if item_type != "command_execution" {
+                row_idx += 1;
+                continue;
+            }
+            let Some(payload) = column_json(row, "payload_json") else {
+                row_idx += 1;
+                continue;
+            };
+            let wakes_always = payload
+                .get("completionWake")
+                .and_then(Value::as_str)
+                .is_some_and(|w| w.eq_ignore_ascii_case("always"));
+            if !wakes_always {
+                row_idx += 1;
+                continue;
+            }
+            let Some(thread_id) = column_text(row, "thread_id")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    payload
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                })
+            else {
+                row_idx += 1;
+                continue;
+            };
+            let task_id = payload
+                .pointer("/nativeItemRef/nativeId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| column_text(row, "turn_item_id").filter(|s| !s.trim().is_empty()))
+                .or_else(|| {
+                    payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| format!("turn_item:{row_idx}"));
+            let run_id = column_text(row, "run_id")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    payload
+                        .get("runId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                });
+            let updated_at_ms = parse_timestamp_column(column_text(row, "updated_at"))
+                .or_else(|| payload.get("updatedAt").and_then(timestamp_ms))
+                .or_else(|| payload.get("startedAt").and_then(timestamp_ms));
+            candidates.push(BackgroundTaskCandidate {
+                thread_id,
+                task_id,
+                kind: "command".to_string(),
+                run_id,
+                last_run_ordinal: None,
+                updated_at_ms,
+                source: BackgroundTaskSource::TurnItem,
+            });
+            row_idx += 1;
+        }
+    }
+
+    (!candidates.is_empty()).then_some(candidates)
+}
+
+fn background_task_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "timer" | "cron" | "schedule" => "Waiting on timer",
+        "subagent" => "Waiting on subagent",
+        "workflow" => "Waiting on workflow",
+        _ => "Waiting on background task",
+    }
+}
+
+fn format_background_task_wait_activity(tasks: &HashMap<String, &'static str>) -> String {
+    let count = tasks.len();
+    let mut labels = tasks.values().copied();
+    let Some(first) = labels.next() else {
+        return "Waiting on background task".to_string();
+    };
+    if count <= 1 {
+        return first.to_string();
+    }
+    if !labels.all(|label| label == first) {
+        return format!("Waiting on {count} background tasks");
+    }
+    match first {
+        "Waiting on timer" => format!("Waiting on {count} timers"),
+        "Waiting on subagent" => format!("Waiting on {count} subagents"),
+        "Waiting on workflow" => format!("Waiting on {count} workflows"),
+        _ => format!("Waiting on {count} background tasks"),
+    }
+}
+
+fn resolve_active_background_task_waits(
+    connection: &Connection,
+    subagent_threads: &HashSet<String>,
+    now_ms: i64,
+    candidates: Vec<BackgroundTaskCandidate>,
+    run_rows: &[RunProjectionInfo],
+) -> HashMap<String, ActiveBackgroundTaskWait> {
+    let thread_info = load_thread_projections(connection);
+    let mut runs_by_id: HashMap<&str, &RunProjectionInfo> = HashMap::new();
+    let mut runs_by_thread: HashMap<&str, Vec<&RunProjectionInfo>> = HashMap::new();
+    for run in run_rows {
+        if !run.run_id.is_empty() {
+            runs_by_id.insert(run.run_id.as_str(), run);
+        }
+        runs_by_thread
+            .entry(run.thread_id.as_str())
+            .or_default()
+            .push(run);
+    }
+
+    struct ThreadAcc {
+        tasks: HashMap<String, &'static str>,
+        owning_run_ids: HashSet<String>,
+        earliest_updated_ms: Option<i64>,
+    }
+
+    let mut per_thread: HashMap<String, ThreadAcc> = HashMap::new();
+    for cand in candidates {
+        if is_subagent_thread_id(&cand.thread_id) || subagent_threads.contains(&cand.thread_id) {
+            continue;
+        }
+        let info = thread_info.get(&cand.thread_id);
+        if info.is_some_and(|t| t.is_subagent || t.archived || t.deleted) {
+            continue;
+        }
+
+        let resolved_run: Option<&RunProjectionInfo> = cand
+            .run_id
+            .as_deref()
+            .and_then(|id| runs_by_id.get(id).copied())
+            .or_else(|| {
+                let ord = cand.last_run_ordinal?;
+                runs_by_thread
+                    .get(cand.thread_id.as_str())?
+                    .iter()
+                    .copied()
+                    .find(|run| run.ordinal == ord)
+            });
+
+        // Ignore orphaned command turn-items whose owning run failed/cancelled/interrupted.
+        if cand.source == BackgroundTaskSource::TurnItem
+            && let Some(run) = resolved_run
+            && !ACTIVE_RUN_STATUSES.contains(&run.status.as_str())
+            && run.status != "completed"
+        {
+            continue;
+        }
+
+        let owning_run_ts = resolved_run.and_then(|run| {
+            run.started_at_ms
+                .or(run.requested_at_ms)
+                .or(run.work_started_at_ms)
+        });
+        let freshness_ms = cand
+            .updated_at_ms
+            .or(owning_run_ts)
+            .or_else(|| info.and_then(|t| t.updated_at_ms));
+        if freshness_ms.is_some_and(|ts| now_ms.saturating_sub(ts) > BACKGROUND_TASK_WAIT_STALE_MS)
+        {
+            continue;
+        }
+
+        let entry = per_thread
+            .entry(cand.thread_id.clone())
+            .or_insert_with(|| ThreadAcc {
+                tasks: HashMap::new(),
+                owning_run_ids: HashSet::new(),
+                earliest_updated_ms: None,
+            });
+        let label = background_task_kind_label(&cand.kind);
+        entry
+            .tasks
+            .entry(cand.task_id)
+            .and_modify(|existing| {
+                if cand.source == BackgroundTaskSource::ProviderThread {
+                    *existing = label;
+                }
+            })
+            .or_insert(label);
+        if let Some(run) = resolved_run
+            && !run.run_id.is_empty()
+        {
+            entry.owning_run_ids.insert(run.run_id.clone());
+        } else if let Some(run_id) = cand.run_id {
+            entry.owning_run_ids.insert(run_id);
+        }
+        if let Some(ts) = cand.updated_at_ms {
+            entry.earliest_updated_ms = Some(
+                entry
+                    .earliest_updated_ms
+                    .map_or(ts, |current| current.min(ts)),
+            );
+        }
+    }
+
+    let mut out = HashMap::new();
+    for (thread_id, acc) in per_thread {
+        if acc.tasks.is_empty() {
+            continue;
+        }
+        let activity = format_background_task_wait_activity(&acc.tasks);
+        let started_at_ms = resolve_subagent_wait_started_at(
+            &thread_id,
+            &acc.owning_run_ids,
+            &runs_by_id,
+            &runs_by_thread,
+            acc.earliest_updated_ms,
+        );
+        let mut active_chain_keys = HashSet::new();
+        for run_id in &acc.owning_run_ids {
+            if let Some(run) = runs_by_id.get(run_id.as_str()) {
+                if let Some(key) = run_projection_chain_key(run) {
+                    active_chain_keys.insert(key);
+                }
+            } else {
+                active_chain_keys.insert(format!("run:{run_id}"));
+            }
+        }
+        if active_chain_keys.is_empty()
+            && let Some(key) = latest_run_timestamp(runs_by_thread.get(thread_id.as_str()), |run| {
+                run.work_started_at_ms.or(run.started_at_ms)
+            })
+        {
+            active_chain_keys.insert(format!("ts:{key}"));
+        }
+        out.insert(
+            thread_id,
+            ActiveBackgroundTaskWait {
+                activity,
+                started_at_ms,
+                active_chain_keys,
+            },
+        );
+    }
+    out
 }
 
 fn resolve_active_subagent_waits(
@@ -2221,7 +2837,7 @@ fn translate_turn_item(payload: &Value) -> Vec<ParsedEvent> {
     let is_active = matches!(status.as_str(), "running" | "pending" | "in_progress");
     let is_done = matches!(
         status.as_str(),
-        "completed" | "failed" | "cancelled" | "errored" | "stopped"
+        "completed" | "failed" | "cancelled" | "interrupted" | "errored" | "stopped"
     );
 
     enum ToolKind {
@@ -5041,5 +5657,684 @@ mod tests {
         assert_eq!(history[0].started_at_ms, t0);
         assert_eq!(history[0].completed_at_ms, t3);
         assert_eq!(history[0].duration_ms, (t3 - t0) as u64);
+    }
+
+    #[test]
+    fn stale_owning_run_reemission_and_provider_turn_without_run_id_are_suppressed() {
+        let tmp = TempDb::new("stale-owning-run-and-provider-turn");
+        let conn = tmp.conn();
+        conn.execute_batch(
+            "ALTER TABLE orchestration_v2_projection_threads ADD COLUMN updated_at TEXT;
+             CREATE TABLE orchestration_v2_projection_subagents (
+                subagent_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                run_id TEXT,
+                child_thread_id TEXT,
+                status TEXT,
+                started_at TEXT,
+                completed_at TEXT,
+                updated_at TEXT,
+                completion_delivery_state TEXT,
+                payload_json TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                ordinal INTEGER,
+                status TEXT,
+                requested_at TEXT,
+                completed_at TEXT,
+                payload_json TEXT
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES ('proj-1', ?1)",
+            [r"C:\Users\Alice\Documents\Discodex"],
+        )
+        .unwrap();
+
+        let now = crate::now_ms();
+        let t0 = now - 180_000;
+        let t1 = now - 120_000;
+        let t2 = now - 60_000;
+        let t3 = now - 10_000;
+
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json, updated_at) VALUES ('parent-1', 'proj-1', '{\"id\":\"parent-1\"}', ?1)",
+            [iso_ms(t3)],
+        )
+        .unwrap();
+
+        // Chain 1: ordinal 1 (owning) -> ordinal 2 (final wake). T3 later re-emits ordinal 1
+        // terminal after subagent delivery settles (highest sequence in orchestration_events).
+        let run1_done = serde_json::json!({
+            "id": "run-1",
+            "threadId": "parent-1",
+            "ordinal": 1,
+            "status": "completed",
+            "startedAt": iso_ms(t0),
+            "completedAt": iso_ms(t1),
+        });
+        let run2_done = serde_json::json!({
+            "id": "run-2",
+            "threadId": "parent-1",
+            "ordinal": 2,
+            "status": "completed",
+            "startedAt": iso_ms(t2),
+            "workStartedAt": iso_ms(t0),
+            "completedAt": iso_ms(t3),
+        });
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at, completed_at, payload_json) VALUES ('run-1', 'parent-1', 1, 'completed', ?1, ?2, ?3)",
+            rusqlite::params![iso_ms(t0), iso_ms(t1), run1_done.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at, completed_at, payload_json) VALUES ('run-2', 'parent-1', 2, 'completed', ?1, ?2, ?3)",
+            rusqlite::params![iso_ms(t2), iso_ms(t3), run2_done.to_string()],
+        )
+        .unwrap();
+        insert_event(
+            &conn,
+            "e-r2-done",
+            "parent-1",
+            "run.updated",
+            &iso_ms(t3),
+            &run2_done.to_string(),
+        );
+        insert_event(
+            &conn,
+            "e-r1-stale-reemit",
+            "parent-1",
+            "run.updated",
+            &iso_ms(t3 + 1_000),
+            &run1_done.to_string(),
+        );
+
+        let mut seen = HashSet::new();
+        let polled = poll_at(&tmp.path, &mut seen, now);
+        let completed_count = polled
+            .iter()
+            .filter(|e| e.session == "parent-1" && matches!(e.event, ParsedEvent::Completed))
+            .count();
+        assert_eq!(
+            completed_count, 1,
+            "stale re-emitted ordinal 1 must be suppressed while ordinal 2 completes once: {polled:?}"
+        );
+
+        let history = recent_completed_runs(&tmp.dir, 10);
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            history[0].completed_at_ms, t3,
+            "history must keep ordinal 2 completion rather than stale re-emitted ordinal 1"
+        );
+
+        // Another run (ordinal 3) starts running; provider-turn.updated (no runId) and a stale
+        // terminal from an unrelated older run must not emit TerminalCandidate or Completed.
+        let run3_running = serde_json::json!({
+            "id": "run-3",
+            "threadId": "parent-1",
+            "ordinal": 3,
+            "status": "running",
+            "startedAt": iso_ms(now),
+        });
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at, completed_at, payload_json) VALUES ('run-3', 'parent-1', 3, 'running', ?1, NULL, ?2)",
+            rusqlite::params![iso_ms(now), run3_running.to_string()],
+        )
+        .unwrap();
+        insert_event(
+            &conn,
+            "e-pt-done",
+            "parent-1",
+            "provider-turn.updated",
+            &iso_ms(now + 100),
+            r#"{"id":"pt-old","status":"completed"}"#,
+        );
+        insert_event(
+            &conn,
+            "e-old-other-run",
+            "parent-1",
+            "run.updated",
+            &iso_ms(now + 200),
+            r#"{"id":"run-0","threadId":"parent-1","ordinal":0,"status":"failed","startedAt":"2026-12-20T00:00:00.000Z"}"#,
+        );
+
+        let polled2 = poll_at(&tmp.path, &mut seen, now + 500);
+        assert!(
+            !polled2.iter().any(|e| matches!(
+                e.event,
+                ParsedEvent::Completed | ParsedEvent::TerminalCandidate
+            )),
+            "provider-turn.updated without runId and stale run terminal must be suppressed while run-3 is active: {polled2:?}"
+        );
+    }
+
+    #[test]
+    fn t3_delegate_and_task_status_tools_do_not_trigger_waiting_for_input_and_interrupted_finishes()
+    {
+        for tool in [
+            "t3-code.delegate_task",
+            "t3-code-direct.delegate_task",
+            "t3-code.task_status",
+            "t3-code.task_cancel",
+        ] {
+            let payload = serde_json::json!({
+                "id": "call-1",
+                "type": "dynamic_tool",
+                "toolName": tool,
+                "status": "running",
+                "input": {}
+            });
+            let events = translate_turn_item(&payload);
+            assert_eq!(
+                events,
+                vec![ParsedEvent::TrackedToolStarted {
+                    call_id: "call-1".to_string(),
+                    activity: ToolActivity::with_file("Running coding agent", None),
+                }],
+                "tool `{tool}` must classify as Running coding agent"
+            );
+        }
+
+        let interrupted = serde_json::json!({
+            "id": "cmd-1",
+            "type": "command_execution",
+            "status": "interrupted",
+            "input": "cargo test"
+        });
+        assert_eq!(
+            translate_turn_item(&interrupted),
+            vec![ParsedEvent::TrackedToolFinished {
+                call_id: "cmd-1".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn delegated_deepseek_session_matches_alternate_acp_provider_instances() {
+        let tmp = TempDb::new("dsh-acp-provider-variants");
+        let conn = tmp.conn();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_provider_threads (
+                thread_id TEXT, provider TEXT, payload_json TEXT
+             );
+             INSERT INTO orchestration_v2_projection_provider_threads VALUES
+               ('thread:delegated-task:1', 'acpRegistry_deepseek_harness_dsh_2', '{\"nativeThreadRef\":{\"driver\":\"acpRegistry\",\"nativeId\":\"sess-v2\"}}'),
+               ('thread:delegated-task:2', 'custom_acp_instance', '{\"nativeThreadRef\":{\"driver\":\"acpRegistry\",\"nativeId\":\"sess-acp\"}}'),
+               ('thread:main-1', 'acpRegistry_deepseek_harness_dsh_2', '{\"nativeThreadRef\":{\"driver\":\"acpRegistry\",\"nativeId\":\"sess-main\"}}');",
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(is_delegated_deepseek_session(&tmp.dir, "sess-v2"));
+        assert!(is_delegated_deepseek_session(&tmp.dir, "sess-acp"));
+        assert!(!is_delegated_deepseek_session(&tmp.dir, "sess-main"));
+    }
+
+    #[test]
+    fn pending_background_task_suppresses_completion_and_preserves_waiting_until_wake_finishes() {
+        let tmp = TempDb::new("pending-bg-task-wait");
+        let conn = tmp.conn();
+        conn.execute_batch(
+            "ALTER TABLE orchestration_v2_projection_threads ADD COLUMN updated_at TEXT;
+             CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                ordinal INTEGER,
+                status TEXT,
+                requested_at TEXT,
+                completed_at TEXT,
+                payload_json TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_provider_threads (
+                provider_thread_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                owner_node_id TEXT,
+                provider TEXT,
+                status TEXT,
+                last_run_ordinal INTEGER,
+                updated_at TEXT,
+                payload_json TEXT
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES ('proj-1', ?1)",
+            [r"D:\OCD"],
+        )
+        .unwrap();
+        let now = crate::now_ms();
+        let t_old_start = now - 300_000;
+        let t_old_done = now - 250_000;
+        let t_start = now - 90_000;
+        let t_bg_pause = now - 50_000;
+        let t_wake = now - 15_000;
+        let t_done = now - 2_000;
+
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json, updated_at) VALUES ('t-ocd', 'proj-1', '{\"id\":\"t-ocd\"}', ?1)",
+            [iso_ms(t_bg_pause)],
+        )
+        .unwrap();
+
+        // Earlier completed chain must remain visible in cold-start history.
+        let run23 = serde_json::json!({
+            "id": "run:t-ocd:23",
+            "threadId": "t-ocd",
+            "ordinal": 23,
+            "status": "completed",
+            "startedAt": iso_ms(t_old_start),
+            "completedAt": iso_ms(t_old_done),
+        });
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('run:t-ocd:23', 't-ocd', 23, 'completed', ?1, ?2, ?3)",
+            rusqlite::params![iso_ms(t_old_start), iso_ms(t_old_done), run23.to_string()],
+        )
+        .unwrap();
+        insert_event(
+            &conn,
+            "e-23-done",
+            "t-ocd",
+            "run.updated",
+            &iso_ms(t_old_done),
+            &run23.to_string(),
+        );
+
+        // Run 24 completes while an awaited background command is still pending on provider-thread.
+        let run24 = serde_json::json!({
+            "id": "run:t-ocd:24",
+            "threadId": "t-ocd",
+            "ordinal": 24,
+            "status": "completed",
+            "startedAt": iso_ms(t_start),
+            "completedAt": iso_ms(t_bg_pause),
+        });
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('run:t-ocd:24', 't-ocd', 24, 'completed', ?1, ?2, ?3)",
+            rusqlite::params![iso_ms(t_start), iso_ms(t_bg_pause), run24.to_string()],
+        )
+        .unwrap();
+        let pt_waiting = serde_json::json!({
+            "id": "pt-ocd",
+            "appThreadId": "t-ocd",
+            "status": "idle",
+            "lastRunOrdinal": 24,
+            "updatedAt": iso_ms(t_bg_pause),
+            "pendingBackgroundTasks": [{
+                "taskId": "call_bg_1",
+                "description": "cargo build --release",
+                "awaited": true,
+                "kind": "command"
+            }]
+        });
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-ocd', 't-ocd', NULL, 'antigravity_3', 'idle', 24, ?1, ?2)",
+            rusqlite::params![iso_ms(t_bg_pause), pt_waiting.to_string()],
+        )
+        .unwrap();
+        insert_event(
+            &conn,
+            "e-24-start",
+            "t-ocd",
+            "run.updated",
+            &iso_ms(t_start),
+            &serde_json::json!({
+                "id": "run:t-ocd:24",
+                "threadId": "t-ocd",
+                "ordinal": 24,
+                "status": "running",
+                "startedAt": iso_ms(t_start),
+            })
+            .to_string(),
+        );
+        insert_event(
+            &conn,
+            "e-24-pt",
+            "t-ocd",
+            "provider-turn.updated",
+            &iso_ms(t_bg_pause),
+            &serde_json::json!({
+                "id": "turn-24",
+                "status": "completed"
+            })
+            .to_string(),
+        );
+        insert_event(
+            &conn,
+            "e-24-done",
+            "t-ocd",
+            "run.updated",
+            &iso_ms(t_bg_pause),
+            &run24.to_string(),
+        );
+
+        let mut seen = HashSet::new();
+        let p1 = poll_at(&tmp.path, &mut seen, t_bg_pause + 1_000);
+        assert!(
+            !p1.iter().any(|e| matches!(
+                e.event,
+                ParsedEvent::Completed | ParsedEvent::TerminalCandidate
+            )),
+            "run 24 completion must be suppressed while pendingBackgroundTasks is awaited: {p1:?}"
+        );
+        assert!(
+            p1.iter().any(|e| matches!(
+                &e.event,
+                ParsedEvent::Waiting { activity, started_at_ms }
+                    if activity == "Waiting on background task" && *started_at_ms == Some(t_start)
+            )),
+            "expected Waiting on background task anchored at run 24 startedAt: {p1:?}"
+        );
+
+        let history_while_waiting = recent_completed_runs(&tmp.dir, 10);
+        assert_eq!(
+            history_while_waiting.len(),
+            1,
+            "history must keep completed run 23 and hide in-progress run 24: {history_while_waiting:?}"
+        );
+        assert_eq!(history_while_waiting[0].completed_at_ms, t_old_done);
+
+        // Background task completes -> wake run 25 starts with workStartedAt = t_start,
+        // clears pendingBackgroundTasks, and finishes cleanly at t_done.
+        let run25_done = serde_json::json!({
+            "id": "run:t-ocd:25",
+            "threadId": "t-ocd",
+            "ordinal": 25,
+            "status": "completed",
+            "workStartedAt": iso_ms(t_start),
+            "startedAt": iso_ms(t_wake),
+            "completedAt": iso_ms(t_done),
+        });
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('run:t-ocd:25', 't-ocd', 25, 'completed', ?1, ?2, ?3)",
+            rusqlite::params![iso_ms(t_wake), iso_ms(t_done), run25_done.to_string()],
+        )
+        .unwrap();
+        let pt_done = serde_json::json!({
+            "id": "pt-ocd",
+            "appThreadId": "t-ocd",
+            "status": "idle",
+            "lastRunOrdinal": 25,
+            "updatedAt": iso_ms(t_done),
+            "pendingBackgroundTasks": []
+        });
+        conn.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET last_run_ordinal = 25, updated_at = ?1, payload_json = ?2 WHERE provider_thread_id = 'pt-ocd'",
+            rusqlite::params![iso_ms(t_done), pt_done.to_string()],
+        )
+        .unwrap();
+        insert_event(
+            &conn,
+            "e-25-start",
+            "t-ocd",
+            "run.updated",
+            &iso_ms(t_wake),
+            &serde_json::json!({
+                "id": "run:t-ocd:25",
+                "threadId": "t-ocd",
+                "ordinal": 25,
+                "status": "running",
+                "workStartedAt": iso_ms(t_start),
+                "startedAt": iso_ms(t_wake),
+            })
+            .to_string(),
+        );
+        insert_event(
+            &conn,
+            "e-25-done",
+            "t-ocd",
+            "run.updated",
+            &iso_ms(t_done),
+            &run25_done.to_string(),
+        );
+
+        let p2 = poll_at(&tmp.path, &mut seen, now);
+        let completed_count = p2
+            .iter()
+            .filter(|e| matches!(e.event, ParsedEvent::Completed))
+            .count();
+        assert_eq!(
+            completed_count, 1,
+            "wake run 25 must emit exactly one Completed once pendingBackgroundTasks clears: {p2:?}"
+        );
+    }
+
+    #[test]
+    fn non_awaited_background_task_does_not_suppress_completion_and_cancelled_task_emits_wait_ended()
+     {
+        let tmp = TempDb::new("non-awaited-and-wait-ended");
+        let conn = tmp.conn();
+        conn.execute_batch(
+            "ALTER TABLE orchestration_v2_projection_threads ADD COLUMN updated_at TEXT;
+             CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                ordinal INTEGER,
+                status TEXT,
+                requested_at TEXT,
+                completed_at TEXT,
+                payload_json TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_provider_threads (
+                provider_thread_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                owner_node_id TEXT,
+                provider TEXT,
+                status TEXT,
+                last_run_ordinal INTEGER,
+                updated_at TEXT,
+                payload_json TEXT
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES ('proj-1', ?1)",
+            [r"D:\OCD"],
+        )
+        .unwrap();
+        let now = crate::now_ms();
+        let t0 = now - 30_000;
+        let t1 = now - 10_000;
+
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json, updated_at) VALUES ('t-daemon', 'proj-1', '{\"id\":\"t-daemon\"}', ?1), ('t-timer', 'proj-1', '{\"id\":\"t-timer\"}', ?1)",
+            [iso_ms(t1)],
+        )
+        .unwrap();
+        let pt_daemon = serde_json::json!({
+            "id": "pt-daemon",
+            "appThreadId": "t-daemon",
+            "status": "idle",
+            "updatedAt": iso_ms(t1),
+            "pendingBackgroundTasks": [{
+                "taskId": "daemon-1",
+                "awaited": false,
+                "kind": "command"
+            }]
+        });
+        let pt_timer = serde_json::json!({
+            "id": "pt-timer",
+            "appThreadId": "t-timer",
+            "status": "idle",
+            "updatedAt": iso_ms(t1),
+            "pendingBackgroundTasks": [
+                {"taskId": "tm-1", "awaited": true, "kind": "timer"},
+                {"taskId": "tm-2", "awaited": true, "kind": "timer"}
+            ]
+        });
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-daemon', 't-daemon', NULL, 'antigravity_3', 'idle', 1, ?1, ?2), ('pt-timer', 't-timer', NULL, 'antigravity_3', 'idle', 1, ?1, ?3)",
+            rusqlite::params![iso_ms(t1), pt_daemon.to_string(), pt_timer.to_string()],
+        )
+        .unwrap();
+        insert_event(
+            &conn,
+            "e-daemon-done",
+            "t-daemon",
+            "run.updated",
+            &iso_ms(t1),
+            &serde_json::json!({
+                "id": "run:t-daemon:1",
+                "threadId": "t-daemon",
+                "ordinal": 1,
+                "status": "completed",
+                "startedAt": iso_ms(t0),
+                "completedAt": iso_ms(t1),
+            })
+            .to_string(),
+        );
+        insert_event(
+            &conn,
+            "e-timer-done",
+            "t-timer",
+            "run.updated",
+            &iso_ms(t1),
+            &serde_json::json!({
+                "id": "run:t-timer:1",
+                "threadId": "t-timer",
+                "ordinal": 1,
+                "status": "completed",
+                "startedAt": iso_ms(t0),
+                "completedAt": iso_ms(t1),
+            })
+            .to_string(),
+        );
+
+        let mut seen = HashSet::new();
+        let p1 = poll_at(&tmp.path, &mut seen, t1 + 1_000);
+        assert!(
+            p1.iter()
+                .any(|e| e.session == "t-daemon" && matches!(e.event, ParsedEvent::Completed)),
+            "awaited=false daemon task must not suppress completion: {p1:?}"
+        );
+        assert!(
+            !p1.iter()
+                .any(|e| e.session == "t-timer" && matches!(e.event, ParsedEvent::Completed)),
+            "awaited timers must suppress completion: {p1:?}"
+        );
+        assert!(
+            p1.iter().any(|e| {
+                e.session == "t-timer"
+                    && matches!(
+                        &e.event,
+                        ParsedEvent::Waiting { activity, .. } if activity == "Waiting on 2 timers"
+                    )
+            }),
+            "expected Waiting on 2 timers: {p1:?}"
+        );
+
+        // Clearing pendingBackgroundTasks without a wake run must emit WaitEnded (not Completed).
+        conn.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET payload_json = '{\"id\":\"pt-timer\",\"appThreadId\":\"t-timer\",\"pendingBackgroundTasks\":[]}' WHERE provider_thread_id = 'pt-timer'",
+            [],
+        )
+        .unwrap();
+        let p2 = poll_at(&tmp.path, &mut seen, now);
+        assert!(
+            p2.iter()
+                .any(|e| e.session == "t-timer" && matches!(e.event, ParsedEvent::WaitEnded)),
+            "clearing awaited tasks without wake must emit WaitEnded: {p2:?}"
+        );
+        assert!(
+            !p2.iter()
+                .any(|e| e.session == "t-timer" && matches!(e.event, ParsedEvent::Completed)),
+            "clearing awaited tasks without wake must not emit Completed: {p2:?}"
+        );
+    }
+
+    #[test]
+    fn codex_running_command_with_completion_wake_always_preserves_waiting() {
+        let tmp = TempDb::new("codex-bg-command-wait");
+        let conn = tmp.conn();
+        conn.execute_batch(
+            "ALTER TABLE orchestration_v2_projection_threads ADD COLUMN updated_at TEXT;
+             CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                ordinal INTEGER,
+                status TEXT,
+                requested_at TEXT,
+                completed_at TEXT,
+                payload_json TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_turn_items (
+                turn_item_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                run_id TEXT,
+                type TEXT,
+                status TEXT,
+                updated_at TEXT,
+                payload_json TEXT
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES ('proj-1', ?1)",
+            [r"D:\OCD"],
+        )
+        .unwrap();
+        let now = crate::now_ms();
+        let t0 = now - 40_000;
+        let t1 = now - 15_000;
+
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json, updated_at) VALUES ('t-codex', 'proj-1', '{\"id\":\"t-codex\"}', ?1)",
+            [iso_ms(t1)],
+        )
+        .unwrap();
+        let run1 = serde_json::json!({
+            "id": "run:t-codex:1",
+            "threadId": "t-codex",
+            "ordinal": 1,
+            "status": "completed",
+            "startedAt": iso_ms(t0),
+            "completedAt": iso_ms(t1),
+        });
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('run:t-codex:1', 't-codex', 1, 'completed', ?1, ?2, ?3)",
+            rusqlite::params![iso_ms(t0), iso_ms(t1), run1.to_string()],
+        )
+        .unwrap();
+        let cmd_payload = serde_json::json!({
+            "id": "turn-item:exec-1",
+            "threadId": "t-codex",
+            "runId": "run:t-codex:1",
+            "type": "command_execution",
+            "status": "running",
+            "nativeItemRef": {"driver": "codex", "nativeId": "exec-1"},
+            "startedAt": iso_ms(t0 + 5_000),
+            "updatedAt": iso_ms(t0 + 5_000),
+            "completionWake": "always"
+        });
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('turn-item:exec-1', 't-codex', 'run:t-codex:1', 'command_execution', 'running', ?1, ?2)",
+            rusqlite::params![iso_ms(t0 + 5_000), cmd_payload.to_string()],
+        )
+        .unwrap();
+        insert_event(
+            &conn,
+            "e-codex-done",
+            "t-codex",
+            "run.updated",
+            &iso_ms(t1),
+            &run1.to_string(),
+        );
+
+        let mut seen = HashSet::new();
+        let p1 = poll_at(&tmp.path, &mut seen, now);
+        assert!(
+            !p1.iter().any(|e| matches!(e.event, ParsedEvent::Completed)),
+            "running Codex background command must suppress run completion: {p1:?}"
+        );
+        assert!(
+            p1.iter().any(|e| matches!(
+                &e.event,
+                ParsedEvent::Waiting { activity, started_at_ms }
+                    if activity == "Waiting on background task" && *started_at_ms == Some(t0)
+            )),
+            "expected Waiting on background task anchored at run 1 startedAt: {p1:?}"
+        );
     }
 }

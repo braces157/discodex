@@ -819,6 +819,8 @@ pub(crate) fn tool_arguments(payload: &Value) -> Option<Value> {
 }
 
 pub(crate) fn classify_tool(name: &str, command: &str) -> &'static str {
+    let name = name.to_ascii_lowercase();
+    let name = name.as_str();
     let command = command.to_ascii_lowercase();
 
     if name.contains("apply_patch")
@@ -856,13 +858,17 @@ pub(crate) fn classify_tool(name: &str, command: &str) -> &'static str {
     }
     if name == "task"
         || name.contains("agent")
+        || name.contains("delegate_task")
+        || name.contains("task_status")
+        || name.contains("task_cancel")
+        || name.contains("followup_task")
         || name.contains("manage_task")
         || name.contains("schedule")
     {
         return "Running coding agent";
     }
     if name.contains("request_user_input")
-        || name.contains("ask")
+        || is_ask_tool(name)
         || name == "exitplanmode"
         || name == "exit_plan_mode"
         || name == "question"
@@ -942,6 +948,35 @@ pub(crate) fn classify_tool(name: &str, command: &str) -> &'static str {
         "grep_search" | "find_by_name" => "Searching project",
         _ => "Using development tools",
     }
+}
+
+fn is_ask_tool(name: &str) -> bool {
+    const ALLOWED_SUFFIXES: &[&str] = &[
+        "question",
+        "user",
+        "followup",
+        "human",
+        "input",
+        "permission",
+        "approval",
+    ];
+    let bytes = name.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = name[start..].find("ask") {
+        let idx = start + rel;
+        let boundary_before = idx == 0 || !bytes[idx - 1].is_ascii_alphabetic();
+        let after = &name[idx + 3..];
+        let boundary_after = after.is_empty()
+            || !after.as_bytes()[0].is_ascii_alphabetic()
+            || ALLOWED_SUFFIXES
+                .iter()
+                .any(|suffix| after.starts_with(suffix));
+        if boundary_before && boundary_after {
+            return true;
+        }
+        start = idx + 3;
+    }
+    false
 }
 
 pub(crate) fn extract_file_basename(arguments: &Value) -> Option<String> {
@@ -2896,5 +2931,65 @@ mod tests {
                 }
             )
         );
+    }
+
+    #[test]
+    fn classify_tool_does_not_misclassify_task_tools_as_waiting_for_input() {
+        for tool in [
+            "t3-code.delegate_task",
+            "t3-code-direct.delegate_task",
+            "mcp__t3-code__delegate_task",
+            "t3-code.task_status",
+            "t3-code.task_cancel",
+            "t3-code.delete_scheduled_task",
+            "followup_task",
+            "TaskStatus",
+            "create_task",
+            "task_output",
+            "mask_secret",
+            "flask_server",
+        ] {
+            let label = classify_tool(tool, "");
+            assert_ne!(
+                label, "Waiting for input",
+                "tool `{tool}` must not trigger Waiting for input (got `{label}`)"
+            );
+        }
+
+        assert_eq!(
+            classify_tool("t3-code.delegate_task", ""),
+            "Running coding agent"
+        );
+        assert_eq!(
+            classify_tool("t3-code.task_status", ""),
+            "Running coding agent"
+        );
+        assert_eq!(
+            classify_tool("t3-code.task_cancel", ""),
+            "Running coding agent"
+        );
+
+        for prompt_tool in [
+            "ask",
+            "ask_question",
+            "Run ask_question",
+            "ask_user_question",
+            "ask_user",
+            "ask_followup_question",
+            "askquestion",
+            "askuser",
+            "mcp_tool__ask_user",
+            "t3-code.ask_question",
+            "request_user_input",
+            "exit_plan_mode",
+            "exitplanmode",
+            "question",
+        ] {
+            assert_eq!(
+                classify_tool(prompt_tool, ""),
+                "Waiting for input",
+                "prompt tool `{prompt_tool}` must remain Waiting for input"
+            );
+        }
     }
 }
