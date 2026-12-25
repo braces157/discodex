@@ -23,6 +23,8 @@ pub(crate) const MAX_ZED_BLOB_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const AIDER_MAX_DIR_DEPTH: usize = 2;
 pub const HOUR_MS: i64 = 3_600_000;
 pub const ROLLING_HOURS: i64 = 24;
+pub const HALF_HOUR_MS: i64 = HOUR_MS / 2;
+pub const HALF_HOURS: usize = 48;
 
 /// Truncates a Unix millisecond timestamp to the start of its local clock hour.
 pub fn current_hour_start_ms(now_ms: i64) -> Option<i64> {
@@ -54,6 +56,14 @@ pub struct ProjectSummary {
     pub last_seen_ms: i64,
 }
 
+/// What one model used inside a single session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    pub model: String,
+    pub tokens: u64,
+    pub estimated_cost_usd: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub provider: String,
@@ -78,6 +88,8 @@ pub struct SessionSummary {
     pub cost_partial: bool,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_usage: Vec<ModelUsage>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +114,10 @@ pub struct UsageSnapshot {
     pub weekday_hour: [[u64; 24]; 7],
     #[serde(default)]
     pub weekday_hour_by_provider: BTreeMap<String, [[u64; 24]; 7]>,
+    /// Requests per half hour across the rolling 24-hour window. Slots an agent only
+    /// spent working inside a longer task count as one. Empty for longer periods.
+    #[serde(default)]
+    pub half_hours_by_provider: BTreeMap<String, Vec<u32>>,
     #[serde(default)]
     pub projects: Vec<ProjectSummary>,
     #[serde(default)]
@@ -151,6 +167,8 @@ pub struct UsageDay {
     #[serde(default)]
     pub cost_partial: bool,
     pub requests: u64,
+    #[serde(default)]
+    pub task_time_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -165,6 +183,8 @@ pub struct UsageHour {
     #[serde(default)]
     pub cost_partial: bool,
     pub requests: u64,
+    #[serde(default)]
+    pub task_time_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

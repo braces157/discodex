@@ -24,7 +24,7 @@ use std::{
 };
 
 use super::{
-    chart_math::SpringState,
+    spring::SpringState,
     theme::Assets,
     window::{
         HudMonitor, HudPeekEvent, HudSuppressionSignal, acquire_hud_mutex, configure_hud_window,
@@ -35,7 +35,7 @@ use super::{
 };
 use crate::{
     appearance::Theme,
-    config::{AppConfig, HudSettings},
+    config::{AppConfig, HudSettings, NotificationSettings},
     events::StepItem,
     hud_sensor::EdgeDwellTracker,
     live_agents::{self, LiveAgentSnapshot},
@@ -344,6 +344,7 @@ struct HudView {
     usage_stamp: Option<(usage_cache::CacheStamp, String)>,
     cached_usage_recent: Vec<HudRecentItem>,
     hud_settings: HudSettings,
+    notifications: NotificationSettings,
     theme: &'static Theme,
     pet: Option<Arc<RenderImage>>,
     pet_frame: usize,
@@ -379,6 +380,14 @@ struct HudView {
     lip_w: SpringState,
 }
 
+fn chime_allowed(kind: HudKind, hud: &HudSettings, alerts: &NotificationSettings) -> bool {
+    hud.sound
+        && match kind {
+            HudKind::Input => alerts.sound_on_input,
+            _ => alerts.sound_on_complete,
+        }
+}
+
 impl HudView {
     fn new(_window: &mut Window, cx: &mut Context<Self>, monitor: HudMonitor, peek: bool) -> Self {
         let config_path = AppConfig::path().ok();
@@ -391,6 +400,7 @@ impl HudView {
             .unwrap_or_default();
         let theme = config.theme();
         let hud_settings = config.hud;
+        let notifications = config.notifications;
         let (usage_cache_path, usage_scope_key) = config_path
             .as_deref()
             .map(|cfg| {
@@ -442,8 +452,9 @@ impl HudView {
 
         let now = Instant::now();
         let initial_suppressed = is_hud_suppressed();
-        if peek && hud_settings.sound && !initial_suppressed {
-            let primary_kind = rows.first().map(|r| r.kind).unwrap_or(HudKind::Done);
+        let primary_kind = rows.first().map(|r| r.kind).unwrap_or(HudKind::Done);
+        if peek && !initial_suppressed && chime_allowed(primary_kind, &hud_settings, &notifications)
+        {
             play_hud_chime(primary_kind);
         }
         let mut view = Self {
@@ -463,6 +474,7 @@ impl HudView {
             pet: hud_settings.resolved_pet(theme).load(),
             pet_frame: 0,
             hud_settings,
+            notifications,
             peek_event: HudPeekEvent::open_or_create(),
             dwell: EdgeDwellTracker::new(),
             dwell_progress: 0.0,
@@ -690,12 +702,12 @@ impl HudView {
     }
 
     fn play_peek_chime(&self) {
-        if self.hud_settings.sound {
-            let kind = self
-                .rows
-                .first()
-                .map(|row| row.kind)
-                .unwrap_or(HudKind::Done);
+        let kind = self
+            .rows
+            .first()
+            .map(|row| row.kind)
+            .unwrap_or(HudKind::Done);
+        if chime_allowed(kind, &self.hud_settings, &self.notifications) {
             play_hud_chime(kind);
         }
     }
@@ -939,6 +951,7 @@ mod tests {
                 duration_ms: 8_000,
                 steps: vec![],
             }],
+            alerts: Vec::new(),
         };
 
         let rows = build_hud_rows(&snap, 10_000, true);
@@ -958,6 +971,7 @@ mod tests {
             updated_at_ms: 10_000,
             active: vec![],
             recent_completed: snap.recent_completed,
+            alerts: Vec::new(),
         };
         assert!(build_hud_rows(&idle_snap, 10_000, false).is_empty());
         assert_eq!(build_hud_rows(&idle_snap, 10_000, true).len(), 1);
@@ -973,6 +987,7 @@ mod tests {
                 sample_entry("input", "Needs input", vec![]),
             ],
             recent_completed: vec![],
+            alerts: Vec::new(),
         };
         let rows = build_hud_rows(&snap, 10_000, false);
         let header = HudHeader::new(&rows, &[]);
@@ -1048,6 +1063,7 @@ mod tests {
             updated_at_ms: 10_000,
             active: vec![sample_entry("run-1", "Running tools", steps)],
             recent_completed: vec![],
+            alerts: Vec::new(),
         };
         let rows = build_hud_rows(&snap, 10_000, false);
         let collapsed_h = estimate_expanded_height(&rows, &[], &BTreeSet::new());

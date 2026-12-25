@@ -64,27 +64,58 @@
 
   const gallery = $(".captures");
   const screenshot = $("#full-size img");
-  const descriptions = {
-    "wb-overview": screenshot.alt,
-    "wb-live": "Three active agents, including a run awaiting approval, with task checklists and recent completions",
-    "wb-projects": "Project costs, tokens and cache hit rates across four sample repositories",
-    "wb-sessions": "Session history grouped by tool, model and project",
-    "wb-budgets": "Daily, weekly and monthly spending limits with a 30-day forecast",
-    "top-bar": "Top-edge popup showing two T3 Code agents with their tasks and elapsed time",
-    "usage-dashboard-compact": "Compact Windows tray popup with provider shares, tokens and cost estimates",
-    "usage-dashboard-wide": "Wide tray dashboard with activity chart, token mix and model details"
+  const page = [1971, 1421];
+  // name: [width, height, description, caption]
+  const views = {
+    "live": [...page, screenshot.alt, "every agent gets a pet at its own desk"],
+    "usage": [...page, "Usage page: the cost of the last 7 days, stacked blocks per day for five agents, and totals for tokens, requests and agent time", "what each agent cost, day by day"],
+    "money": [...page, "Money flow from agents through models to projects, with cache savings and the weekly budget", "from agent, to model, to project"],
+    "records": [...page, "Busiest hours by weekday, a 31-day streak and records such as the biggest day", "your busiest hours, streak and biggest days"],
+    "projects": [...page, "Projects drawn as a city, each tower a project and each floor money spent", "your biggest projects, built as a city"],
+    "discord": [...page, "Discord page: switches for project and file names beside a preview of the profile card", "see exactly what gets through"],
+    "settings": [...page, "Settings page with fifteen pet companions and the day's interruptions", "pick a pet and choose what interrupts you"],
+    "top-bar": [693, 684, "Top-edge popup listing four working agents and one waiting for approval", "hover at the top of your screen"],
+    "tray": [935, 1309, "Tray popup showing the Usage page in a narrow window", "the same pages in a small popup"]
   };
   selectOne("[data-view]", button => {
-    const view = button.dataset.view;
-    gallery.hidden = view === "demo";
-    $("#usageLayout").hidden = !gallery.hidden;
-    if (gallery.hidden) return;
-    const path = "assets/screenshots/" + view + ".png";
-    screenshot.src = path;
-    screenshot.alt = descriptions[view];
-    gallery.classList.toggle("popup", !view.startsWith("wb-"));
+    const name = button.dataset.view;
+    const [width, height, alt, caption] = views[name];
+    const path = "assets/screenshots/" + name + ".png";
+    Object.assign(screenshot, {src: path, alt, width, height});
+    gallery.classList.toggle("popup", width !== page[0]);
     gallery.querySelectorAll("a").forEach(link => { link.href = path; });
-    $("figcaption span").textContent = button.textContent + " · Windows screenshot";
+    $("figcaption span").textContent = button.textContent + " · " + caption;
+  });
+  $("#usage").addEventListener("pointerenter", () => {
+    for (const name of Object.keys(views)) new Image().src = "assets/screenshots/" + name + ".png";
+  }, {once: true});
+
+  // The tabs inside a window screenshot work like the app's own.
+  const tabs = [["live", 88, 190], ["usage", 198, 300], ["projects", 308, 430],
+                ["discord", 438, 556], ["settings", 562, 690]];
+  const fullSize = $("#full-size");
+  const glow = $(".tab-glow");
+  function tabAt(event) {
+    if (gallery.classList.contains("popup")) return;
+    const box = screenshot.getBoundingClientRect();
+    const scale = page[0] / box.width;
+    const x = (event.clientX - box.left) * scale;
+    const y = (event.clientY - box.top) * scale;
+    return y >= 0 && y < 84 ? tabs.find(([, from, to]) => x >= from && x < to) : undefined;
+  }
+  fullSize.addEventListener("pointermove", event => {
+    const tab = tabAt(event);
+    fullSize.classList.toggle("on-tab", Boolean(tab));
+    if (!tab) return;
+    glow.style.left = tab[1] / page[0] * 100 + "%";
+    glow.style.width = (tab[2] - tab[1]) / page[0] * 100 + "%";
+  });
+  fullSize.addEventListener("pointerleave", () => fullSize.classList.remove("on-tab"));
+  fullSize.addEventListener("click", event => {
+    const tab = tabAt(event);
+    if (!tab) return;
+    event.preventDefault();
+    $('[data-view="' + tab[0] + '"]').click();
   });
 
   function renderPresence() {

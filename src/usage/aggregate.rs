@@ -11,9 +11,10 @@ use super::{
     project::UNASSIGNED_PROJECT,
     store::ArchivedSession,
     types::{
-        ArchiveStatus, CachedFile, ClaudeResponse, ClaudeResponseId, Context, HOUR_MS,
-        ProjectSummary, Record, RecordKind, SessionSummary, TokenUsage, UsageDay, UsageHour,
-        UsagePeriod, UsageRow, UsageSnapshot, current_hour_start_ms,
+        ArchiveStatus, CachedFile, ClaudeResponse, ClaudeResponseId, Context, HALF_HOUR_MS,
+        HALF_HOURS, HOUR_MS, ModelUsage, ProjectSummary, Record, RecordKind, SessionSummary,
+        TokenUsage, UsageDay, UsageHour, UsagePeriod, UsageRow, UsageSnapshot,
+        current_hour_start_ms,
     },
 };
 
@@ -207,9 +208,13 @@ pub(super) fn aggregate_period(
     let mut daily_by_provider = BTreeMap::new();
     let mut hourly_by_provider = BTreeMap::new();
     let mut weekday_hour_by_provider = BTreeMap::new();
+    let mut half_hours_by_provider = BTreeMap::new();
     for (provider, charts) in totals.by_provider {
         daily_by_provider.insert(provider.clone(), finish_days(charts.daily));
         hourly_by_provider.insert(provider.clone(), finish_hours(charts.hourly));
+        if !charts.half_hours.is_empty() {
+            half_hours_by_provider.insert(provider.clone(), charts.half_hours);
+        }
         weekday_hour_by_provider.insert(provider, charts.weekday_hour);
     }
 
@@ -230,6 +235,7 @@ pub(super) fn aggregate_period(
         hourly_by_provider,
         weekday_hour: totals.charts.weekday_hour,
         weekday_hour_by_provider,
+        half_hours_by_provider,
         projects: finish_projects(totals.projects),
         sessions: session_summaries,
         archive,
@@ -324,6 +330,7 @@ struct SessionAccum<'a> {
     task_time_ms: Option<u64>,
     usage: BucketTotals,
     model_weights: BTreeMap<(String, String), (u64, u64)>,
+    model_costs: BTreeMap<String, f64>,
 }
 
 impl<'a> SessionAccum<'a> {
@@ -357,6 +364,9 @@ impl<'a> SessionAccum<'a> {
             .or_insert((0, 0));
         entry.0 = entry.0.saturating_add(tok_weight);
         entry.1 = entry.1.saturating_add(1);
+        if let Some(cost) = delta.cost.filter(|cost| cost.is_finite()) {
+            *self.model_costs.entry(context.model.clone()).or_default() += cost;
+        }
     }
 
     fn observe_task_time(&mut self, start_time: i64, end_time: i64, context: &Context) {
@@ -389,6 +399,14 @@ impl<'a> SessionAccum<'a> {
             .map(|((m, e), _)| (m.clone(), e.clone()))
             .unwrap_or_default();
         let models: Vec<String> = collapsed_models.keys().cloned().collect();
+        let model_usage = collapsed_models
+            .iter()
+            .map(|(model, (tokens, _))| ModelUsage {
+                model: model.clone(),
+                tokens: *tokens,
+                estimated_cost_usd: self.model_costs.get(model).copied(),
+            })
+            .collect();
         (
             SessionSummary {
                 provider: self.provider,
@@ -410,6 +428,7 @@ impl<'a> SessionAccum<'a> {
                 cache_savings_usd: self.usage.savings,
                 cost_partial: self.usage.cost_partial,
                 archived: self.archived,
+                model_usage,
             },
             collapsed_models,
         )
@@ -495,19 +514,6 @@ impl ProjectAccum {
             last_seen_ms: self.last_seen_ms,
         }
     }
-}
-
-/// Builds project rollups directly from a filtered subset of sessions (e.g. when a single
-/// provider chip is active in the dashboard so Projects totals match Sessions drill-down).
-pub fn projects_from_sessions(sessions: &[SessionSummary]) -> Vec<ProjectSummary> {
-    let mut projects = BTreeMap::<String, ProjectAccum>::new();
-    for s in sessions {
-        projects
-            .entry(s.project.clone())
-            .or_default()
-            .absorb(s, None);
-    }
-    finish_projects(projects)
 }
 
 fn finish_projects(projects: BTreeMap<String, ProjectAccum>) -> Vec<ProjectSummary> {
@@ -663,6 +669,7 @@ fn aggregate_session(
                         .unwrap_or(0)
                         .checked_add((record.time - start_time) as u64);
                     sess_accum.observe_task_time(start_time, record.time, context);
+                    totals.add_task_time(provider, start_time, record.time);
                 }
             }
         }
@@ -713,15 +720,24 @@ fn row_for<'a>(
 
 #[derive(Default)]
 struct Charts {
-    daily: BTreeMap<String, BucketTotals>,
+    daily: BTreeMap<String, DayBucket>,
     hourly: BTreeMap<i64, HourBucket>,
     weekday_hour: [[u64; 24]; 7],
+    half_hours: Vec<u32>,
 }
 
 struct HourBucket {
     hour: u8,
     start_ms: Option<i64>,
     totals: BucketTotals,
+    task_time_ms: u64,
+}
+
+/// A day appears when it has usage or when a task that ran through it finished.
+#[derive(Default)]
+struct DayBucket {
+    totals: BucketTotals,
+    task_time_ms: u64,
 }
 
 impl Charts {
@@ -733,31 +749,58 @@ impl Charts {
         start_ms: Option<i64>,
         delta: UsageDelta,
     ) {
-        self.daily.entry(date).or_default().add(delta, 1);
+        self.day(date).totals.add(delta, 1);
+        self.hour(hour, start_ms).totals.add(delta, 1);
+        let cell = &mut self.weekday_hour[weekday][hour as usize];
+        *cell = cell.saturating_add(token_weight(delta.tokens));
+    }
+
+    fn day(&mut self, date: String) -> &mut DayBucket {
+        self.daily.entry(date).or_default()
+    }
+
+    fn hour(&mut self, hour: u8, start_ms: Option<i64>) -> &mut HourBucket {
         self.hourly
             .entry(start_ms.unwrap_or(i64::from(hour)))
             .or_insert_with(|| HourBucket {
                 hour,
                 start_ms,
                 totals: BucketTotals::default(),
+                task_time_ms: 0,
             })
-            .totals
-            .add(delta, 1);
-        let cell = &mut self.weekday_hour[weekday][hour as usize];
-        *cell = cell.saturating_add(token_weight(delta.tokens));
+    }
+
+    fn add_requests_to_half_hour(&mut self, slot: usize) {
+        if let Some(cell) = self.half_hour(slot) {
+            *cell = cell.saturating_add(1);
+        }
+    }
+
+    fn mark_half_hour_busy(&mut self, slot: usize) {
+        if let Some(cell) = self.half_hour(slot) {
+            *cell = (*cell).max(1);
+        }
+    }
+
+    fn half_hour(&mut self, slot: usize) -> Option<&mut u32> {
+        if self.half_hours.is_empty() {
+            self.half_hours = vec![0; HALF_HOURS];
+        }
+        self.half_hours.get_mut(slot)
     }
 }
 
-fn finish_days(days: BTreeMap<String, BucketTotals>) -> Vec<UsageDay> {
+fn finish_days(days: BTreeMap<String, DayBucket>) -> Vec<UsageDay> {
     days.into_iter()
-        .map(|(date, totals)| UsageDay {
+        .map(|(date, day)| UsageDay {
             date,
-            input_tokens: totals.tokens.input_tokens,
-            output_tokens: totals.tokens.output_tokens,
-            cached_input_tokens: totals.tokens.cached_input_tokens,
-            estimated_cost_usd: totals.cost,
-            cost_partial: totals.cost_partial,
-            requests: totals.requests,
+            input_tokens: day.totals.tokens.input_tokens,
+            output_tokens: day.totals.tokens.output_tokens,
+            cached_input_tokens: day.totals.tokens.cached_input_tokens,
+            estimated_cost_usd: day.totals.cost,
+            cost_partial: day.totals.cost_partial,
+            requests: day.totals.requests,
+            task_time_ms: (day.task_time_ms > 0).then_some(day.task_time_ms),
         })
         .collect()
 }
@@ -765,22 +808,17 @@ fn finish_days(days: BTreeMap<String, BucketTotals>) -> Vec<UsageDay> {
 fn finish_hours(hours: BTreeMap<i64, HourBucket>) -> Vec<UsageHour> {
     hours
         .into_values()
-        .map(
-            |HourBucket {
-                 hour,
-                 start_ms,
-                 totals,
-             }| UsageHour {
-                hour,
-                start_ms,
-                input_tokens: totals.tokens.input_tokens,
-                output_tokens: totals.tokens.output_tokens,
-                cached_input_tokens: totals.tokens.cached_input_tokens,
-                estimated_cost_usd: totals.cost,
-                cost_partial: totals.cost_partial,
-                requests: totals.requests,
-            },
-        )
+        .map(|hour| UsageHour {
+            hour: hour.hour,
+            start_ms: hour.start_ms,
+            input_tokens: hour.totals.tokens.input_tokens,
+            output_tokens: hour.totals.tokens.output_tokens,
+            cached_input_tokens: hour.totals.tokens.cached_input_tokens,
+            estimated_cost_usd: hour.totals.cost,
+            cost_partial: hour.totals.cost_partial,
+            requests: hour.totals.requests,
+            task_time_ms: (hour.task_time_ms > 0).then_some(hour.task_time_ms),
+        })
         .collect()
 }
 
@@ -859,10 +897,56 @@ impl Totals<'_> {
         };
         self.charts
             .add(date.clone(), weekday, hour, start_ms, delta);
-        self.by_provider
-            .entry(provider.to_owned())
-            .or_default()
-            .add(date, weekday, hour, start_ms, delta);
+        let slot = self.half_hour_slot(time);
+        let provider_charts = self.by_provider.entry(provider.to_owned()).or_default();
+        provider_charts.add(date, weekday, hour, start_ms, delta);
+        if let Some(slot) = slot {
+            provider_charts.add_requests_to_half_hour(slot);
+        }
+    }
+
+    fn half_hour_slot(&self, time: i64) -> Option<usize> {
+        let since = self.since.filter(|_| self.rolling_hourly)?;
+        usize::try_from((time - since).div_euclid(HALF_HOUR_MS))
+            .ok()
+            .filter(|slot| *slot < HALF_HOURS)
+    }
+
+    /// Splits a finished task at local hour boundaries so a long run counts toward
+    /// every hour and day it covered, not just the one it ended in.
+    fn add_task_time(&mut self, provider: &str, start: i64, end: i64) {
+        const MAX_SPAN_MS: i64 = 7 * 24 * HOUR_MS;
+        let mut at = start.max(end - MAX_SPAN_MS);
+        while at < end {
+            let Some(hour_start) = current_hour_start_ms(at) else {
+                return;
+            };
+            let next = (hour_start + HOUR_MS).clamp(at + 1, end);
+            let spent = (next - at) as u64;
+            let Some(dt) = Local.timestamp_millis_opt(at).single() else {
+                return;
+            };
+            let date = dt.format("%Y-%m-%d").to_string();
+            let hour = dt.hour() as u8;
+            let start_ms = self
+                .since
+                .filter(|_| self.rolling_hourly)
+                .map(|since| since + (at - since).div_euclid(HOUR_MS) * HOUR_MS);
+            let slots = self
+                .half_hour_slot(at)
+                .zip(self.half_hour_slot(next - 1))
+                .map(|(first, last)| first..=last);
+            let slots = slots.into_iter().flatten();
+            let provider_charts = self.by_provider.entry(provider.to_owned()).or_default();
+            for charts in [&mut self.charts, provider_charts] {
+                charts.day(date.clone()).task_time_ms += spent;
+                charts.hour(hour, start_ms).task_time_ms += spent;
+            }
+            for slot in slots {
+                provider_charts.mark_half_hour_busy(slot);
+            }
+            at = next;
+        }
     }
 }
 

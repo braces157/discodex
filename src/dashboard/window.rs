@@ -36,16 +36,17 @@ use windows::{
                 GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetCursorPos, GetGUIThreadInfo,
                 GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
                 GetWindowThreadProcessId, HWND_TOPMOST, NCCALCSIZE_PARAMS, PostMessageW,
-                SIZE_MINIMIZED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SW_HIDE, SW_RESTORE,
-                SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-                SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
+                SIZE_MINIMIZED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION,
+                SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+                SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
+                SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW,
                 WM_CLOSE, WM_DPICHANGED, WM_NCCALCSIZE, WM_NCDESTROY, WM_SIZE, WNDPROC,
                 WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
                 WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
             },
         },
     },
-    core::w,
+    core::{BOOL, w},
 };
 
 /// Upper bound on sanitized GPUI swap-chain extents. GPUI 0.2.2 decodes `WM_SIZE` `lParam`
@@ -186,6 +187,21 @@ pub fn install_workbench_resize_guard() {
             install_safe_resize_guard(hwnd);
         }
     }
+}
+
+/// Whether "Animation effects" is on in Windows Settings.
+pub fn animations_enabled() -> bool {
+    let mut on = BOOL(1);
+    // SAFETY: `SPI_GETCLIENTAREAANIMATION` writes one BOOL into the provided pointer.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_err() || on.as_bool()
 }
 
 pub fn show() -> io::Result<()> {
@@ -607,7 +623,7 @@ fn focus_window_title(title: windows::core::PCWSTR) -> bool {
 
 unsafe fn apply_rounded_corners(hwnd: HWND) {
     let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-    let border_color: u32 = 0x002F2D2B; // COLORREF 0x00BBGGRR matching BORDER_OUTER over BG_CANVAS
+    let border_color: u32 = 0x002F2D2B; // COLORREF 0x00BBGGRR matching BORDER_OUTER over the window background
     // SAFETY: Caller passes a valid HWND; older Windows 10 builds cleanly return an ignored Err.
     unsafe {
         let _ = DwmSetWindowAttribute(

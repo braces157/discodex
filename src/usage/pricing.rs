@@ -1,14 +1,28 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read, Write},
     path::Path,
+    sync::LazyLock,
 };
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::{discovery::is_supported_provider_slug, parsers::label, types::TokenUsage};
+
+const BUNDLED_PRICES: &str = include_str!("../model_prices.toml");
+
+/// Changes whenever an update ships different prices, so saved totals are worked out again.
+pub fn bundled_prices_id() -> u64 {
+    static ID: LazyLock<u64> = LazyLock::new(|| {
+        let mut hasher = DefaultHasher::new();
+        BUNDLED_PRICES.hash(&mut hasher);
+        hasher.finish()
+    });
+    *ID
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,6 +97,10 @@ impl RateIndex {
             .rsplit_once('/')
             .map(|(_, tail)| tail)
             .unwrap_or(&lower);
+        // Databricks lists the models it serves as `system.ai.<model>`.
+        let stripped_ns = stripped_ns
+            .strip_prefix("system.ai.")
+            .unwrap_or(stripped_ns);
         push_candidate(stripped_ns);
         let stripped_route = strip_routing_suffixes(stripped_ns);
         push_candidate(stripped_route);
@@ -141,8 +159,8 @@ pub fn ensure_rates_file(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn load_rates(path: &Path, warnings: &mut BTreeSet<String>) -> (String, RateIndex) {
-    let catalog: Catalog = toml::from_str(include_str!("../model_prices.toml"))
-        .expect("bundled official model prices must be valid TOML");
+    let catalog: Catalog =
+        toml::from_str(BUNDLED_PRICES).expect("bundled official model prices must be valid TOML");
     debug_assert_eq!(catalog.checked_at, "2026-11-19");
     debug_assert!(
         catalog

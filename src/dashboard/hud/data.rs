@@ -75,6 +75,7 @@ impl HudView {
             }
             self.theme = theme;
             self.hud_settings = cfg.hud;
+            self.notifications = cfg.notifications;
             cx.notify();
         }
     }

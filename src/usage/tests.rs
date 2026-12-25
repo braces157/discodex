@@ -1,4 +1,5 @@
 use super::{
+    discovery::t3_claude_roots,
     parsers::label,
     pricing::{RateFile, load_rates},
     *,
@@ -508,6 +509,99 @@ fn period_selection_reconciles_baselines_before_cutoff_and_clips_intervals() {
 }
 
 #[test]
+fn t3_code_claude_accounts_are_found_in_its_settings() {
+    let f = Fixture::new();
+    let settings = f.0.join("settings.json");
+    let home = f.0.join("home");
+    let work = f.0.join("work");
+    assert!(t3_claude_roots(&settings, &home).is_empty());
+
+    let instances = json!({"providerInstances": {
+        "claudeAgent": {"driver": "claudeAgent"},
+        "work": {
+            "driver": "claudeAgent",
+            "environment": [{"name": "TOKEN", "value": "secret"}],
+            "config": {"homePath": work}
+        },
+        "personal": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-personal"}},
+        "blank": {"driver": "claudeAgent", "config": {"homePath": " "}},
+        "relative": {"driver": "claudeAgent", "config": {"homePath": "claude"}},
+        "codex": {"driver": "codex", "config": {"homePath": f.0.join("codex")}},
+        "odd": 5
+    }});
+    fs::write(&settings, instances.to_string()).unwrap();
+    assert_eq!(
+        t3_claude_roots(&settings, &home),
+        [
+            home.join(".claude-personal").join("projects"),
+            work.join("projects")
+        ]
+    );
+
+    fs::write(&settings, "{broken").unwrap();
+    assert!(t3_claude_roots(&settings, &home).is_empty());
+}
+
+#[test]
+fn long_tasks_fill_every_half_hour_and_day_they_covered() {
+    let f = Fixture::new();
+    let started = local_ms(2026, 1, 7, 22, 40);
+    let finished = local_ms(2026, 1, 8, 1, 10);
+    let now = local_ms(2026, 1, 8, 2, 5);
+    f.write(
+        "one.jsonl",
+        &[
+            meta(),
+            context("gpt-6.1-sol", "high"),
+            json!({"timestamp":started,"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}),
+            at_ms(total("", 100, 20), local_ms(2026, 1, 7, 22, 45)),
+            context("made-up-model", "high"),
+            at_ms(total("", 160, 40), local_ms(2026, 1, 7, 22, 50)),
+            json!({"timestamp":finished,"type":"event_msg","payload":{"type":"task_complete","turn_id":"a"}}),
+        ],
+    );
+    let mut scanner = f.scanner(Provider::Codex);
+    let day = scanner.scan_at(UsagePeriod::Last24h, now);
+
+    // The window starts at 3 AM the day before, so 22:30 is half hour 39.
+    let slots = &day.half_hours_by_provider["codex"];
+    assert_eq!(slots.len(), HALF_HOURS);
+    let busy: Vec<_> = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, requests)| **requests > 0)
+        .map(|(slot, requests)| (slot, *requests))
+        .collect();
+    assert_eq!(busy, [(39, 2), (40, 1), (41, 1), (42, 1), (43, 1), (44, 1)]);
+
+    let minutes = |time: Option<u64>| time.unwrap_or_default() / 60_000;
+    let days: Vec<_> = day
+        .daily
+        .iter()
+        .map(|day| (day.date.as_str(), minutes(day.task_time_ms)))
+        .collect();
+    assert_eq!(days, [("2026-01-07", 80), ("2026-01-08", 70)]);
+    let hours: Vec<_> = day
+        .hourly
+        .iter()
+        .map(|hour| (hour.hour, minutes(hour.task_time_ms)))
+        .filter(|(_, minutes)| *minutes > 0)
+        .collect();
+    assert_eq!(hours, [(22, 20), (23, 60), (0, 60), (1, 10)]);
+
+    // Each model keeps its own share, and a model without a price says so.
+    let models = &day.sessions[0].model_usage;
+    let tokens = |name: &str| models.iter().find(|model| model.model == name).unwrap();
+    assert_eq!(tokens("gpt-6.1-sol").tokens, 120);
+    assert!(tokens("gpt-6.1-sol").estimated_cost_usd.is_some());
+    assert_eq!(tokens("made-up-model").tokens, 80);
+    assert_eq!(tokens("made-up-model").estimated_cost_usd, None);
+
+    let week = scanner.scan_at(UsagePeriod::Week, now);
+    assert!(week.half_hours_by_provider.is_empty());
+}
+
+#[test]
 fn models_and_days_share_observations_and_cost_without_double_counting_subsets() {
     let f = Fixture::new();
     f.write(
@@ -884,13 +978,27 @@ fn deepseek_harness_tracks_model_selection_cwd_change_and_gateway_rates() {
         ("codex/gpt-6.1-terra", 1.0),
         ("minimax/minimax-m3.1-flash:free", 0.15),
         ("workbuddy-ai/kimi-k3.1-pro", 2.0),
+        ("kimi-k3-1-pro-fast", 4.0),
+        ("deepseek-v4-1-flash-1214-fast", 0.5),
+        ("glm-5-4", 1.4),
+        ("GLM-5.4", 1.4),
+        ("claude-opus-5-6", 4.0),
+        ("claude-sonnet-5-6", 2.0),
+        ("system.ai.claude-opus-5-6", 4.0),
+        ("system.ai.claude-sonnet-5-6", 2.0),
     ] {
         let rate = rates
             .resolve("deepseek-harness", model)
             .unwrap_or_else(|| panic!("expected bundled rate for {model}"));
         assert_eq!(rate.input_per_million, expected_in, "model {model}");
     }
-    for unknown in ["qoder/dfmodel", "workbuddy-ai/hy4flash-free", "unknown-v9"] {
+    for unknown in [
+        "qoder/dfmodel",
+        "workbuddy-ai/hy4flash-free",
+        "unknown-v9",
+        "system.ai.unknown-v9",
+        "claude-opus-5-6-fast",
+    ] {
         assert!(
             rates.resolve("deepseek-harness", unknown).is_none(),
             "unknown model {unknown} must stay unpriced"

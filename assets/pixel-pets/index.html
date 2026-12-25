@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Discodex · Console pets</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0;color-scheme:dark;background:#16171a;color:#fff6e4;font:15px/1.4 system-ui,sans-serif}
+main {width:min(94%,1120px);margin:auto;padding:32px 0}
+header,nav,footer,.choose {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,.choose {justify-content:space-between;gap:14px}
+h1,h2 {margin:0;letter-spacing:-.045em}
+h1 {font-size:32px}
+h1 span {color:#ff7139}
+h2 {font-size:24px}
+#compare {margin:24px 0 38px;display:grid;grid-template-columns:repeat(6,1fr);gap:10px}
+#compare button {background:#202126;border:2px solid transparent;padding:4px 4px 18px;font-weight:600}
+#compare [aria-pressed=true] {border-color:var(--tone);color:var(--tone)}
+#compare button::after {content:"";display:block;width:24px;height:3px;background:var(--tone);margin:12px auto 0;border-radius:3px}
+#pets {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-top:16px}
+article {background:#232429;border-radius:15px;text-align:center;padding:0 0 14px;overflow:hidden}
+button,select {font:inherit;color:inherit;background:#2b2d32;cursor:pointer;border:0;border-radius:10px;padding:8px 14px}
+button:hover,select:hover,#compare button:hover {background:#34353c}
+button:focus-visible,select:focus-visible,a:focus-visible {outline:2px solid #ffb441;outline-offset:-2px}
+article button {background:none;width:100%;padding:0 6px 10px}
+article button[aria-pressed=true] {color:#ffb441}
+#toggle {min-width:78px;background:#ffb441;color:#241e2c;font-weight:600}
+canvas {width:100%;max-width:165px;display:block;margin:0 auto;image-rendering:pixelated}
+strong {display:block;font-size:19px;letter-spacing:-.03em;margin:0 0 3px}
+small {color:#c1c1c8}
+footer {justify-content:center}
+a {font:12px monospace;color:#ffac80;text-underline-offset:3px;padding:6px 3px}
+a:hover {color:white}
+@media(max-width:900px) {
+ #compare {grid-template-columns:repeat(3,minmax(0,1fr))}
+ #pets {grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media(max-width:550px) {
+ main {padding:18px 0}
+ #pets {grid-template-columns:repeat(2,minmax(0,1fr))}
+ #compare {gap:5px;margin-bottom:24px}
+ #compare button {font-size:12px;padding:2px 0 10px}
+ button,select {font-size:14px;padding:9px 10px}
+ h2 {font-size:21px}
+ footer {gap:3px}
+}
+</style>
+<main>
+<header>
+<h1>Console pets<span>.</span></h1>
+<nav aria-label="Animation">
+<select id="character" aria-label="Compare one pet across all statuses"></select>
+<button id="toggle">Pause</button>
+</nav>
+</header>
+<section id="compare" aria-label="Choose a status"></section>
+<div class="choose">
+<h2 id="title">All pets</h2>
+<select id="phase" aria-label="Status for all pets"></select>
+</div>
+<section id="pets" aria-labelledby="title"></section>
+</main>
+<script src="pets.js"></script>
+<script>
+const {pets,states,labels,draw,fps,frames}=PixelPets;
+const colors={idle:"#bec2cd",thinking:"#f5b74a",running:"#3ee08f",waiting:"#5ec4d4","needs-input":"#8fb3ff",done:"#3ee08f"};
+const toggle=document.getElementById("toggle");
+const character=document.getElementById("character");
+const phase=document.getElementById("phase");
+const compare=document.getElementById("compare");
+const grid=document.getElementById("pets");
+const reduced=matchMedia("(prefers-reduced-motion:reduce)");
+let running=!reduced.matches;
+let frame=0;
+
+function sprite() {
+  const canvas=document.createElement("canvas");
+  canvas.width=60;
+  canvas.height=68;
+  canvas.setAttribute("aria-hidden","true");
+  return canvas;
+}
+const samples=states.map(state=>{
+  phase.add(new Option(labels[state],state));
+  const button=document.createElement("button");
+  const canvas=sprite();
+  button.dataset.state=state;
+  button.style.setProperty("--tone",colors[state]);
+  button.append(canvas,labels[state]);
+  button.onclick=()=>{phase.value=state; update()};
+  compare.append(button);
+  return {button,canvas,state};
+});
+const cards=pets.map(([id,name],i)=>{
+  const title=id[0].toUpperCase()+id.slice(1);
+  character.add(new Option(title,id));
+  const card=document.createElement("article");
+  const button=document.createElement("button");
+  const canvas=sprite();
+  button.innerHTML="<strong>"+title+"</strong><small>"+name+"</small>";
+  button.prepend(canvas);
+  button.setAttribute("aria-label","Compare "+title+" across all statuses");
+  button.onclick=()=>{
+    character.value=id;
+    update();
+    compare.scrollIntoView({behavior:reduced.matches?"instant":"smooth",block:"center"});
+  };
+  const footer=document.createElement("footer");
+  footer.innerHTML='<a class="still" download>PNG</a><a class="anim" download>GIF</a><a href="sheets/'+id+'.png" download>Sheet</a>';
+  card.append(button,footer);
+  grid.append(card);
+  return {button,canvas,id,link:footer.querySelector(".anim"),still:footer.querySelector(".still"),offset:i*3};
+});
+function render(){
+  for(const item of samples) draw(item.canvas,character.value,frame,item.state);
+  for(const card of cards) draw(card.canvas,card.id,frame+card.offset,phase.value);
+}
+function update(){
+  for(const item of samples) item.button.setAttribute("aria-pressed",item.state===phase.value);
+  for(const card of cards){
+    card.button.setAttribute("aria-pressed",card.id===character.value);
+    card.link.href="gif/"+phase.value+"/"+card.id+".gif";
+    card.still.href="status-png/"+phase.value+"/"+card.id+".png";
+  }
+  render();
+}
+character.onchange=phase.onchange=update;
+function setPlayback(active){
+  running=active;
+  toggle.textContent=running?"Pause":"Play";
+}
+toggle.onclick=()=>setPlayback(!running);
+reduced.onchange=()=>setPlayback(!reduced.matches);
+setPlayback(running);
+update();
+setInterval(()=>{
+  if(running && !document.hidden){
+    frame=(frame+1)%frames;
+    render();
+  }
+},1000/fps);
+</script>
+</html>

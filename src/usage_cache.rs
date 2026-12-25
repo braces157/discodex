@@ -59,6 +59,9 @@ pub struct RatesFingerprint {
     pub exists: bool,
     pub bytes: u64,
     pub modified_ms: Option<i64>,
+    /// Which bundled price list was used. Zero in files saved before this was recorded.
+    #[serde(default)]
+    pub bundled: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,15 +113,20 @@ fn system_time_ms(t: SystemTime) -> Option<i64> {
         .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
 }
 
-/// Captures lightweight existence, size, and modified timestamp metadata for `usage-rates.toml`.
+/// Identifies the prices in use: the bundled list plus size and time of `usage-rates.toml`.
 pub fn rates_fingerprint(rates_path: &Path) -> RatesFingerprint {
+    let bundled = crate::usage::bundled_prices_id();
     match fs::metadata(rates_path) {
         Ok(meta) => RatesFingerprint {
             exists: true,
             bytes: meta.len(),
             modified_ms: meta.modified().ok().and_then(system_time_ms),
+            bundled,
         },
-        Err(_) => RatesFingerprint::default(),
+        Err(_) => RatesFingerprint {
+            bundled,
+            ..RatesFingerprint::default()
+        },
     }
 }
 
@@ -1024,6 +1032,19 @@ mod tests {
 
         fs::write(&cache_path, "{broken json").unwrap();
         assert!(load_cache_for_date(&cache_path, &scope, "2026-11-21").is_none());
+    }
+
+    #[test]
+    fn totals_saved_with_another_price_list_count_as_changed() {
+        let dir = TempDir::new("bundled-prices");
+        let missing = dir.0.join(RATES_FILE_NAME);
+        let current = rates_fingerprint(&missing);
+        assert_eq!(current, rates_fingerprint(&missing));
+
+        // Files saved before the price list was recorded have no such field.
+        let older: RatesFingerprint =
+            serde_json::from_str(r#"{"exists":false,"bytes":0,"modified_ms":null}"#).unwrap();
+        assert_ne!(older, current);
     }
 
     #[test]

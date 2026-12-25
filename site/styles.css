@@ -22,7 +22,7 @@ button,summary {cursor:pointer}
 a {color:inherit;text-decoration:none}
 a,button {touch-action:manipulation;transition:background .2s,color .2s,transform .25s var(--ease),border-color .2s}
 :focus-visible {outline:3px solid #ffce85;outline-offset:4px}
-[hidden],.no-js :is(.switcher,.presence label,.filters,.search,#copy,.usage-layout,.menu) {display:none!important}
+[hidden],.no-js :is(.switcher,.presence label,.filters,.search,#copy,.menu) {display:none!important}
 ::selection {color:var(--ink);background:#ffddab}
 .skip {position:fixed;z-index:10;left:1em;top:-10em;background:white;color:black;padding:10px 15px}
 .skip:focus {top:1em}
@@ -333,18 +333,21 @@ footer small {width:100%;color:var(--muted);margin-top:18px;font-size:13px}
 @keyframes spin {to{rotate:360deg}}
 .no-js :is(.hud button,.scenarios) {display:none}
 
-/* Native captures and interactive sample */
-.gallery-nav button:last-child {display:flex;align-items:center;gap:8px;margin-left:auto}
+/* Native captures */
 .captures {margin:24px 0 0}
 #full-size {display:grid;place-items:center;border-radius:16px;overflow:hidden;background:#09090b;box-shadow:0 0 0 1px var(--line);cursor:zoom-in}
+.captures .frame {position:relative;display:block;width:100%}
+.captures.popup .frame {width:auto}
 .captures img {display:block;width:100%;height:auto}
+.tab-glow {position:absolute;top:.7%;height:4.9%;border-radius:6px;background:#ffffff1f;pointer-events:none;opacity:0;transition:opacity .12s}
+#full-size.on-tab {cursor:pointer}
+#full-size.on-tab .tab-glow {opacity:1}
 .captures.popup #full-size {background:linear-gradient(#15143066,#15143044),url(assets/signal.webp) center/cover;padding:3%}
-.captures.popup img {max-width:100%;width:auto;max-height:min(60vw,760px);border-radius:12px;box-shadow:0 20px 70px #12102380}
+.captures.popup img {max-width:100%;width:auto;max-height:min(60vw,760px);filter:drop-shadow(0 16px 28px #0d0c1c99)}
 .captures figcaption {display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-top:17px;font-size:14px;color:var(--muted)}
 .captures figcaption a {color:var(--lilac)}
 .captures figcaption a:hover {color:white}
 @media(max-width:1150px) {
-  .gallery-nav button:last-child {margin-left:0}
   .captures.popup img {max-height:90vw}
 }
 @media(max-width:740px) {
@@ -353,7 +356,6 @@ footer small {width:100%;color:var(--muted);margin-top:18px;font-size:13px}
   .captures.popup img {max-height:110vw}
   .scenarios.gallery-nav {display:grid;grid-template-columns:repeat(3,1fr)}
   .scenarios.gallery-nav button {padding-inline:4px;justify-content:center}
-  .gallery-nav .icon {display:none}
 }
 
 /* Live agents, automatic popup and Windows notification examples */
@@ -379,6 +381,7 @@ footer small {width:100%;color:var(--muted);margin-top:18px;font-size:13px}
 .live-window summary {font-size:15px;gap:12px;padding:14px 0}
 .live-window summary span {margin-left:auto;color:#a2efcb;font-size:13px;font-weight:470}
 .live-window summary::after {font-size:16px;color:var(--muted)}
+.live-window summary img {width:27px;height:auto;flex:none;margin:-7px -3px -7px 0;image-rendering:pixelated}
 .live-window ul {list-style:none;display:grid;gap:7px;color:#bcbacb;padding:0 0 15px}
 .live-window li {display:flex;align-items:center;gap:9px}
 .live-window li:not(:last-child)::before {content:"✓";color:#74d7aa;width:1.05em}

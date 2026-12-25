@@ -7,7 +7,7 @@
     ["Check progress", "Hover at the top of the screen to see both agents."],
     ["Needs input", "Discodex flags the wait. Approve the change in your editor."],
     ["Finished", "The top bar shows when the run finishes."],
-    ["Usage", "Open Workbench to review usage and estimated API costs."]
+    ["Usage", "Open Workbench to see where the money goes."]
   ];
   const dialog = document.createElement("dialog");
   dialog.className = "product-tour";
@@ -34,14 +34,7 @@
       </div>
       <svg class="demo-pointer" viewBox="0 0 25 30"><path d="M2 2L22 17L13 18L9 27Z" fill="white" stroke="#141414" stroke-width="2"/></svg>
       <div class="summary-panel">
-        <div class="report-title"><img src="${assets}discodex-64.png" alt="">Usage overview <span>7 days</span></div>
-        <div class="kpis"><div>Tokens<b></b></div><div>Est. API cost<b></b></div><div>Cache hit<b></b></div></div>
-        <svg class="report" viewBox="0 0 490 105" preserveAspectRatio="none">
-          <defs><linearGradient id="area-fill" x2="0" y2="1"><stop stop-color="#55a6ff" stop-opacity=".48"/><stop offset="1" stop-color="#55a6ff" stop-opacity="0"/></linearGradient></defs>
-          <path d="M0 87 C40 29 47 17 82 27 S136 45 166 75 S216 74 245 57 S304 23 326 15 S379 12 405 13 S449 34 490 91 V105 H0Z" fill="url(#area-fill)"/>
-          <path d="M0 87 C40 29 47 17 82 27 S136 45 166 75 S216 74 245 57 S304 23 326 15 S379 12 405 13 S449 34 490 91" fill="none" stroke="#79baff" stroke-width="2.5"/>
-        </svg>
-        <div class="chart-labels"><span>7 days ago</span><span>Today</span></div>
+        <img class="report-shot" src="${assets}screenshots/usage.png" alt="" loading="lazy">
       </div>
     </div>
     <div class="tour-description" aria-live="polite"></div>
@@ -59,7 +52,6 @@
   const seek = find("input");
   const camera = find(".tour-stage");
   const pointer = find(".demo-pointer");
-  const kpis = dialog.querySelectorAll(".kpis b");
   const hud = find(".tour-hud");
   const editor = find(".editor");
   const summary = find(".summary-panel");
@@ -117,10 +109,7 @@
     }
     if (chapter===4) {
       const p = reduced.matches ? 1 : ease(16.15,1.95);
-      kpis[0].textContent = (21.46*p).toFixed(2)+"M";
-      kpis[1].textContent = "$"+(20.87*p).toFixed(2);
-      kpis[2].textContent = Math.round(80*p)+"%";
-      find(".report").style.clipPath = "inset(0 "+(100-100*p)+"% 0 0)";
+      find(".report-shot").style.clipPath = "inset(0 0 "+(100-100*p)+"% 0)";
     }
   }
   function update(now) {
