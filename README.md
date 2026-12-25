@@ -31,18 +31,20 @@ Discodex is a Windows tray app for following AI coding agents. Hover at the top 
 The app runs locally without an account or telemetry. Optional **Discord Rich Presence** can show up to two activities. Normal activity excludes prompts, responses, raw commands, full paths, tool output, window titles, and usage totals.
 
 <p align="center">
-  <img src="site/assets/screenshots/top-bar.png" alt="Top-edge popup showing two T3 Code agents working" width="440" />
+  <img src="site/assets/screenshots/top-bar.png" alt="Top-edge popup showing four agents working and one waiting for approval" width="380" />
   <br />
-  <img src="site/assets/screenshots/wb-live.png" alt="Live agents in the Windows Workbench with step checklists and recent completions" width="820" />
+  <img src="site/assets/screenshots/live.png" alt="Live page with five pixel pets at desks, one marked Needs you, and the step checklist for the selected run" width="820" />
   <br />
-  <sub>Live Agents in Workbench with sample sessions</sub>
+  <sub>The Live page, with sample data</sub>
 </p>
 
 <p align="center">
-  <a href="site/assets/screenshots/wb-overview.png">Overview</a> &middot;
-  <a href="site/assets/screenshots/wb-projects.png">Projects</a> &middot;
-  <a href="site/assets/screenshots/wb-sessions.png">Sessions</a> &middot;
-  <a href="site/assets/screenshots/wb-budgets.png">Budgets</a>
+  <a href="site/assets/screenshots/usage.png">Usage</a> &middot;
+  <a href="site/assets/screenshots/money.png">Money flow</a> &middot;
+  <a href="site/assets/screenshots/records.png">Records</a> &middot;
+  <a href="site/assets/screenshots/projects.png">Projects</a> &middot;
+  <a href="site/assets/screenshots/discord.png">Discord</a> &middot;
+  <a href="site/assets/screenshots/settings.png">Settings</a>
 </p>
 
 ## Highlights
@@ -51,7 +53,7 @@ The app runs locally without an account or telemetry. Optional **Discord Rich Pr
 | --- | --- |
 | **43 provider targets** | Combines **23 rich session adapters** (project, language, current file basename, phase, elapsed time), **19 focused-app fallbacks**, and **1 activity-only adapter** across **32 providers**. |
 | **Dual Discord Rich Presence** | Publish up to **2 simultaneous Rich Presences** (*Playing* + *Watching*) with automatic ranking or custom visual **Presence Priority** controls in the GPUI popup (`discodex --presence`). |
-| **Native GPUI cockpit, HUD &amp; Workbench** | Click the tray icon for a preloaded Compact/Wide popup, hover over the top-center status bar to open the **Dynamic Island HUD** (`--hud`), or open a resizable desktop **Workbench** (`--workbench`) with **Live Agents**, **Overview**, **Projects**, **Sessions**, **Budgets**, and **Presence** across **17 harnesses**. |
+| **Native GPUI cockpit, HUD &amp; Workbench** | Click the tray icon for a preloaded Compact/Wide popup, hover over the top-center status bar to open the **Dynamic Island HUD** (`--hud`), or open a resizable desktop **Workbench** (`--workbench`) with **Live**, **Usage**, **Projects**, **Discord**, and **Settings** across **17 harnesses**. |
 | **Live alerts &amp; scriptable CLI** | Native Windows tray balloon notifications when long agent runs finish (`min_duration_secs`), plus headless `--stats`, `--live --json`, `--projects --json`, and `--sessions --json` CLI output for status bars and scripts. |
 | **Privacy by design** | Strips conversation content, paths, commands, and tool output before anything reaches local Discord IPC. Reasoning headings require explicit opt-in. |
 | **Unified provider artwork** | 32 provider marks rebuilt onto a consistent 512px plate and hosted from this repository—no mismatched external hotlinks. |
@@ -65,25 +67,24 @@ Click the Discodex tray icon—or run `discodex --usage`, `discodex --usage --wi
 > **Codex** (including `.jsonl.zst` archives) &middot; **Claude Code** &middot; **Google Antigravity** &middot; **DeepSeek Harness** &middot; **Gemini CLI** &middot; **Qwen Code** &middot; **OpenCode** &middot; **Kilo Code** &middot; **Factory Droid** &middot; **GitHub Copilot CLI** &middot; **Junie** &middot; **Cline** &middot; **Roo Code** &middot; **Zed** &middot; **Crush** &middot; **Aider** &middot; **ZCode**
 
 <p align="center">
-  <img src="assets/screenshots/usage-dashboard-wide.png" alt="Discodex GPUI Usage Dashboard (Wide Cockpit)" width="820" />
+  <img src="site/assets/screenshots/usage.png" alt="Usage page showing the last 7 days of cost, split by agent and by day" width="820" />
 </p>
 
-| Compact Usage Popup (`discodex --usage`) | Presence Priority &amp; Dual Presence (`discodex --presence`) |
+| Tray popup (`discodex --usage`) | Discord page (`discodex --presence`) |
 | :---: | :---: |
-| <img src="assets/screenshots/usage-dashboard-compact.png" alt="Discodex Compact Usage Popup" width="400" /> | <img src="assets/screenshots/presence-priority.png" alt="Discodex Presence Priority and Dual Presence Settings" width="400" /> |
+| <img src="site/assets/screenshots/tray.png" alt="Small tray popup on the Usage page" width="260" /> | <img src="site/assets/screenshots/discord.png" alt="Discord page with a profile preview, privacy switches and provider order" width="500" /> |
 
 - **Top-Edge Dynamic Island HUD (`--hud`)** shows a slim, click-through bar with up to six agent segments. Green means running, amber means planning, cyan means waiting, and pulsing blue means an agent needs input. The bar turns gray when idle. Hover over the bar to see agent details and step checklists. The bar hides during fullscreen apps and window drags. Toggle **Top-Edge HUD** in the tray or use `[hud]` in `config.toml`.
-- **Theme** in the dashboard or Workbench opens a color picker with 15 matching pets. Hover to preview, then click to save. You can also press **T**, use the arrow keys, and press **Enter** to save or **Esc** to cancel. The tray menu includes the same themes.
+- **Themes** are in **Settings** and in the tray menu. Each of the 15 colors comes with its own pet. Press **T** in the window to jump there.
 - **HUD pet** appears only inside the compact and expanded popups and follows the highest-priority agent. Amber pairs with Sunny the tabby by default. Use the tray's **HUD pet** menu to override the pet until you pick another theme, choose **Match theme** to restore the pairing, or select **Off** to keep pets hidden across themes.
-- **Live Agents &amp; completion alerts:** Switch to **Live** (`--live`) to watch currently active agents (phase including `Needs input` approval waits, project, file, live step progress, elapsed timer) and recently completed runs, with native Windows tray balloon alerts and optional HUD auto-peek when runs finish or wait on you.
-- **Budgets, burn-rate forecast &amp; Plan ROI:** Switch to **Budgets** (`--budgets`) to configure Daily/Weekly/Monthly soft caps, inspect 30-day spend forecasts, and compare flat-rate subscription plans (`[[subscriptions]]`) against 30-day Standard API base-rate value.
-- **Resizable Workbench &amp; scriptable CLI:** Launch a movable, resizable desktop window via tray **Open Workbench**, the popup header button, or `discodex --workbench`, or query usage/live agents from scripts with `--stats [--period 24h|7d|30d|all] [--json]`, `--live --json`, `--projects --json`, and `--sessions --json`.
-- **Compact &amp; wide cockpit:** Toggle between the compact tray popup and a two-column analytics cockpit (`w`) featuring KPI sparklines, cache-savings telemetry, `12-Week` streak &amp; `Peak Hours` heatmaps, `Token Mix` donut, and click-to-expand model rows.
-- **Projects, Sessions & local SQLite index:** Switch to **Projects** (`--projects`) to inspect worktree-rolled-up spend, tokens, and cache efficiency per repo, click any project to drill into its **Sessions** (`--sessions`) with expandable per-session telemetry drawers, and use the footer **Save** / **Purge** controls to snapshot history in `%APPDATA%\Discodex\discodex.db` so it survives harness log rotation.
-- **Dual Presence &amp; visual priority:** Switch to the **Presence** tab to toggle `1 App` / `2 Apps` simultaneous Rich Presence and pin custom provider display priority across all 32 providers without hand-editing TOML.
+- **Live** (`--live`) shows every agent as a pet at a desk, with its steps, the last 24 hours in half-hour blocks, and finished runs. Choose in **Settings** whether a finished run or a waiting agent opens the top bar, plays a sound, or stays quiet.
+- **Budgets and plans** (`--budgets`) are part of **Usage**. Set a daily, weekly, or monthly budget, and compare your subscriptions with what the same work costs at API prices.
+- **Full window and scriptable CLI:** Open a movable, resizable window from the tray (**Open Workbench**), the button in the popup, or `discodex --workbench`. Scripts can use `--stats [--period 24h|7d|30d|all] [--json]`, `--live --json`, `--projects --json`, and `--sessions --json`.
+- **Usage** (`--usage`) shows cost or tokens per agent for the last 24 hours, 7 days, 30 days, or all time, where the work went, cache savings, busiest hours, streaks, and every model. Point at any chart for exact numbers.
+- **Projects** (`--projects`) draws your biggest projects as a city, with worktrees counted together. Search the list and open a project to see its sessions. **Save now** in **Settings** keeps your history in `%APPDATA%\Discodex\discodex.db` after an agent deletes its logs.
+- **Discord** (`--presence`) previews your profile, shows what each privacy switch lets through, and lets you choose which of the 32 providers goes first and whether two show at once.
 - **Normalized totals &amp; instant preload:** Cached input and reasoning output are normalized to inclusive totals once across every store format (JSONL, Zstandard, JSON, Markdown, SQLite + `-wal`), and a background tray preloader caches all four periods locally so the popup opens instantly.
-- **Interactive filters &amp; charts:** Filter hero cards, interactive `Area`, `Bar`, or `Dots` charts (`c` — `Tokens`, `Cost`, `Calls`; `Total` vs `Providers`; hover to inspect &amp; drag to compare ranges; rolling `24h` hourly on `Last 24h`), heatmaps, and sortable model rows by time period (`Last 24h`, `7d`, `30d`, `All`) and provider.
-- **Automatic official pricing:** Bundles a Standard API base-rate catalog covering OpenAI, Claude, Google Gemini, DeepSeek, Qwen, and GLM (including effort-suffixed model fallback), preserving known priced spend with a `*` partial indicator when a bucket mixes priced and unpriced models. Override any rate in `%APPDATA%\Discodex\usage-rates.toml`.
+- **Automatic official pricing:** Bundles a Standard API base-rate catalog covering OpenAI, Claude, Google Gemini, DeepSeek, Qwen, and GLM (including effort-suffixed model fallback), preserving known priced spend and names the models that have no price. Override any rate in `%APPDATA%\Discodex\usage-rates.toml`.
 - **100% local:** Opens no network listener, makes no API calls, and never sends usage totals or costs to Discord.
 
 See [docs/USAGE.md](docs/USAGE.md) for full details on storage schemas, pricing sources, normalization rules, and custom rate overrides.

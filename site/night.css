@@ -174,7 +174,6 @@ h2+p {margin-top:18px}
 .demo-label {font:13px Geist,Arial,sans-serif;color:#d5d9df}
 #usage .gallery-nav {gap:4px}
 .gallery-nav button {border-color:transparent}
-.gallery-nav button:last-child {border-color:#42454a;color:#f6f9fd}
 .captures {margin:28px 0 0}
 #full-size {border-radius:10px;box-shadow:0 0 0 1px #ffffff26,0 3px 0 7px #ffffff05}
 .captures figcaption {margin-top:22px;font-size:13px}
@@ -182,21 +181,20 @@ h2+p {margin-top:18px}
 .extras>div {min-width:0}
 section.wrap .extras p {font-size:15px}
 .metric-art {height:127px;margin-bottom:24px;position:relative;color:#9cc7ff}
-.cache-ring {display:grid;place-content:center;text-align:center}
-.cache-ring::before {content:"";position:absolute;inset:5px;margin:auto;aspect-ratio:1;height:calc(100% - 10px);border-radius:50%;background:conic-gradient(currentColor 0 80%,#ffffff14 80%);mask:radial-gradient(transparent 58%,black 59%)}
-.cache-ring strong {font-size:23px;color:#eee;font-weight:570}
-.cache-ring small {font-size:12px;color:var(--muted);line-height:1}
 .calendar {display:grid;grid-template-columns:repeat(14,minmax(0,1fr));padding:8px 0;gap:4px;align-content:center;max-width:252px;margin-inline:auto}
 .calendar i {height:clamp(8px,1.06vw,14px);background:currentColor;border-radius:3px;opacity:var(--level)}
-.forecast {display:grid;align-items:center}
-.forecast svg {width:100%;max-width:270px;margin:auto}
+.flow {display:grid;align-items:center}
+.flow svg {width:100%;max-width:270px;margin:auto}
+.gauge {display:grid;grid-template-columns:minmax(0,1fr);align-content:center;justify-items:center;gap:4px}
+.gauge strong {font-size:29px;line-height:1.2;margin-bottom:11px;color:#eee;font-weight:620;letter-spacing:-.04em}
+.gauge span {width:249px;max-width:100%;height:13px;background:linear-gradient(90deg,currentColor 91%,#ffffff17 91%);mask:repeating-linear-gradient(90deg,#000 0 8px,#0000 8px 10.5px)}
 @keyframes fill-stroke {from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
 @keyframes emerge {from{opacity:0;scale:.6}to{opacity:var(--level,1);scale:1}}
 .illustrate .calendar i {animation:emerge .55s var(--delay) var(--ease) backwards}
-.illustrate .forecast path[pathLength] {stroke-dasharray:1;animation:fill-stroke 1.35s var(--ease)}
-.illustrate .cache-ring::before {animation:emerge .8s var(--ease)}
+.illustrate .flow path[pathLength] {stroke-dasharray:1;animation:fill-stroke 1.35s var(--ease)}
+.illustrate .gauge span {animation:emerge .8s var(--ease)}
 .search {background:var(--panel)}
-.providers,.usage-layout {scrollbar-color:#495056 transparent}
+.providers {scrollbar-color:#495056 transparent}
 .providers li {font-weight:490;letter-spacing:0}
 .providers li:hover {background:#ffffff05}
 #discord .stage {padding:65px 22px;background:radial-gradient(ellipse at 50% 44%,#302f531a,#181923),#171728;border:1px solid var(--line);box-shadow:none;border-radius:16px}
@@ -305,12 +303,10 @@ footer div {color:#b6bbc4}
   .metric-art {grid-row:span 2;margin:0;height:100px}
   .calendar {gap:2px}
   .calendar i {height:5px}
-  .cache-ring strong {font-size:18px}
-  .cache-ring::before {width:min(95%,96px);height:auto}
-  .cache-ring small {display:none}
+  .gauge strong {font-size:19px;margin-bottom:6px}
+  .gauge span {height:8px}
   .scenarios button,.switcher button,.filters button {font-size:13px;padding-inline:10px}
   .scenarios.gallery-nav button {padding-inline:4px}
-  .gallery-nav button:last-child {justify-content:center;margin:0;width:100%}
   #privacy .questions summary {font-size:17px}
   .desktop {height:390px}
   #discord .stage {padding:36px 14px}
