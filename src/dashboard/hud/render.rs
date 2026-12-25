@@ -5,7 +5,7 @@ use super::{
     HudMode, HudView, indicators::render_state_indicator,
 };
 use crate::dashboard::{
-    chart_math::SpringState,
+    spring::SpringState,
     theme::{FONT_UI, with_alpha},
 };
 use crate::{events::StepSummary, hud_pet::Animation, live_agents::format_duration_short};

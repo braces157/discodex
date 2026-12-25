@@ -18,6 +18,7 @@ start_with_windows = false
 foreground_detection = true
 dual_presence = true
 provider_priority = []
+animate_window = true
 
 [privacy]
 share_reasoning = false
@@ -27,6 +28,9 @@ show_file_names = true
 [notifications]
 notify_on_complete = true
 min_duration_secs = 30
+sound_on_complete = true
+alert_on_input = true
+sound_on_input = true
 
 [hud]
 enabled = true
@@ -69,7 +73,7 @@ Controls whether Discodex publishes up to 2 simultaneous Rich Presences when 2 d
 - `true` (default): use up to 2 IPC connections when a distinct `secondary_discord_application_id` is configured; falls back cleanly to 1 slot otherwise.
 - `false`: always publish at most 1 Rich Presence.
 
-Can also be toggled from the tray menu (**Show 2 Presences**) or the **Presence** tab in the GPUI popup.
+Can also be toggled from the tray menu (**Show 2 Presences**) or the **Discord** page.
 
 ### `provider_priority`
 
@@ -78,7 +82,16 @@ Optional ordered list of provider slugs (e.g. `["t3-code", "codex", "claude-code
 - Empty (default): automatic ordering (T3 Code orchestration, then running tools, then most recent activity; rich sessions before focused-app fallback).
 - Non-empty: listed providers always rank ahead of unlisted providers in the given order. Unlisted providers follow automatically.
 
-Can be edited visually in the GPUI popup via tray **Presence Priority...** (or `discodex --presence`).
+Can be edited on the **Discord** page via tray **Presence Priority...** (or `discodex --presence`).
+
+### `animate_window`
+
+Controls motion in the main window. Motion also stops when Windows animations are off or the window is not in use.
+
+- `true` (default): pets and charts move.
+- `false`: everything stays still.
+
+Can also be changed on the **Settings** page.
 
 ### `enabled`
 
@@ -125,8 +138,11 @@ During reload, omitted fields retain their current values. An empty or partially
 
 | Setting | Default | Behavior |
 | --- | --- | --- |
-| `notify_on_complete` | `true` | Show a local Windows tray balloon notification when a long-running rich agent session finishes. Can also be toggled in the **Live** tab. |
-| `min_duration_secs` | `30` | Minimum run duration in seconds before a completed session triggers a notification. |
+| `notify_on_complete` | `true` | Show a local Windows tray balloon notification when a long-running rich agent session finishes. Can also be changed on the **Settings** page. |
+| `min_duration_secs` | `30` | Minimum run duration in seconds before a completed session triggers a notification or the top bar popup. |
+| `sound_on_complete` | `true` | Play a sound with the top bar popup when a run finishes. Needs `hud.sound`. |
+| `alert_on_input` | `true` | Open the top bar popup when an agent needs you. Needs `hud.enabled` and `hud.auto_peek`. |
+| `sound_on_input` | `true` | Play a sound with that popup. Needs `hud.sound`. |
 
 ### `[hud]`
 
@@ -138,11 +154,11 @@ During reload, omitted fields retain their current values. An empty or partially
 
 ### `[budgets]`
 
-Optional soft-cap thresholds (`daily_usd`, `weekly_usd`, `monthly_usd`) displayed as progress gauges in the **Budgets** tab. All values are local-only Standard API base-rate estimates in USD and can be adjusted or cleared directly from the UI.
+Optional soft-cap thresholds (`daily_usd`, `weekly_usd`, `monthly_usd`) shown on the **Usage** page for the matching period. All values are local-only Standard API base-rate estimates in USD and can be adjusted or cleared directly from the UI.
 
 ### `[[subscriptions]]`
 
-Optional array of flat-rate coding plans (`name`, `provider` slug, `monthly_usd`) used in the **Budgets** tab to calculate 30-day Plan ROI multipliers against Standard API base-rate equivalents. Can be added from presets or removed directly in the **Budgets** tab.
+Optional array of flat-rate coding plans (`name`, `provider` slug, `monthly_usd`) used under **Models and plans** on the **Usage** page to calculate 30-day Plan ROI multipliers against Standard API base-rate equivalents. Can be added from presets or removed there.
 
 ## Build-time application ID
 

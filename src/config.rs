@@ -39,6 +39,7 @@ pub struct AppConfig {
     pub hud: HudSettings,
     pub budgets: BudgetSettings,
     pub subscriptions: Vec<SubscriptionPlan>,
+    pub animate_window: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -85,6 +86,25 @@ impl HudSettings {
 pub struct NotificationSettings {
     pub notify_on_complete: bool,
     pub min_duration_secs: u64,
+    pub sound_on_complete: bool,
+    pub alert_on_input: bool,
+    pub sound_on_input: bool,
+}
+
+/// What can ask for the user's attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind {
+    NeedsInput,
+    Finished,
+}
+
+/// How loudly an alert shows up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AlertLevel {
+    Quiet,
+    Popup,
+    Sound,
 }
 
 impl Default for NotificationSettings {
@@ -92,6 +112,9 @@ impl Default for NotificationSettings {
         Self {
             notify_on_complete: true,
             min_duration_secs: 30,
+            sound_on_complete: true,
+            alert_on_input: true,
+            sound_on_input: true,
         }
     }
 }
@@ -145,6 +168,7 @@ impl Default for AppConfig {
             hud: HudSettings::default(),
             budgets: BudgetSettings::default(),
             subscriptions: Vec::new(),
+            animate_window: true,
         }
     }
 }
@@ -152,6 +176,39 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn theme(&self) -> &'static Theme {
         Theme::find(&self.theme)
+    }
+
+    fn popup_alerts(&self) -> bool {
+        self.hud.enabled && self.hud.auto_peek
+    }
+
+    /// The alert level that actually applies once the top bar and sound switches count.
+    pub fn alert_level(&self, kind: AlertKind) -> AlertLevel {
+        let settings = &self.notifications;
+        let (shown, sound) = match kind {
+            // Finished runs fall back to a Windows notification without the top bar.
+            AlertKind::Finished => (settings.notify_on_complete, settings.sound_on_complete),
+            AlertKind::NeedsInput => (
+                settings.alert_on_input && self.popup_alerts(),
+                settings.sound_on_input,
+            ),
+        };
+        match (shown, sound && self.hud.sound && self.popup_alerts()) {
+            (false, _) => AlertLevel::Quiet,
+            (true, false) => AlertLevel::Popup,
+            (true, true) => AlertLevel::Sound,
+        }
+    }
+
+    /// Like [`Self::alert_level`], but finished runs shorter than the minimum stay quiet.
+    pub fn alert_level_for(&self, kind: AlertKind, duration_ms: u64) -> AlertLevel {
+        let too_short = kind == AlertKind::Finished
+            && duration_ms < self.notifications.min_duration_secs.saturating_mul(1_000);
+        if too_short {
+            AlertLevel::Quiet
+        } else {
+            self.alert_level(kind)
+        }
     }
 
     pub fn set_theme_file(&self, path: &Path, theme: &Theme) -> Result<Self, String> {
@@ -167,7 +224,7 @@ impl AppConfig {
             }
             Some(())
         })? {
-            PatchOutcome::Updated { config, .. } | PatchOutcome::Unchanged(config) => Ok(config),
+            PatchOutcome::Updated(config) | PatchOutcome::Unchanged(config) => Ok(config),
         }
     }
 
@@ -226,13 +283,13 @@ impl AppConfig {
     /// Exclusively opens `path` across the full read-modify-write cycle,
     /// parses the current TOML table without synthesizing omitted keys,
     /// runs `mutate` against the freshly loaded config, and writes back only
-    /// when `mutate` returns `Some(value)`. When `path` does not exist and
+    /// when `mutate` returns `Some(())`. When `path` does not exist and
     /// `mutate` is a no-op, no file is created or removed.
-    pub fn patch_file<T>(
+    pub fn patch_file(
         path: &Path,
         fallback: &Self,
-        mut mutate: impl FnMut(&mut toml::Table, &Self) -> Option<T>,
-    ) -> Result<PatchOutcome<T>, String> {
+        mut mutate: impl FnMut(&mut toml::Table, &Self) -> Option<()>,
+    ) -> Result<PatchOutcome, String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|err| format!("Could not create config directory: {err}"))?;
@@ -260,9 +317,9 @@ impl AppConfig {
                         (table, current)
                     };
 
-                    let Some(value) = mutate(&mut table, &current) else {
+                    if mutate(&mut table, &current).is_none() {
                         return Ok(PatchOutcome::Unchanged(current));
-                    };
+                    }
 
                     let serialized = toml::to_string_pretty(&table)
                         .map_err(|err| format!("Could not serialize config.toml: {err}"))?;
@@ -274,16 +331,13 @@ impl AppConfig {
                         .and_then(|_| file.set_len(serialized.len() as u64))
                         .and_then(|_| file.flush())
                         .map_err(|err| format!("Could not save config.toml: {err}"))?;
-                    return Ok(PatchOutcome::Updated {
-                        config: candidate,
-                        value,
-                    });
+                    return Ok(PatchOutcome::Updated(candidate));
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     let mut table = toml::Table::new();
-                    let Some(value) = mutate(&mut table, fallback) else {
+                    if mutate(&mut table, fallback).is_none() {
                         return Ok(PatchOutcome::Unchanged(fallback.clone()));
-                    };
+                    }
 
                     let serialized = toml::to_string_pretty(&table)
                         .map_err(|err| format!("Could not serialize config.toml: {err}"))?;
@@ -296,10 +350,7 @@ impl AppConfig {
                             file.write_all(serialized.as_bytes())
                                 .and_then(|_| file.flush())
                                 .map_err(|err| format!("Could not save config.toml: {err}"))?;
-                            return Ok(PatchOutcome::Updated {
-                                config: candidate,
-                                value,
-                            });
+                            return Ok(PatchOutcome::Updated(candidate));
                         }
                         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                         Err(err) => {
@@ -324,7 +375,7 @@ impl AppConfig {
             table.insert("dual_presence".into(), toml::Value::Boolean(next));
             Some(())
         })? {
-            PatchOutcome::Updated { config, .. } | PatchOutcome::Unchanged(config) => Ok(config),
+            PatchOutcome::Updated(config) | PatchOutcome::Unchanged(config) => Ok(config),
         }
     }
 
@@ -351,7 +402,7 @@ impl AppConfig {
             hud.as_table_mut()?.insert(key.into(), value(&current.hud));
             Some(())
         })? {
-            PatchOutcome::Updated { config, .. } | PatchOutcome::Unchanged(config) => Ok(config),
+            PatchOutcome::Updated(config) | PatchOutcome::Unchanged(config) => Ok(config),
         }
     }
 
@@ -410,8 +461,8 @@ impl AppConfig {
     }
 }
 
-pub enum PatchOutcome<T> {
-    Updated { config: AppConfig, value: T },
+pub enum PatchOutcome {
+    Updated(AppConfig),
     Unchanged(AppConfig),
 }
 
@@ -708,7 +759,7 @@ mod tests {
         let path = dir.join("config.toml");
 
         // Missing-file no-op must never create a temporary file on disk.
-        let outcome = AppConfig::patch_file::<()>(&path, &AppConfig::default(), |_, _| None)
+        let outcome = AppConfig::patch_file(&path, &AppConfig::default(), |_, _| None)
             .expect("no-op patch succeeds");
         assert!(matches!(outcome, PatchOutcome::Unchanged(_)));
         assert!(!path.exists());

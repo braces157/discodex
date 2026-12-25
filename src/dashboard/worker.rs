@@ -80,7 +80,7 @@ impl Worker {
                                     .spawn()
                                     .map(|_| ())
                             })
-                            .map_err(|error| format!("Cannot open custom rates. {error}"));
+                            .map_err(|error| format!("Couldn't open the price list. {error}"));
                         if send.send(Update::Rates(result)).is_err() {
                             break;
                         }
@@ -90,10 +90,8 @@ impl Worker {
                         let op_result = match op {
                             ArchiveOp::Purge => scanner
                                 .purge_archive()
-                                .map(|bundle| {
-                                    ("Cleared saved snapshot archive.".to_owned(), bundle)
-                                })
-                                .map_err(|err| format!("Could not purge archive: {err}")),
+                                .map(|bundle| ("Saved history cleared.".to_owned(), bundle))
+                                .map_err(|err| format!("Couldn't clear the saved history. {err}")),
                             ArchiveOp::Save => scanner
                                 .save_snapshot()
                                 .map(|bundle| {
@@ -102,12 +100,12 @@ impl Worker {
                                         if count == 0 {
                                             "Nothing new to save.".to_owned()
                                         } else {
-                                            format!("Saved snapshot ({count} sessions).")
+                                            format!("{count} sessions are saved.")
                                         },
                                         bundle,
                                     )
                                 })
-                                .map_err(|err| format!("Could not save snapshot: {err}")),
+                                .map_err(|err| format!("Couldn't save the history. {err}")),
                         };
                         match op_result {
                             Ok((notice, bundle)) => {
@@ -199,9 +197,9 @@ impl Worker {
                                     };
                                     Update::Bundle(Box::new(cached))
                                 }
-                                Err(_) => Update::ScanError(
-                                    "The usage scan stopped unexpectedly. Refresh to retry.".into(),
-                                ),
+                                Err(_) => {
+                                    Update::ScanError("Reading usage stopped unexpectedly.".into())
+                                }
                             };
                         if send.send(update).is_err() {
                             break;

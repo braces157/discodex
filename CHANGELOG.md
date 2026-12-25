@@ -2,6 +2,32 @@
 
 All notable user-facing changes to Discodex are documented here.
 
+## Unreleased
+
+### Added
+
+- Redesigned main window with five pages: **Live**, **Usage**, **Projects**, **Discord**, and **Settings**.
+- **Live** shows each agent as a pet at a desk, with its steps, a half-hour timeline of the last 24 hours, and finished runs.
+- **Usage** shows a block chart you can hover, a map of which agents and models worked on which projects, cache savings, budgets, busiest hours, a streak calendar, and records.
+- **Projects** shows your biggest projects as a city, with search and per-session details.
+- **Discord** previews your profile and shows what each privacy switch lets through.
+- **Settings** gathers themes, alerts, the top bar, saved history, prices, and diagnostics. Alerts have separate choices for runs that finish and agents that need you.
+- Agent time per day and hour, half-hour activity, cost per model in each session, and a two-day alert history.
+- Prices for `claude-opus-5-6`, `claude-sonnet-5-6`, `glm-5.4`, `kimi-k3-1-pro-fast`, and `deepseek-v4-1-flash-1214-fast`, including Claude models served by Databricks as `system.ai.*`.
+- Usage from Claude accounts set up in T3 Code, which keep their logs in separate folders.
+- `animate_window`, `sound_on_complete`, `alert_on_input`, and `sound_on_input` in `config.toml`.
+
+### Changed
+
+- **Overview**, **Budgets**, and plan comparisons moved into **Usage**. **Sessions** moved into **Projects**, and **Presence** is now **Discord**. The old command-line flags still open the matching page.
+- `min_duration_secs` now also applies to the top bar popup for finished runs.
+- Costs update right after an app update that changes prices, instead of when an agent next writes to its logs.
+- Models without a price now say so next to the total they are missing from.
+
+### Removed
+
+- The `Area`, `Bar`, and `Dots` chart styles with their `c` shortcut, drag-to-compare, and the calls metric.
+
 ## 0.4.0 - 2026-12-22
 
 ### Added

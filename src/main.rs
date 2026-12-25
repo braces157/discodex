@@ -598,7 +598,7 @@ impl Worker {
         let completed_peek = self.live_tracker.take_completed_for_peek();
         let hud_handles_alerts = self.config.hud.enabled && self.config.hud.auto_peek;
         let should_auto_peek = (self.config.notifications.notify_on_complete && completed_peek)
-            || !newly_waiting.is_empty();
+            || (self.config.notifications.alert_on_input && !newly_waiting.is_empty());
         if self.config.notifications.notify_on_complete && !hud_handles_alerts {
             for done in newly_completed {
                 let dur = live_agents::format_duration_short(done.duration_ms);

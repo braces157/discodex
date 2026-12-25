@@ -36,14 +36,17 @@ use self::{
 };
 
 pub use self::{
-    aggregate::projects_from_sessions,
     discovery::{extra_usage_watch_roots, usage_scope_key},
-    pricing::ensure_rates_file,
+    pricing::{bundled_prices_id, ensure_rates_file},
     types::{
-        ArchiveStatus, HOUR_MS, ProjectSummary, ROLLING_HOURS, SessionSummary, UsageBundle,
-        UsageDay, UsageHour, UsagePeriod, UsageRow, UsageSnapshot, current_hour_start_ms,
+        ArchiveStatus, HALF_HOUR_MS, HALF_HOURS, HOUR_MS, ProjectSummary, ROLLING_HOURS,
+        SessionSummary, UsageBundle, UsageDay, UsageHour, UsagePeriod, UsageRow, UsageSnapshot,
+        current_hour_start_ms,
     },
 };
+
+#[cfg(test)]
+pub use self::types::ModelUsage;
 
 pub(crate) fn max_file_bytes_for(provider: &str, path: &Path, store: SessionStore) -> u64 {
     if store == SessionStore::Sqlite {

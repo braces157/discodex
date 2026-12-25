@@ -1,19 +1,18 @@
 //! The tray and the HUD share the same names and embedded sprite sheets.
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use gpui::RenderImage;
 use image::{Frame, GenericImageView, ImageFormat};
 
 pub const FRAME_MS: u64 = 125;
-const FRAMES: usize = 16;
-const WIDTH: u32 = 60;
-const HEIGHT: u32 = 68;
+pub const FRAMES: usize = 16;
+pub const WIDTH: u32 = 60;
+pub const HEIGHT: u32 = 68;
 
 pub struct Pet {
     pub id: &'static str,
     pub label: &'static str,
     sheet: Option<&'static [u8]>,
-    preview: OnceLock<Arc<RenderImage>>,
 }
 
 macro_rules! pet {
@@ -21,7 +20,6 @@ macro_rules! pet {
         Pet {
             id: $id,
             label: $label,
-            preview: OnceLock::new(),
             sheet: Some(include_bytes!(concat!(
                 "../assets/pixel-pets/sheets/",
                 $id,
@@ -51,7 +49,6 @@ pub static PETS: [Pet; 16] = [
         id: "off",
         label: "Off",
         sheet: None,
-        preview: OnceLock::new(),
     },
 ];
 
@@ -62,7 +59,7 @@ pub fn find(id: &str) -> &'static Pet {
 }
 
 // Row order in assets/pixel-pets/atlas.json.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Animation {
     Idle,
     Thinking,
@@ -76,6 +73,17 @@ impl Animation {
     pub fn frame(self, elapsed_ms: u64) -> usize {
         self as usize * FRAMES + (elapsed_ms / FRAME_MS) as usize % FRAMES
     }
+
+    /// Art rows from the top of a frame down to where the pet stands.
+    pub fn standing_height(self) -> u32 {
+        match self {
+            Self::Idle | Self::Input => 56,
+            Self::Thinking => 60,
+            Self::Waiting => 61,
+            Self::Running => 63,
+            Self::Done => 65,
+        }
+    }
 }
 
 impl Pet {
@@ -83,6 +91,31 @@ impl Pet {
         self.label
             .split_once(" — ")
             .map_or(self.label, |(name, _)| name)
+    }
+
+    pub fn species(&self) -> &'static str {
+        self.label.split_once(" — ").map_or("", |(_, kind)| kind)
+    }
+
+    /// One pose at a whole-number zoom, so big pets keep hard pixel edges.
+    pub fn pose(&self, animation: Animation, zoom: u32) -> Option<Arc<RenderImage>> {
+        let sheet = self.decode_sheet()?;
+        let zoom = zoom.max(1);
+        let top = animation as u32 * HEIGHT;
+        let frames: Vec<Frame> = (0..FRAMES as u32)
+            .map(|column| {
+                Frame::new(image::RgbaImage::from_fn(
+                    WIDTH * zoom,
+                    HEIGHT * zoom,
+                    |x, y| {
+                        let mut pixel = *sheet.get_pixel(column * WIDTH + x / zoom, top + y / zoom);
+                        pixel.0.swap(0, 2); // GPUI expects BGRA.
+                        pixel
+                    },
+                ))
+            })
+            .collect();
+        Some(Arc::new(RenderImage::new(frames)))
     }
 
     fn decode_sheet(&self) -> Option<image::RgbaImage> {
@@ -94,22 +127,6 @@ impl Pet {
             return None;
         }
         Some(sheet)
-    }
-
-    /// Keep only the first idle frame in the theme picker.
-    pub fn preview(&self) -> Option<Arc<RenderImage>> {
-        if let Some(image) = self.preview.get() {
-            return Some(image.clone());
-        }
-        let mut idle = self.decode_sheet()?.view(0, 0, WIDTH, HEIGHT).to_image();
-        for pixel in idle.pixels_mut() {
-            pixel.0.swap(0, 2);
-        }
-        Some(
-            self.preview
-                .get_or_init(|| Arc::new(RenderImage::new(vec![Frame::new(idle)])))
-                .clone(),
-        )
     }
 
     /// Decode just the selected pet. GPUI uploads frames on first use.
@@ -133,6 +150,34 @@ impl Pet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poses_scale_by_whole_pixels_and_never_draw_below_the_floor() {
+        let bandit = find("bandit");
+        assert_eq!((bandit.name(), bandit.species()), ("Bandit", "Raccoon"));
+        for animation in [
+            Animation::Idle,
+            Animation::Thinking,
+            Animation::Running,
+            Animation::Waiting,
+            Animation::Input,
+            Animation::Done,
+        ] {
+            let pose = bandit.pose(animation, 2).unwrap();
+            assert_eq!(pose.frame_count(), FRAMES);
+            let stride = (WIDTH * 2 * 4) as usize;
+            for frame in 0..FRAMES {
+                let bytes = pose.as_bytes(frame).unwrap();
+                assert_eq!(bytes.len(), stride * (HEIGHT * 2) as usize);
+                assert_eq!(bytes[..stride], bytes[stride..stride * 2]);
+                let floor = (animation.standing_height() * 2) as usize * stride;
+                assert!(
+                    bytes[floor..].as_chunks::<4>().0.iter().all(|p| p[3] < 40),
+                    "{animation:?} draws below its floor"
+                );
+            }
+        }
+    }
 
     #[test]
     fn tray_pets_have_six_playable_loops() {

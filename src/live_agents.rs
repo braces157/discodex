@@ -7,10 +7,15 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{config::PrivacySettings, events::StepItem};
+use crate::{
+    config::{AlertKind, PrivacySettings},
+    events::StepItem,
+};
 
 pub const LIVE_AGENTS_FILE_NAME: &str = "live-agents.json";
 const MAX_RECENT_COMPLETED: usize = 20;
+const MAX_ALERTS: usize = 200;
+const ALERT_HISTORY_MS: i64 = 48 * 60 * 60 * 1_000;
 const HUD_MIN_PEEK_MS: u64 = 3_000;
 
 pub fn phase_priority(phase: &str) -> u8 {
@@ -111,6 +116,38 @@ impl CompletedAgentEntry {
     }
 }
 
+/// One moment an agent finished or needed the user, whether or not it was shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertEvent {
+    pub at_ms: i64,
+    pub kind: AlertKind,
+    pub provider_slug: String,
+    pub project: String,
+    pub duration_ms: u64,
+}
+
+impl AlertEvent {
+    fn finished(entry: &CompletedAgentEntry) -> Self {
+        Self {
+            at_ms: entry.completed_at_ms,
+            kind: AlertKind::Finished,
+            provider_slug: entry.provider_slug.clone(),
+            project: entry.project.clone(),
+            duration_ms: entry.duration_ms,
+        }
+    }
+
+    fn needs_input(entry: &LiveAgentEntry, now_ms: i64) -> Self {
+        Self {
+            at_ms: now_ms,
+            kind: AlertKind::NeedsInput,
+            provider_slug: entry.provider_slug.clone(),
+            project: entry.project.clone(),
+            duration_ms: now_ms.saturating_sub(entry.started_at_ms).max(0) as u64,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveAgentSnapshot {
     pub updated_at_ms: i64,
@@ -118,6 +155,25 @@ pub struct LiveAgentSnapshot {
     pub active: Vec<LiveAgentEntry>,
     #[serde(default)]
     pub recent_completed: Vec<CompletedAgentEntry>,
+    /// Oldest first, trimmed to the last two days.
+    #[serde(default)]
+    pub alerts: Vec<AlertEvent>,
+}
+
+impl LiveAgentSnapshot {
+    /// Alert history, falling back to finished runs for files written before it existed.
+    pub fn alert_history(&self) -> Vec<AlertEvent> {
+        if !self.alerts.is_empty() {
+            return self.alerts.clone();
+        }
+        let mut events: Vec<_> = self
+            .recent_completed
+            .iter()
+            .map(AlertEvent::finished)
+            .collect();
+        events.sort_by_key(|event| event.at_ms);
+        events
+    }
 }
 
 /// Tracks active local AI agent sessions across ticks, records explicit completions
@@ -126,6 +182,7 @@ pub struct LiveAgentSnapshot {
 #[derive(Default)]
 pub struct LiveAgentTracker {
     recent_completed: Vec<CompletedAgentEntry>,
+    alerts: Vec<AlertEvent>,
     last_published_active: Vec<LiveAgentEntry>,
     last_waiting_ids: BTreeSet<String>,
     newly_waiting: Vec<LiveAgentEntry>,
@@ -138,12 +195,13 @@ impl LiveAgentTracker {
     /// Seeds `recent_completed` from an existing `live-agents.json` on disk so
     /// tray restarts preserve recent completed runs without resurrecting stale actives.
     pub fn from_existing(path: &Path) -> Self {
-        let mut recent_completed = load_live_snapshot(path)
-            .map(|snap| snap.recent_completed)
-            .unwrap_or_default();
+        let snapshot = load_live_snapshot(path).unwrap_or_default();
+        let alerts = snapshot.alert_history();
+        let mut recent_completed = snapshot.recent_completed;
         recent_completed.truncate(MAX_RECENT_COMPLETED);
         Self {
             recent_completed,
+            alerts,
             ..Self::default()
         }
     }
@@ -204,9 +262,10 @@ impl LiveAgentTracker {
             if item.duration_ms >= min_notify_ms {
                 notify.push(item.clone());
             }
-            if item.duration_ms >= HUD_MIN_PEEK_MS {
+            if item.duration_ms >= HUD_MIN_PEEK_MS.max(min_notify_ms) {
                 self.newly_completed_for_peek = true;
             }
+            self.alerts.push(AlertEvent::finished(item));
         }
 
         let completed_changed = !newly_completed.is_empty();
@@ -233,10 +292,15 @@ impl LiveAgentTracker {
                 next_waiting_ids.insert(entry.id.clone());
                 if self.has_published && !self.last_waiting_ids.contains(&entry.id) {
                     self.newly_waiting.push(entry.clone());
+                    self.alerts.push(AlertEvent::needs_input(entry, now_ms));
                 }
             }
         }
         self.last_waiting_ids = next_waiting_ids;
+        self.alerts
+            .retain(|event| now_ms.saturating_sub(event.at_ms) < ALERT_HISTORY_MS);
+        let overflow = self.alerts.len().saturating_sub(MAX_ALERTS);
+        self.alerts.drain(..overflow);
 
         let changed = !self.has_published
             || self.pending_publish
@@ -249,6 +313,7 @@ impl LiveAgentTracker {
                 updated_at_ms: now_ms,
                 active: next_active,
                 recent_completed: self.recent_completed.clone(),
+                alerts: self.alerts.clone(),
             })
         } else {
             None
@@ -276,6 +341,7 @@ impl LiveAgentTracker {
             updated_at_ms: now_ms,
             active: Vec::new(),
             recent_completed: self.recent_completed.clone(),
+            alerts: self.alerts.clone(),
         }
     }
 }
@@ -519,6 +585,62 @@ mod tests {
             &private,
         );
         assert!(snap_done.is_none());
+    }
+
+    #[test]
+    fn alert_history_logs_waits_and_finishes_and_forgets_them_after_two_days() {
+        let mut tracker = LiveAgentTracker::default();
+        let privacy = PrivacySettings::default();
+        let mut sync = |active, completed, now| {
+            let (snapshot, _) = tracker.sync(active, completed, now, 30, &privacy);
+            let snapshot = snapshot.expect("something changed");
+            tracker.mark_published(&snapshot);
+            snapshot
+        };
+        let mut waiting = sample("a", 1_000, 60_000);
+        waiting.phase = "Needs input".to_owned();
+        sync(vec![sample("a", 1_000, 2_000)], Vec::new(), 2_000);
+        sync(vec![waiting], Vec::new(), 60_000);
+        let last = sync(
+            Vec::new(),
+            vec![sample_completed("a", "Discodex", 1_000, 90_000)],
+            90_000,
+        );
+        let log: Vec<_> = last
+            .alert_history()
+            .iter()
+            .map(|event| (event.kind, event.at_ms))
+            .collect();
+        assert_eq!(
+            log,
+            [
+                (AlertKind::NeedsInput, 60_000),
+                (AlertKind::Finished, 90_000)
+            ]
+        );
+
+        let later = ALERT_HISTORY_MS + 100_000;
+        let last = sync(vec![sample("b", later, later)], Vec::new(), later);
+        assert!(last.alerts.is_empty());
+    }
+
+    #[test]
+    fn alert_history_uses_finished_runs_from_files_written_before_it_existed() {
+        let snapshot: LiveAgentSnapshot = serde_json::from_value(serde_json::json!({
+            "updated_at_ms": 9_000,
+            "active": [],
+            "recent_completed": [
+                sample_completed("new", "Two", 5_000, 8_000),
+                sample_completed("old", "One", 1_000, 4_000),
+            ],
+        }))
+        .unwrap();
+        let projects: Vec<_> = snapshot
+            .alert_history()
+            .into_iter()
+            .map(|event| event.project)
+            .collect();
+        assert_eq!(projects, ["One", "Two"]);
     }
 
     #[test]

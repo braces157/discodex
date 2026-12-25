@@ -5,6 +5,9 @@ use std::{
     time::SystemTime,
 };
 
+use serde::Deserialize;
+use serde_json::Value;
+
 use super::{
     parsers::droid_log_path,
     types::{AIDER_MAX_DIR_DEPTH, DiscoveredSource, Fingerprint, MAX_ENTRIES},
@@ -108,6 +111,36 @@ pub(crate) fn absolutize_path(path: PathBuf, base_dir: Option<&Path>) -> PathBuf
     normalized
 }
 
+/// Folders where the Claude accounts set up in T3 Code keep their logs, from its settings file.
+pub(crate) fn t3_claude_roots(settings: &Path, home: &Path) -> Vec<PathBuf> {
+    // Only these fields are read. The same file can hold keys and tokens.
+    #[derive(Default, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Settings {
+        provider_instances: BTreeMap<String, Value>,
+    }
+    let Some(settings) = fs::read(settings)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
+    else {
+        return Vec::new();
+    };
+    settings
+        .provider_instances
+        .values()
+        .filter(|instance| instance["driver"] == "claudeAgent")
+        .filter_map(|instance| instance["config"]["homePath"].as_str())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(|path| match path.strip_prefix('~') {
+            Some(rest) => home.join(rest.trim_start_matches(['/', '\\'])),
+            None => PathBuf::from(path),
+        })
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join("projects"))
+        .collect()
+}
+
 pub(crate) fn expand_sources(sources: Vec<SessionSource>) -> Vec<SessionSource> {
     let cwd = std::env::current_dir().ok();
     expand_sources_with_base(sources, cwd.as_deref())
@@ -134,12 +167,18 @@ pub(crate) fn expand_sources_with_base(
                 expanded.push(archive);
             }
         } else {
-            if source.provider == Provider::ClaudeCode {
-                let is_default = dirs::home_dir()
-                    .is_some_and(|home| source.root == home.join(".claude/projects"));
-                if is_default
-                    && let Some(home) =
-                        std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty())
+            if source.provider == Provider::ClaudeCode
+                && let Some(home) = dirs::home_dir()
+                && source.root == home.join(".claude/projects")
+            {
+                let settings = home.join(".t3").join("userdata").join("settings.json");
+                for root in t3_claude_roots(&settings, &home) {
+                    expanded.push(SessionSource {
+                        root: absolutize_path(root, base_dir),
+                        ..source.clone()
+                    });
+                }
+                if let Some(home) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty())
                 {
                     source.root = PathBuf::from(home).join("projects");
                 }
@@ -194,7 +233,14 @@ pub(crate) fn expand_sources_with_base(
             .then_with(|| supported(a.provider).cmp(&supported(b.provider)))
             .then_with(|| store_order(a.store).cmp(&store_order(b.store)))
     });
-    expanded.dedup_by(|a, b| a.provider == b.provider && a.store == b.store && a.root == b.root);
+    let mut seen = HashSet::new();
+    expanded.retain(|source| {
+        seen.insert((
+            supported(source.provider),
+            store_order(source.store),
+            normalized_root_key(&source.root),
+        ))
+    });
     expanded
 }
 
