@@ -931,8 +931,8 @@ impl Dashboard {
             }
         }
         for (row, &day) in order.iter().enumerate() {
-            for hour in 0..24 {
-                let value = history.weekday_hour[day][hour] as f64;
+            for (hour, &tokens) in history.weekday_hour[day].iter().enumerate() {
+                let value = tokens as f64;
                 let alpha = if value > 0. {
                     level(value, highest, [0x29, 0x52, 0x85, 0xBF, 0xFF])
                 } else {
